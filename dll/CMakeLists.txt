@@ -25,3 +25,10 @@ if(NT_TARGET MATCHES "^win1[01]")
     add_subdirectory(d3d11on12)
     add_subdirectory(dxilconv)
 endif()
+
+# Media Foundation, each module joins the build once its directory has a CMakeLists.txt
+foreach(_mf_module rtworkq mfplat mf mfreadwrite mfsrcsnk msmpeg2vdec msvproc mfh264enc msauddecmft mfmediaengine evr)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_mf_module}/CMakeLists.txt)
+        add_subdirectory(${_mf_module})
+    endif()
+endforeach()
