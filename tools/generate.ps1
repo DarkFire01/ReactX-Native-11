@@ -40,7 +40,8 @@ $Classes = @(
             'CreateQuery', 'CreatePredicate', 'CheckFeatureSupport', 'GetImmediateContext1', 'CreateBlendState1',
             'CreateRasterizerState1', 'GetImmediateContext2', 'GetResourceTiling', 'CheckMultisampleQualityLevels1',
             'CreateDeviceContextState', 'OpenSharedResource', 'OpenSharedResource1', 'CreateFence', 'OpenSharedFence',
-            'RegisterDeviceRemovedEvent', 'UnregisterDeviceRemoved', 'GetImmediateContext3'
+            'RegisterDeviceRemovedEvent', 'UnregisterDeviceRemoved', 'GetImmediateContext3',
+            'CreateShaderResourceView1', 'CreateUnorderedAccessView1', 'CreateRenderTargetView1'
         )
     },
     @{

@@ -10,13 +10,16 @@
 #include "textures.hpp"
 
 /*
- * Each view kind supplies its API desc, DDI argument and handle types, the driver
+ * Each view kind supplies its API descs, DDI argument and handle types, the driver
  * entries and Resolve, which fills in defaults and builds the DDI arguments.
+ * Views keep the newer desc, which adds a plane slice to the 2D members.
  */
 struct RxRenderTargetTraits
 {
-    using Interface = ID3D11RenderTargetView;
+    using Interface = ID3D11RenderTargetView1;
+    using LegacyInterface = ID3D11RenderTargetView;
     using ApiDesc = D3D11_RENDER_TARGET_VIEW_DESC;
+    using Desc1 = D3D11_RENDER_TARGET_VIEW_DESC1;
     using DdiArgs = D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW;
     using Handle = D3D10DDI_HRENDERTARGETVIEW;
     using RuntimeHandle = D3D10DDI_HRTRENDERTARGETVIEW;
@@ -30,15 +33,18 @@ struct RxRenderTargetTraits
     HRESULT
     Resolve(
         _In_ const RxResourceInfo& Resource,
-        _In_opt_ const ApiDesc* Requested,
-        _Out_ ApiDesc* Resolved,
+        _In_opt_ const Desc1* Requested,
+        _In_ BOOLEAN PlaneFromFormat,
+        _Out_ Desc1* Resolved,
         _Out_ DdiArgs* Args);
 };
 
 struct RxShaderResourceTraits
 {
-    using Interface = ID3D11ShaderResourceView;
+    using Interface = ID3D11ShaderResourceView1;
+    using LegacyInterface = ID3D11ShaderResourceView;
     using ApiDesc = D3D11_SHADER_RESOURCE_VIEW_DESC;
+    using Desc1 = D3D11_SHADER_RESOURCE_VIEW_DESC1;
     using DdiArgs = D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW;
     using Handle = D3D10DDI_HSHADERRESOURCEVIEW;
     using RuntimeHandle = D3D10DDI_HRTSHADERRESOURCEVIEW;
@@ -52,15 +58,18 @@ struct RxShaderResourceTraits
     HRESULT
     Resolve(
         _In_ const RxResourceInfo& Resource,
-        _In_opt_ const ApiDesc* Requested,
-        _Out_ ApiDesc* Resolved,
+        _In_opt_ const Desc1* Requested,
+        _In_ BOOLEAN PlaneFromFormat,
+        _Out_ Desc1* Resolved,
         _Out_ DdiArgs* Args);
 };
 
 struct RxDepthStencilViewTraits
 {
     using Interface = ID3D11DepthStencilView;
+    using LegacyInterface = ID3D11DepthStencilView;
     using ApiDesc = D3D11_DEPTH_STENCIL_VIEW_DESC;
+    using Desc1 = D3D11_DEPTH_STENCIL_VIEW_DESC;
     using DdiArgs = D3D11DDIARG_CREATEDEPTHSTENCILVIEW;
     using Handle = D3D10DDI_HDEPTHSTENCILVIEW;
     using RuntimeHandle = D3D10DDI_HRTDEPTHSTENCILVIEW;
@@ -74,15 +83,18 @@ struct RxDepthStencilViewTraits
     HRESULT
     Resolve(
         _In_ const RxResourceInfo& Resource,
-        _In_opt_ const ApiDesc* Requested,
-        _Out_ ApiDesc* Resolved,
+        _In_opt_ const Desc1* Requested,
+        _In_ BOOLEAN PlaneFromFormat,
+        _Out_ Desc1* Resolved,
         _Out_ DdiArgs* Args);
 };
 
 struct RxUnorderedAccessTraits
 {
-    using Interface = ID3D11UnorderedAccessView;
+    using Interface = ID3D11UnorderedAccessView1;
+    using LegacyInterface = ID3D11UnorderedAccessView;
     using ApiDesc = D3D11_UNORDERED_ACCESS_VIEW_DESC;
+    using Desc1 = D3D11_UNORDERED_ACCESS_VIEW_DESC1;
     using DdiArgs = D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW;
     using Handle = D3D11DDI_HUNORDEREDACCESSVIEW;
     using RuntimeHandle = D3D11DDI_HRTUNORDEREDACCESSVIEW;
@@ -96,8 +108,9 @@ struct RxUnorderedAccessTraits
     HRESULT
     Resolve(
         _In_ const RxResourceInfo& Resource,
-        _In_opt_ const ApiDesc* Requested,
-        _Out_ ApiDesc* Resolved,
+        _In_opt_ const Desc1* Requested,
+        _In_ BOOLEAN PlaneFromFormat,
+        _Out_ Desc1* Resolved,
         _Out_ DdiArgs* Args);
 };
 
@@ -109,20 +122,36 @@ static_assert(offsetof(D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW, Tex2D) == offs
 static_assert(offsetof(D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW, Tex2D) == offsetof(D3D10DDIARG_CREATERENDERTARGETVIEW, Tex2D));
 static_assert(offsetof(D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW, Tex2D) == offsetof(D3D11DDIARG_CREATEUNORDEREDACCESSVIEW, Tex2D));
 
+/* The legacy descs are the newer ones without their plane slices */
+static_assert(offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC1, Texture2DArray) == offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2DArray));
+static_assert(offsetof(D3D11_RENDER_TARGET_VIEW_DESC1, Texture2DArray) == offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Texture2DArray));
+static_assert(offsetof(D3D11_UNORDERED_ACCESS_VIEW_DESC1, Texture2DArray) == offsetof(D3D11_UNORDERED_ACCESS_VIEW_DESC, Texture2DArray));
+
 template <typename Traits>
 class RxView final : public RxDeviceChild<typename Traits::Interface>
 {
 public:
     using Interface = typename Traits::Interface;
     using ApiDesc = typename Traits::ApiDesc;
+    using Desc1 = typename Traits::Desc1;
     static constexpr GUID PrivateId = Traits::PrivateId;
 
+    /* Legacy descs reach a plane through the view format alone */
     static
     HRESULT
     Create(
         _In_ RxDevice& Device,
         _In_ ID3D11Resource* Resource,
         _In_opt_ const ApiDesc* Desc,
+        _Outptr_ RxView** View);
+
+    /* Newer descs name the plane, which has to be the one the format reaches */
+    static
+    HRESULT
+    Create1(
+        _In_ RxDevice& Device,
+        _In_ ID3D11Resource* Resource,
+        _In_opt_ const Desc1* Desc,
         _Outptr_ RxView** View);
 
     HRESULT
@@ -145,7 +174,16 @@ public:
     GetDesc(
         _Out_ ApiDesc* pDesc) override
     {
-        *pDesc = Desc;
+        memcpy(pDesc, &Desc, sizeof(*pDesc));
+    }
+
+    /* Overrides GetDesc1 of the newer interfaces; depth stencil views have none */
+    VOID
+    STDMETHODCALLTYPE
+    GetDesc1(
+        _Out_ Desc1* pDesc1)
+    {
+        *pDesc1 = Desc;
     }
 
     typename Traits::Handle
@@ -158,6 +196,13 @@ public:
     GetBacking() const
     {
         return Backing;
+    }
+
+    /* The subresources of the backing this view reaches */
+    const RxSubresourceRange&
+    GetRange() const
+    {
+        return Range;
     }
 
     /* Tells the driver about writes to the resource since this view last read it */
@@ -173,9 +218,19 @@ private:
 
     ~RxView() override;
 
+    static
+    HRESULT
+    CreateResolved(
+        _In_ RxDevice& Device,
+        _In_ ID3D11Resource* Resource,
+        _In_opt_ const Desc1* Desc,
+        _In_ BOOLEAN PlaneFromFormat,
+        _Outptr_ RxView** View);
+
     ID3D11Resource* Resource = nullptr;
     DdiResource* Backing = nullptr;
-    ApiDesc Desc = {};
+    Desc1 Desc = {};
+    RxSubresourceRange Range;
     RxDriverMemory Memory;
     typename Traits::Handle Handle = {};
     BOOLEAN IsCreated = FALSE;

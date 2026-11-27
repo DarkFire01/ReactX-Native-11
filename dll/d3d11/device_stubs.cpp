@@ -151,48 +151,6 @@ RxDevice::CreateTexture3D1(
 
 HRESULT
 STDMETHODCALLTYPE
-RxDevice::CreateShaderResourceView1(
-    _In_ ID3D11Resource* pResource,
-    _In_opt_ const D3D11_SHADER_RESOURCE_VIEW_DESC1* pDesc1,
-    _COM_Outptr_opt_ ID3D11ShaderResourceView1** ppSRView1)
-{
-    if (ppSRView1 != nullptr)
-        *ppSRView1 = nullptr;
-
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
-}
-
-HRESULT
-STDMETHODCALLTYPE
-RxDevice::CreateUnorderedAccessView1(
-    _In_ ID3D11Resource* pResource,
-    _In_opt_ const D3D11_UNORDERED_ACCESS_VIEW_DESC1* pDesc1,
-    _COM_Outptr_opt_ ID3D11UnorderedAccessView1** ppUAView1)
-{
-    if (ppUAView1 != nullptr)
-        *ppUAView1 = nullptr;
-
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
-}
-
-HRESULT
-STDMETHODCALLTYPE
-RxDevice::CreateRenderTargetView1(
-    _In_ ID3D11Resource* pResource,
-    _In_opt_ const D3D11_RENDER_TARGET_VIEW_DESC1* pDesc1,
-    _COM_Outptr_opt_ ID3D11RenderTargetView1** ppRTView1)
-{
-    if (ppRTView1 != nullptr)
-        *ppRTView1 = nullptr;
-
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
-}
-
-HRESULT
-STDMETHODCALLTYPE
 RxDevice::CreateQuery1(
     _In_ const D3D11_QUERY_DESC1* pQueryDesc1,
     _COM_Outptr_opt_ ID3D11Query1** ppQuery1)

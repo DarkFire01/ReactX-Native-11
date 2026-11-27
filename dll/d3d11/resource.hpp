@@ -235,6 +235,17 @@ public:
         return WriteCount;
     }
 
+    /* TRUE once after GPU writes, the first time an input binding reads the resource again */
+    BOOLEAN
+    TakeInputHazard()
+    {
+        if (InputSeenWrites == WriteCount)
+            return FALSE;
+
+        InputSeenWrites = WriteCount;
+        return TRUE;
+    }
+
     /* The clamp SetResourceMinLOD last set, which GetResourceMinLOD reads back */
     FLOAT MinLod = 0.0f;
 
@@ -262,6 +273,7 @@ private:
     D3D10DDI_HRESOURCE Handle = {};
     BOOLEAN IsCreated = FALSE;
     UINT64 WriteCount = 0;
+    UINT64 InputSeenWrites = 0;
     DXGI_DDI_PRIMARY_DESC PrimaryDesc = {};
     BOOLEAN IsPrimary = FALSE;
 

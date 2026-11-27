@@ -201,11 +201,12 @@ RxImmediateContext::SendOutputs(
     UINT UavStart = Pipeline.OutputUavStart;
     UINT UavCount = Pipeline.OutputUavEnd - UavStart;
 
+    /* Drivers read the UAV arrays over the updated range even when none are bound, so they are never NULL */
     Device.GetDeviceFuncs().pfnSetRenderTargets(Device.GetDriverDevice(), Pipeline.RenderTargetHandles.data(),
                                                 Pipeline.RenderTargetCount, ClearSlots,
                                                 Pipeline.DepthStencilViewHandle,
-                                                UavCount ? &Pipeline.OutputUavHandles[UavStart] : nullptr,
-                                                UavCount ? (Counts ? Counts : RxKeepCounters.data()) : nullptr,
+                                                UavCount ? &Pipeline.OutputUavHandles[UavStart] : Pipeline.OutputUavHandles.data(),
+                                                (UavCount && Counts) ? Counts : RxKeepCounters.data(),
                                                 UavStart, UavCount, UavRangeStart, UavRangeSize);
 }
 
@@ -289,28 +290,41 @@ RxImmediateContext::ReleaseBindings()
 
 /* Hazards */
 
+/* Planes, mips and array slices are separate subresources, so only views sharing one collide */
+template <typename View>
+static
+BOOLEAN
+RxViewReaches(
+    _In_opt_ const View* Bound,
+    _In_ const DdiResource* Resource,
+    _In_ const RxSubresourceRange& Range)
+{
+    return Bound != nullptr && Bound->GetBacking() == Resource && Bound->GetRange().Overlaps(Range);
+}
+
 BOOLEAN
 RxImmediateContext::IsBoundForOutput(
-    _In_ const DdiResource* Resource) const
+    _In_ const DdiResource* Resource,
+    _In_ const RxSubresourceRange& Range) const
 {
     RxContextGuard Guard(Device);
     UINT Index;
 
     for (Index = 0; Index < Pipeline.RenderTargetCount; Index++)
     {
-        if (Pipeline.RenderTargets[Index] && Pipeline.RenderTargets[Index]->GetBacking() == Resource)
+        if (RxViewReaches(Pipeline.RenderTargets[Index].Get(), Resource, Range))
             return TRUE;
     }
 
     for (Index = Pipeline.OutputUavStart; Index < Pipeline.OutputUavEnd; Index++)
     {
-        if (Pipeline.OutputUavs[Index] && Pipeline.OutputUavs[Index]->GetBacking() == Resource)
+        if (RxViewReaches(Pipeline.OutputUavs[Index].Get(), Resource, Range))
             return TRUE;
     }
 
     for (Index = 0; Index < Pipeline.ComputeUavCount; Index++)
     {
-        if (Pipeline.ComputeUavs[Index] && Pipeline.ComputeUavs[Index]->GetBacking() == Resource)
+        if (RxViewReaches(Pipeline.ComputeUavs[Index].Get(), Resource, Range))
             return TRUE;
     }
 
@@ -320,26 +334,27 @@ RxImmediateContext::IsBoundForOutput(
             return TRUE;
     }
 
-    return Pipeline.DepthStencilView && Pipeline.DepthStencilView->GetBacking() == Resource;
+    return RxViewReaches(Pipeline.DepthStencilView.Get(), Resource, Range);
 }
 
 VOID
 RxImmediateContext::NoteOutput(
     _In_ DdiResource* Resource,
-    _In_ RxOutput Kind)
+    _In_ RxOutput Kind,
+    _In_ const RxSubresourceRange& Range)
 {
     RxContextGuard Guard(Device);
-    UnbindInputsOf(Resource);
+    UnbindInputsOf(Resource, Range);
 
     /* The newer output wins over the others */
     if (Kind == RxOutput::Merger)
     {
-        ReleaseComputeUavsOf(Resource, 0, 0);
+        ReleaseComputeUavsOf(Resource, 0, 0, Range);
         ReleaseStreamTargetsOf(Resource);
     }
     else
     {
-        ReleaseMergerOutputsOf(Resource);
+        ReleaseMergerOutputsOf(Resource, Range);
     }
 
     Resource->NoteWrite();
@@ -347,7 +362,8 @@ RxImmediateContext::NoteOutput(
 
 VOID
 RxImmediateContext::ReleaseMergerOutputsOf(
-    _In_ const DdiResource* Resource)
+    _In_ const DdiResource* Resource,
+    _In_ const RxSubresourceRange& Range)
 {
     RxContextGuard Guard(Device);
     BOOLEAN Changed = FALSE;
@@ -355,7 +371,7 @@ RxImmediateContext::ReleaseMergerOutputsOf(
 
     for (Index = 0; Index < Pipeline.RenderTargetCount; Index++)
     {
-        if (Pipeline.RenderTargets[Index] && Pipeline.RenderTargets[Index]->GetBacking() == Resource)
+        if (RxViewReaches(Pipeline.RenderTargets[Index].Get(), Resource, Range))
         {
             Pipeline.RenderTargets[Index].Reset();
             Pipeline.RenderTargetHandles[Index] = {};
@@ -365,7 +381,7 @@ RxImmediateContext::ReleaseMergerOutputsOf(
 
     for (Index = Pipeline.OutputUavStart; Index < Pipeline.OutputUavEnd; Index++)
     {
-        if (Pipeline.OutputUavs[Index] && Pipeline.OutputUavs[Index]->GetBacking() == Resource)
+        if (RxViewReaches(Pipeline.OutputUavs[Index].Get(), Resource, Range))
         {
             Pipeline.OutputUavs[Index].Reset();
             Pipeline.OutputUavHandles[Index] = {};
@@ -381,7 +397,8 @@ VOID
 RxImmediateContext::ReleaseComputeUavsOf(
     _In_ const DdiResource* Resource,
     _In_ UINT KeepStart,
-    _In_ UINT KeepCount)
+    _In_ UINT KeepCount,
+    _In_ const RxSubresourceRange& Range)
 {
     RxContextGuard Guard(Device);
     UINT First = UINT_MAX;
@@ -392,7 +409,7 @@ RxImmediateContext::ReleaseComputeUavsOf(
     {
         if (Index >= KeepStart && Index - KeepStart < KeepCount)
             continue;
-        if (!Pipeline.ComputeUavs[Index] || Pipeline.ComputeUavs[Index]->GetBacking() != Resource)
+        if (!RxViewReaches(Pipeline.ComputeUavs[Index].Get(), Resource, Range))
             continue;
 
         Pipeline.ComputeUavs[Index].Reset();
@@ -437,7 +454,8 @@ RxImmediateContext::GetUavSlotCount() const
 
 VOID
 RxImmediateContext::UnbindInputsOf(
-    _In_ const DdiResource* Resource)
+    _In_ const DdiResource* Resource,
+    _In_ const RxSubresourceRange& Range)
 {
     RxContextGuard Guard(Device);
     UINT Stage;
@@ -449,7 +467,7 @@ RxImmediateContext::UnbindInputsOf(
 
         for (Slot = 0; Slot < State.ShaderResourceCount; Slot++)
         {
-            if (!State.ShaderResources[Slot] || State.ShaderResources[Slot]->GetBacking() != Resource)
+            if (!RxViewReaches(State.ShaderResources[Slot].Get(), Resource, Range))
                 continue;
 
             State.ShaderResources[Slot].Reset();
@@ -474,6 +492,8 @@ RxImmediateContext::UnbindInputsOf(
     {
         Pipeline.IndexBuffer.Reset();
         Pipeline.IndexBufferHandle = {};
+        Pipeline.IndexFormat = DXGI_FORMAT_UNKNOWN;
+        Pipeline.IndexOffset = 0;
         SendIndexBuffer();
     }
 }
@@ -519,6 +539,11 @@ RxImmediateContext::SetConstantBuffers(
         Buffer = Buffers ? RxUnwrap<RxBuffer>(Buffers[Index]) : nullptr;
         if (Buffer != nullptr && IsBoundForOutput(&Buffer->GetDdiResource()))
             Buffer = nullptr;
+        if (Buffer != nullptr && Buffer->GetDdiResource().TakeInputHazard())
+        {
+            Device.GetDeviceFuncs().pfnResourceReadAfterWriteHazard(Device.GetDriverDevice(),
+                                                                    Buffer->GetDdiResource().GetHandle());
+        }
         State.ConstantBuffers[Start + Index] = RxBound<RxBuffer>(Buffer);
         State.ConstantBufferHandles[Start + Index] = Buffer ? Buffer->GetDdiResource().GetHandle() : D3D10DDI_HRESOURCE{};
         State.FirstConstants[Start + Index] = 0;
@@ -549,7 +574,7 @@ RxImmediateContext::SetShaderResources(
         View = Views ? RxUnwrap<RxShaderResourceView>(Views[Index]) : nullptr;
 
         /* What the output merger is writing can not be read at the same time */
-        if (View != nullptr && IsBoundForOutput(View->GetBacking()))
+        if (View != nullptr && IsBoundForOutput(View->GetBacking(), View->GetRange()))
             View = nullptr;
         if (View != nullptr)
             View->NoteRead();
@@ -731,6 +756,11 @@ RxImmediateContext::IASetVertexBuffers(
         Buffer = ppVertexBuffers ? RxUnwrap<RxBuffer>(ppVertexBuffers[Index]) : nullptr;
         if (Buffer != nullptr && IsBoundForOutput(&Buffer->GetDdiResource()))
             Buffer = nullptr;
+        if (Buffer != nullptr && Buffer->GetDdiResource().TakeInputHazard())
+        {
+            Device.GetDeviceFuncs().pfnResourceReadAfterWriteHazard(Device.GetDriverDevice(),
+                                                                    Buffer->GetDdiResource().GetHandle());
+        }
         Pipeline.VertexBuffers[StartSlot + Index] = RxBound<RxBuffer>(Buffer);
         Pipeline.VertexBufferHandles[StartSlot + Index] = Buffer ? Buffer->GetDdiResource().GetHandle()
                                                                  : D3D10DDI_HRESOURCE{};
@@ -756,6 +786,10 @@ RxImmediateContext::IASetIndexBuffer(
     if (Buffer != nullptr && IsBoundForOutput(&Buffer->GetDdiResource()))
         Buffer = nullptr;
     Handle = Buffer ? Buffer->GetDdiResource().GetHandle() : D3D10DDI_HRESOURCE{};
+
+    /* The driver hears about GPU writes before it reads the buffer as indices */
+    if (Buffer != nullptr && Buffer->GetDdiResource().TakeInputHazard())
+        Device.GetDeviceFuncs().pfnResourceReadAfterWriteHazard(Device.GetDriverDevice(), Handle);
 
     Pipeline.IndexBuffer = RxBound<RxBuffer>(Buffer);
     if (Handle.pDrvPrivate == Pipeline.IndexBufferHandle.pDrvPrivate && Format == Pipeline.IndexFormat &&
@@ -943,15 +977,17 @@ RxImmediateContext::SetOutputs(
     /* Outputs are writes: drop them from every read binding and count them for later readers */
     for (Index = 0; Index < TargetCount; Index++)
     {
-        if (Pipeline.RenderTargets[Index])
-            NoteOutput(Pipeline.RenderTargets[Index]->GetBacking(), RxOutput::Merger);
+        View = Pipeline.RenderTargets[Index].Get();
+        if (View != nullptr)
+            NoteOutput(View->GetBacking(), RxOutput::Merger, View->GetRange());
     }
     if (Pipeline.DepthStencilView)
-        NoteOutput(Pipeline.DepthStencilView->GetBacking(), RxOutput::Merger);
+        NoteOutput(Pipeline.DepthStencilView->GetBacking(), RxOutput::Merger, Pipeline.DepthStencilView->GetRange());
     for (Index = Pipeline.OutputUavStart; Index < Pipeline.OutputUavEnd; Index++)
     {
-        if (Pipeline.OutputUavs[Index])
-            NoteOutput(Pipeline.OutputUavs[Index]->GetBacking(), RxOutput::Merger);
+        Uav = Pipeline.OutputUavs[Index].Get();
+        if (Uav != nullptr)
+            NoteOutput(Uav->GetBacking(), RxOutput::Merger, Uav->GetRange());
     }
 
     /* Targets past the new count are cleared, unless UAVs took those slots over */

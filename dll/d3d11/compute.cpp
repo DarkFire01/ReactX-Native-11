@@ -72,8 +72,8 @@ RxImmediateContext::CSSetUnorderedAccessViews(
         if (View == nullptr)
             continue;
 
-        ReleaseComputeUavsOf(View->GetBacking(), StartSlot, NumUAVs);
-        NoteOutput(View->GetBacking(), RxOutput::Compute);
+        ReleaseComputeUavsOf(View->GetBacking(), StartSlot, NumUAVs, View->GetRange());
+        NoteOutput(View->GetBacking(), RxOutput::Compute, View->GetRange());
     }
 
     Pipeline.ComputeUavCount = std::max(Pipeline.ComputeUavCount, StartSlot + NumUAVs);

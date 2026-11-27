@@ -292,24 +292,27 @@ private:
     GetUavSlotCount() const;
 
     /*
-     * A resource about to be written: drop it from every read binding, let other kinds
-     * of output that hold it go, and count the write.
+     * Subresources about to be written: drop them from every read binding, let other kinds
+     * of output that hold them go, and count the write.
      */
     VOID
     NoteOutput(
         _In_ DdiResource* Resource,
-        _In_ RxOutput Kind);
+        _In_ RxOutput Kind,
+        _In_ const RxSubresourceRange& Range = {});
 
-    /* Each lets go of one kind of output over a resource and tells the driver */
+    /* Each lets go of one kind of output over the subresources and tells the driver */
     VOID
     ReleaseMergerOutputsOf(
-        _In_ const DdiResource* Resource);
+        _In_ const DdiResource* Resource,
+        _In_ const RxSubresourceRange& Range = {});
 
     VOID
     ReleaseComputeUavsOf(
         _In_ const DdiResource* Resource,
         _In_ UINT KeepStart,
-        _In_ UINT KeepCount);
+        _In_ UINT KeepCount,
+        _In_ const RxSubresourceRange& Range = {});
 
     VOID
     ReleaseStreamTargetsOf(
@@ -372,14 +375,16 @@ private:
         _In_ UINT Count,
         _In_reads_opt_(Count) ID3D11SamplerState* const* Samplers);
 
-    /* A resource about to be written can not stay bound for reading */
+    /* Subresources about to be written can not stay bound for reading */
     VOID
     UnbindInputsOf(
-        _In_ const DdiResource* Resource);
+        _In_ const DdiResource* Resource,
+        _In_ const RxSubresourceRange& Range = {});
 
     BOOLEAN
     IsBoundForOutput(
-        _In_ const DdiResource* Resource) const;
+        _In_ const DdiResource* Resource,
+        _In_ const RxSubresourceRange& Range = {}) const;
 
     /* Sends every current binding to the driver, after the whole pipeline was replaced */
     VOID

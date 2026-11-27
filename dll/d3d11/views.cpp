@@ -77,19 +77,131 @@ RxStructureCount(
     return Resource.StructureByteStride ? Resource.Width / Resource.StructureByteStride : 0;
 }
 
+static constexpr UINT RxAllViews = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+static constexpr UINT RxReadWrite = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+
+/* What each bind can view a video format as, and the plane every such view reaches */
+static const struct
+{
+    DXGI_FORMAT Video;
+    DXGI_FORMAT View;
+    UINT Binds;
+    UINT Plane;
+} RxVideoViews[] =
+{
+    { DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, RxAllViews, 0 },
+    { DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UINT, RxAllViews, 0 },
+    { DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, RxAllViews, 1 },
+    { DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UINT, RxAllViews, 1 },
+    { DXGI_FORMAT_NV11, DXGI_FORMAT_R8_UNORM, RxAllViews, 0 },
+    { DXGI_FORMAT_NV11, DXGI_FORMAT_R8_UINT, RxAllViews, 0 },
+    { DXGI_FORMAT_NV11, DXGI_FORMAT_R8G8_UNORM, RxAllViews, 1 },
+    { DXGI_FORMAT_NV11, DXGI_FORMAT_R8G8_UINT, RxAllViews, 1 },
+    { DXGI_FORMAT_P208, DXGI_FORMAT_R8_UNORM, RxAllViews, 0 },
+    { DXGI_FORMAT_P208, DXGI_FORMAT_R8_UINT, RxAllViews, 0 },
+    { DXGI_FORMAT_P208, DXGI_FORMAT_R8G8_UNORM, RxAllViews, 1 },
+    { DXGI_FORMAT_P208, DXGI_FORMAT_R8G8_UINT, RxAllViews, 1 },
+    { DXGI_FORMAT_P010, DXGI_FORMAT_R16_UNORM, RxAllViews, 0 },
+    { DXGI_FORMAT_P010, DXGI_FORMAT_R16_UINT, RxAllViews, 0 },
+    { DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM, RxAllViews, 1 },
+    { DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UINT, RxAllViews, 1 },
+    { DXGI_FORMAT_P010, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS, 1 },
+    { DXGI_FORMAT_P016, DXGI_FORMAT_R16_UNORM, RxAllViews, 0 },
+    { DXGI_FORMAT_P016, DXGI_FORMAT_R16_UINT, RxAllViews, 0 },
+    { DXGI_FORMAT_P016, DXGI_FORMAT_R16G16_UNORM, RxAllViews, 1 },
+    { DXGI_FORMAT_P016, DXGI_FORMAT_R16G16_UINT, RxAllViews, 1 },
+    { DXGI_FORMAT_P016, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS, 1 },
+    { DXGI_FORMAT_AYUV, DXGI_FORMAT_R8G8B8A8_UNORM, RxAllViews, 0 },
+    { DXGI_FORMAT_AYUV, DXGI_FORMAT_R8G8B8A8_UINT, RxAllViews, 0 },
+    { DXGI_FORMAT_AYUV, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS, 0 },
+    { DXGI_FORMAT_Y410, DXGI_FORMAT_R10G10B10A2_UNORM, RxReadWrite, 0 },
+    { DXGI_FORMAT_Y410, DXGI_FORMAT_R10G10B10A2_UINT, RxReadWrite, 0 },
+    { DXGI_FORMAT_Y410, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS, 0 },
+    { DXGI_FORMAT_Y416, DXGI_FORMAT_R16G16B16A16_UNORM, RxReadWrite, 0 },
+    { DXGI_FORMAT_Y416, DXGI_FORMAT_R16G16B16A16_UINT, RxReadWrite, 0 },
+    { DXGI_FORMAT_YUY2, DXGI_FORMAT_R8G8B8A8_UNORM, RxReadWrite, 0 },
+    { DXGI_FORMAT_YUY2, DXGI_FORMAT_R8G8B8A8_UINT, RxReadWrite, 0 },
+    { DXGI_FORMAT_YUY2, DXGI_FORMAT_R8G8_B8G8_UNORM, RxReadWrite, 0 },
+    { DXGI_FORMAT_YUY2, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS, 0 },
+    { DXGI_FORMAT_Y210, DXGI_FORMAT_R16G16B16A16_UNORM, RxReadWrite, 0 },
+    { DXGI_FORMAT_Y210, DXGI_FORMAT_R16G16B16A16_UINT, RxReadWrite, 0 },
+    { DXGI_FORMAT_Y216, DXGI_FORMAT_R16G16B16A16_UNORM, RxReadWrite, 0 },
+    { DXGI_FORMAT_Y216, DXGI_FORMAT_R16G16B16A16_UINT, RxReadWrite, 0 },
+};
+
+/* Video formats are viewed only through the formats listed for them; the opaque one not at all */
+static
+BOOLEAN
+RxIsVideoFormat(
+    _In_ DXGI_FORMAT Format)
+{
+    if (Format == DXGI_FORMAT_420_OPAQUE)
+        return TRUE;
+
+    for (const auto& Entry : RxVideoViews)
+    {
+        if (Entry.Video == Format)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Settles the plane a 2D view reaches. A legacy desc takes the plane its format reaches;
+ * a newer one names it and must agree. Formats outside the video table have only plane 0.
+ */
+static
+HRESULT
+RxResolvePlane(
+    _In_ const RxResourceInfo& Resource,
+    _In_ DXGI_FORMAT ViewFormat,
+    _In_ UINT Bind,
+    _In_ BOOLEAN PlaneFromFormat,
+    _Inout_ UINT* Plane)
+{
+    BOOLEAN Listed = FALSE;
+    UINT Reached = 0;
+
+    if (RxIsVideoFormat(Resource.Format))
+    {
+        for (const auto& Entry : RxVideoViews)
+        {
+            if (Entry.Video == Resource.Format && Entry.View == ViewFormat && (Entry.Binds & Bind))
+            {
+                Listed = TRUE;
+                Reached = Entry.Plane;
+                break;
+            }
+        }
+
+        if (!Listed)
+            return E_INVALIDARG;
+    }
+
+    if (!PlaneFromFormat && *Plane != Reached)
+        return E_INVALIDARG;
+
+    *Plane = Reached;
+    return S_OK;
+}
+
 /* Render target views */
 
 HRESULT
 RxRenderTargetTraits::Resolve(
     _In_ const RxResourceInfo& Resource,
-    _In_opt_ const ApiDesc* Requested,
-    _Out_ ApiDesc* Resolved,
+    _In_opt_ const Desc1* Requested,
+    _In_ BOOLEAN PlaneFromFormat,
+    _Out_ Desc1* Resolved,
     _Out_ DdiArgs* Args)
 {
-    ApiDesc Desc = {};
+    Desc1 Desc = {};
+    UINT* Plane = nullptr;
     UINT Mip = 0;
     UINT First = 0;
     UINT Count = 1;
+    HRESULT hr;
 
     *Args = {};
     if (Requested != nullptr)
@@ -172,6 +284,7 @@ RxRenderTargetTraits::Resolve(
             if (Desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
             {
                 Mip = Desc.Texture2D.MipSlice;
+                Plane = &Desc.Texture2D.PlaneSlice;
             }
             else if (Desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)
             {
@@ -179,6 +292,7 @@ RxRenderTargetTraits::Resolve(
                 First = Desc.Texture2DArray.FirstArraySlice;
                 Count = Desc.Texture2DArray.ArraySize = RxRemaining(Desc.Texture2DArray.ArraySize, First,
                                                                     Resource.ArraySize);
+                Plane = &Desc.Texture2DArray.PlaneSlice;
             }
             else if (Desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY)
             {
@@ -187,10 +301,17 @@ RxRenderTargetTraits::Resolve(
                                                                       Resource.ArraySize);
             }
 
+            if (Plane != nullptr)
+            {
+                hr = RxResolvePlane(Resource, Desc.Format, D3D11_BIND_RENDER_TARGET, PlaneFromFormat, Plane);
+                if (FAILED(hr))
+                    return hr;
+            }
+
             /* Multisampled views are never cubes to the driver */
             Args->ResourceDimension = (Resource.IsCube() && Resource.SampleCount == 1) ? D3D10DDIRESOURCE_TEXTURECUBE
                                                                                       : D3D10DDIRESOURCE_TEXTURE2D;
-            Args->Tex2D = { Mip, First, Count };
+            Args->Tex2D = { Mip, First, Count, Plane ? *Plane : 0 };
             break;
 
         case D3D11_RTV_DIMENSION_TEXTURE3D:
@@ -223,15 +344,18 @@ RxRenderTargetTraits::Resolve(
 HRESULT
 RxShaderResourceTraits::Resolve(
     _In_ const RxResourceInfo& Resource,
-    _In_opt_ const ApiDesc* Requested,
-    _Out_ ApiDesc* Resolved,
+    _In_opt_ const Desc1* Requested,
+    _In_ BOOLEAN PlaneFromFormat,
+    _Out_ Desc1* Resolved,
     _Out_ DdiArgs* Args)
 {
-    ApiDesc Desc = {};
+    Desc1 Desc = {};
     UINT* Mips = nullptr;
+    UINT* Plane = nullptr;
     UINT Detailed = 0;
     UINT First = 0;
     UINT Count = 1;
+    HRESULT hr;
 
     *Args = {};
     if (Requested != nullptr)
@@ -298,8 +422,12 @@ RxShaderResourceTraits::Resolve(
         return E_INVALIDARG;
     }
 
-    if (Resource.Dimension != D3D11_RESOURCE_DIMENSION_BUFFER && !RxIsViewFormatOf(Resource.Format, Desc.Format))
+    /* Video formats are checked per plane below */
+    if (Resource.Dimension != D3D11_RESOURCE_DIMENSION_BUFFER && !RxIsVideoFormat(Resource.Format) &&
+        !RxIsViewFormatOf(Resource.Format, Desc.Format))
+    {
         return E_INVALIDARG;
+    }
 
     Args->Format = Desc.Format;
     switch (Desc.ViewDimension)
@@ -353,12 +481,18 @@ RxShaderResourceTraits::Resolve(
                 return E_INVALIDARG;
             Detailed = Desc.Texture2DArray.MostDetailedMip;
             Mips = &Desc.Texture2DArray.MipLevels;
+            Plane = &Desc.Texture2D.PlaneSlice;
             if (Desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY)
             {
                 First = Desc.Texture2DArray.FirstArraySlice;
                 Count = Desc.Texture2DArray.ArraySize = RxRemaining(Desc.Texture2DArray.ArraySize, First,
                                                                     Resource.ArraySize);
+                Plane = &Desc.Texture2DArray.PlaneSlice;
             }
+
+            hr = RxResolvePlane(Resource, Desc.Format, D3D11_BIND_SHADER_RESOURCE, PlaneFromFormat, Plane);
+            if (FAILED(hr))
+                return hr;
             Args->ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
             break;
 
@@ -422,7 +556,7 @@ RxShaderResourceTraits::Resolve(
             Args->Tex1D = { Detailed, First, *Mips, Count };
             break;
         case D3D10DDIRESOURCE_TEXTURE2D:
-            Args->Tex2D = { Detailed, First, *Mips, Count };
+            Args->Tex2D = { Detailed, First, *Mips, Count, *Plane };
             break;
         case D3D10DDIRESOURCE_TEXTURE3D:
             Args->Tex3D = { Detailed, *Mips };
@@ -441,14 +575,17 @@ RxShaderResourceTraits::Resolve(
 HRESULT
 RxDepthStencilViewTraits::Resolve(
     _In_ const RxResourceInfo& Resource,
-    _In_opt_ const ApiDesc* Requested,
-    _Out_ ApiDesc* Resolved,
+    _In_opt_ const Desc1* Requested,
+    _In_ BOOLEAN PlaneFromFormat,
+    _Out_ Desc1* Resolved,
     _Out_ DdiArgs* Args)
 {
-    ApiDesc Desc = {};
+    Desc1 Desc = {};
     UINT Mip = 0;
     UINT First = 0;
     UINT Count = 1;
+
+    UNREFERENCED_PARAMETER(PlaneFromFormat);
 
     *Args = {};
     if (Requested != nullptr)
@@ -548,14 +685,17 @@ RxDepthStencilViewTraits::Resolve(
 HRESULT
 RxUnorderedAccessTraits::Resolve(
     _In_ const RxResourceInfo& Resource,
-    _In_opt_ const ApiDesc* Requested,
-    _Out_ ApiDesc* Resolved,
+    _In_opt_ const Desc1* Requested,
+    _In_ BOOLEAN PlaneFromFormat,
+    _Out_ Desc1* Resolved,
     _Out_ DdiArgs* Args)
 {
-    ApiDesc Desc = {};
+    Desc1 Desc = {};
+    UINT* Plane = nullptr;
     UINT Mip = 0;
     UINT First = 0;
     UINT Count = 1;
+    HRESULT hr;
 
     *Args = {};
     if (Requested != nullptr)
@@ -644,14 +784,20 @@ RxUnorderedAccessTraits::Resolve(
             if (Resource.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || Resource.SampleCount > 1)
                 return E_INVALIDARG;
             Mip = Desc.Texture2DArray.MipSlice;
+            Plane = &Desc.Texture2D.PlaneSlice;
             if (Desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY)
             {
                 First = Desc.Texture2DArray.FirstArraySlice;
                 Count = Desc.Texture2DArray.ArraySize = RxRemaining(Desc.Texture2DArray.ArraySize, First,
                                                                     Resource.ArraySize);
+                Plane = &Desc.Texture2DArray.PlaneSlice;
             }
+
+            hr = RxResolvePlane(Resource, Desc.Format, D3D11_BIND_UNORDERED_ACCESS, PlaneFromFormat, Plane);
+            if (FAILED(hr))
+                return hr;
             Args->ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
-            Args->Tex2D = { Mip, First, Count };
+            Args->Tex2D = { Mip, First, Count, *Plane };
             break;
 
         case D3D11_UAV_DIMENSION_TEXTURE3D:
@@ -679,6 +825,84 @@ RxUnorderedAccessTraits::Resolve(
     return S_OK;
 }
 
+/* Subresources each kind of view reaches, read back from the arguments the driver gets */
+
+static
+RxSubresourceRange
+RxViewRange(
+    _In_ const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW& Args)
+{
+    switch (Args.ResourceDimension)
+    {
+        case D3D10DDIRESOURCE_TEXTURE1D:
+            return { Args.Tex1D.MostDetailedMip, Args.Tex1D.MipLevels, Args.Tex1D.FirstArraySlice, Args.Tex1D.ArraySize };
+        case D3D10DDIRESOURCE_TEXTURE2D:
+            return { Args.Tex2D.MostDetailedMip, Args.Tex2D.MipLevels, Args.Tex2D.FirstArraySlice, Args.Tex2D.ArraySize,
+                     Args.Tex2D.PlaneSlice, 1 };
+        case D3D10DDIRESOURCE_TEXTURE3D:
+            return { Args.Tex3D.MostDetailedMip, Args.Tex3D.MipLevels };
+        case D3D10DDIRESOURCE_TEXTURECUBE:
+            return { Args.TexCube.MostDetailedMip, Args.TexCube.MipLevels, Args.TexCube.First2DArrayFace,
+                     Args.TexCube.NumCubes * 6 };
+        default:
+            return {};
+    }
+}
+
+static
+RxSubresourceRange
+RxViewRange(
+    _In_ const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW& Args)
+{
+    switch (Args.ResourceDimension)
+    {
+        case D3D10DDIRESOURCE_TEXTURE1D:
+            return { Args.Tex1D.MipSlice, 1, Args.Tex1D.FirstArraySlice, Args.Tex1D.ArraySize };
+        case D3D10DDIRESOURCE_TEXTURE2D:
+        case D3D10DDIRESOURCE_TEXTURECUBE:
+            return { Args.Tex2D.MipSlice, 1, Args.Tex2D.FirstArraySlice, Args.Tex2D.ArraySize, Args.Tex2D.PlaneSlice, 1 };
+        case D3D10DDIRESOURCE_TEXTURE3D:
+            return { Args.Tex3D.MipSlice, 1 };
+        default:
+            return {};
+    }
+}
+
+static
+RxSubresourceRange
+RxViewRange(
+    _In_ const D3D11DDIARG_CREATEDEPTHSTENCILVIEW& Args)
+{
+    switch (Args.ResourceDimension)
+    {
+        case D3D10DDIRESOURCE_TEXTURE1D:
+            return { Args.Tex1D.MipSlice, 1, Args.Tex1D.FirstArraySlice, Args.Tex1D.ArraySize };
+        case D3D10DDIRESOURCE_TEXTURE2D:
+        case D3D10DDIRESOURCE_TEXTURECUBE:
+            return { Args.Tex2D.MipSlice, 1, Args.Tex2D.FirstArraySlice, Args.Tex2D.ArraySize };
+        default:
+            return {};
+    }
+}
+
+static
+RxSubresourceRange
+RxViewRange(
+    _In_ const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW& Args)
+{
+    switch (Args.ResourceDimension)
+    {
+        case D3D10DDIRESOURCE_TEXTURE1D:
+            return { Args.Tex1D.MipSlice, 1, Args.Tex1D.FirstArraySlice, Args.Tex1D.ArraySize };
+        case D3D10DDIRESOURCE_TEXTURE2D:
+            return { Args.Tex2D.MipSlice, 1, Args.Tex2D.FirstArraySlice, Args.Tex2D.ArraySize, Args.Tex2D.PlaneSlice, 1 };
+        case D3D10DDIRESOURCE_TEXTURE3D:
+            return { Args.Tex3D.MipSlice, 1 };
+        default:
+            return {};
+    }
+}
+
 /* The shared view object */
 
 template <typename Traits>
@@ -700,11 +924,41 @@ RxView<Traits>::Create(
     _In_opt_ const ApiDesc* Desc,
     _Outptr_ RxView** View)
 {
+    Desc1 Full = {};
+
+    if (Desc == nullptr)
+        return CreateResolved(Device, Resource, nullptr, TRUE, View);
+
+    static_assert(sizeof(ApiDesc) <= sizeof(Desc1));
+    memcpy(&Full, Desc, sizeof(*Desc));
+    return CreateResolved(Device, Resource, &Full, TRUE, View);
+}
+
+template <typename Traits>
+HRESULT
+RxView<Traits>::Create1(
+    _In_ RxDevice& Device,
+    _In_ ID3D11Resource* Resource,
+    _In_opt_ const Desc1* Desc,
+    _Outptr_ RxView** View)
+{
+    return CreateResolved(Device, Resource, Desc, Desc == nullptr, View);
+}
+
+template <typename Traits>
+HRESULT
+RxView<Traits>::CreateResolved(
+    _In_ RxDevice& Device,
+    _In_ ID3D11Resource* Resource,
+    _In_opt_ const Desc1* Desc,
+    _In_ BOOLEAN PlaneFromFormat,
+    _Outptr_ RxView** View)
+{
     const D3DWDDM2_0DDI_DEVICEFUNCS& Funcs = Device.GetWddm2DeviceFuncs();
     typename Traits::DdiArgs Args;
     typename Traits::RuntimeHandle RuntimeHandle;
     RxResourceInfo Info;
-    ApiDesc Resolved;
+    Desc1 Resolved;
     RxView* NewView;
     HRESULT hr;
 
@@ -716,7 +970,7 @@ RxView<Traits>::Create(
         return E_INVALIDARG;
     }
 
-    hr = Traits::Resolve(Info, Desc, &Resolved, &Args);
+    hr = Traits::Resolve(Info, Desc, PlaneFromFormat, &Resolved, &Args);
     if (FAILED(hr))
     {
         RX_TRACE(L"view refused: resource dimension %u format %u mips %u array %u misc %X, view format %u dimension %u",
@@ -733,6 +987,7 @@ RxView<Traits>::Create(
     NewView->Resource = Resource;
     NewView->Backing = RxGetDdiResource(Resource);
     NewView->Desc = Resolved;
+    NewView->Range = RxViewRange(Args);
     NewView->SeenWrites = NewView->Backing->GetWriteCount();
     Args.hDrvResource = NewView->Backing->GetHandle();
 
@@ -792,7 +1047,7 @@ RxView<Traits>::QueryInterface(
     }
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) || riid == __uuidof(ID3D11View) ||
-        riid == __uuidof(Interface))
+        riid == __uuidof(typename Traits::LegacyInterface) || riid == __uuidof(Interface))
     {
         *ppvObject = static_cast<Interface*>(this);
         this->AddRef();

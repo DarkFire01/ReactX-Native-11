@@ -407,3 +407,53 @@ RxDevice::CreateUnorderedAccessView(
 
     return RxHandOut(RxUnorderedAccessView::Create(*this, pResource, pDesc, &View), View, ppUAView);
 }
+
+/* The newer view descs name the plane of a planar texture outright */
+
+HRESULT
+STDMETHODCALLTYPE
+RxDevice::CreateShaderResourceView1(
+    _In_ ID3D11Resource* pResource,
+    _In_opt_ const D3D11_SHADER_RESOURCE_VIEW_DESC1* pDesc1,
+    _COM_Outptr_opt_ ID3D11ShaderResourceView1** ppSRView1)
+{
+    RxShaderResourceView* View = nullptr;
+
+    RxClearOutput(ppSRView1);
+    if (pResource == nullptr)
+        return E_INVALIDARG;
+
+    return RxHandOut(RxShaderResourceView::Create1(*this, pResource, pDesc1, &View), View, ppSRView1);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxDevice::CreateRenderTargetView1(
+    _In_ ID3D11Resource* pResource,
+    _In_opt_ const D3D11_RENDER_TARGET_VIEW_DESC1* pDesc1,
+    _COM_Outptr_opt_ ID3D11RenderTargetView1** ppRTView1)
+{
+    RxRenderTargetView* View = nullptr;
+
+    RxClearOutput(ppRTView1);
+    if (pResource == nullptr)
+        return E_INVALIDARG;
+
+    return RxHandOut(RxRenderTargetView::Create1(*this, pResource, pDesc1, &View), View, ppRTView1);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxDevice::CreateUnorderedAccessView1(
+    _In_ ID3D11Resource* pResource,
+    _In_opt_ const D3D11_UNORDERED_ACCESS_VIEW_DESC1* pDesc1,
+    _COM_Outptr_opt_ ID3D11UnorderedAccessView1** ppUAView1)
+{
+    RxUnorderedAccessView* View = nullptr;
+
+    RxClearOutput(ppUAView1);
+    if (pResource == nullptr)
+        return E_INVALIDARG;
+
+    return RxHandOut(RxUnorderedAccessView::Create1(*this, pResource, pDesc1, &View), View, ppUAView1);
+}

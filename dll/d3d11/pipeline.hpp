@@ -57,6 +57,38 @@ enum class RxOutput
     Stream
 };
 
+/* Mips, array slices and planes a binding reaches; the defaults reach the whole resource */
+struct RxSubresourceRange
+{
+    UINT FirstMip = 0;
+    UINT MipCount = UINT_MAX;
+    UINT FirstSlice = 0;
+    UINT SliceCount = UINT_MAX;
+    UINT FirstPlane = 0;
+    UINT PlaneCount = UINT_MAX;
+
+    static
+    BOOLEAN
+    SpansMeet(
+        _In_ UINT FirstA,
+        _In_ UINT CountA,
+        _In_ UINT FirstB,
+        _In_ UINT CountB)
+    {
+        return (UINT64)FirstA < (UINT64)FirstB + CountB && (UINT64)FirstB < (UINT64)FirstA + CountA;
+    }
+
+    /* TRUE when both reach at least one common subresource */
+    BOOLEAN
+    Overlaps(
+        _In_ const RxSubresourceRange& Other) const
+    {
+        return SpansMeet(FirstMip, MipCount, Other.FirstMip, Other.MipCount) &&
+               SpansMeet(FirstSlice, SliceCount, Other.FirstSlice, Other.SliceCount) &&
+               SpansMeet(FirstPlane, PlaneCount, Other.FirstPlane, Other.PlaneCount);
+    }
+};
+
 /* Feature level 11.1 slot count; lower levels use the first eight */
 constexpr UINT RxUavSlotCount = D3D11_1_UAV_SLOT_COUNT;
 
