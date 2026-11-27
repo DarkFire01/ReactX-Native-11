@@ -54,8 +54,6 @@ RxDevice::~RxDevice()
     for (const RemovedEvent& Each : RemovedEvents)
         CloseHandle(Each.Event);
 
-    DeleteCriticalSection(&ThreadLock);
-
     /* The driver sees its state bindings emptied first, then bound objects and defaults go while it lives */
     if (IsDriverDeviceCreated)
         Context.EmptyDriverStates();
@@ -98,6 +96,9 @@ RxDevice::~RxDevice()
     }
 
     delete Adapter;
+
+    /* Emptying the context above still takes the multithread lock */
+    DeleteCriticalSection(&ThreadLock);
 }
 
 VOID
