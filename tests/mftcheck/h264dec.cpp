@@ -22,6 +22,7 @@ struct McDecodeSetup
     BOOLEAN Timestamps = TRUE;
     BOOLEAN FlushMidway = FALSE;
     BOOLEAN DrainWithoutEos = FALSE;
+    BOOLEAN Software = FALSE;
     GUID Output = MFVideoFormat_NV12;
     UINT ChunkSize = 0;
 };
@@ -432,6 +433,22 @@ McRunDecode(
         return 1;
 
     Decoder->GetAttributes(&Attributes);
+
+    /* Turning acceleration off asks for the software decoder, on Windows and in ReactX */
+    if (Setup.Software)
+    {
+        ComPtr<ICodecAPI> Codec;
+        VARIANT Value;
+
+        VariantInit(&Value);
+        Value.vt = VT_UI4;
+        Value.ulVal = 0;
+        hr = Decoder.As(&Codec);
+        if (SUCCEEDED(hr))
+            hr = Codec->SetValue(&CODECAPI_AVDecVideoAcceleration_H264, &Value);
+        sprintf_s(Name, "%s.acceleration_off", Key);
+        McReport(Name, "%s", McHr(hr).c_str());
+    }
     if (Setup.LowLatency && Attributes != nullptr)
     {
         sprintf_s(Name, "%s.low_latency", Key);
@@ -835,6 +852,8 @@ McRunH264DecoderSuite(VOID)
         { "main_b", 640, 360, 24, eAVEncH264VProfile_Main, 2 },
         { "base", 352, 288, 12, eAVEncH264VProfile_Base, 0 },
         { "high_b", 1280, 720, 12, eAVEncH264VProfile_High, 1 },
+        { "high_b3", 640, 360, 30, eAVEncH264VProfile_High, 3 },
+        { "base_long", 320, 240, 45, eAVEncH264VProfile_Base, 0 },
     };
     ComPtr<IMFDXGIDeviceManager> Manager;
     ComPtr<ID3D11Device> Device;
@@ -875,6 +894,24 @@ McRunH264DecoderSuite(VOID)
 
             Setup.UseD3D = TRUE;
             sprintf_s(Key, "%s.d3d", Clip.Name);
+            Failures += McRunDecode(Key, Clip, Units, Setup, Manager.Get());
+        }
+
+        {
+            McDecodeSetup Setup;
+
+            Setup.Software = TRUE;
+            sprintf_s(Key, "%s.swaccel", Clip.Name);
+            Failures += McRunDecode(Key, Clip, Units, Setup, nullptr);
+        }
+
+        if (Manager != nullptr)
+        {
+            McDecodeSetup Setup;
+
+            Setup.Software = TRUE;
+            Setup.UseD3D = TRUE;
+            sprintf_s(Key, "%s.swaccel_d3d", Clip.Name);
             Failures += McRunDecode(Key, Clip, Units, Setup, Manager.Get());
         }
 
@@ -974,6 +1011,13 @@ McRunH264DecoderSuite(VOID)
             McDecodeSetup Setup;
 
             Failures += McRunDecode("resize.sw", Resize, First, Setup, nullptr);
+        }
+
+        {
+            McDecodeSetup Setup;
+
+            Setup.Software = TRUE;
+            Failures += McRunDecode("resize.swaccel", Resize, First, Setup, nullptr);
         }
 
         if (Manager != nullptr)
