@@ -291,6 +291,12 @@ private:
     LONG RefCount = 1;
     UINT CreationFlags = 0;
     std::vector<RxAdapterInfo> Adapters;
+
+    /* What the snapshot was taken under; IsCurrent turns false once any of it changes */
+    ULONG DisplayUniqueness = 0;
+    UINT AdapterCount = 0;
+    BOOL RemoteSession = FALSE;
+
     RxPrivateDataStore PrivateData;
     RxEventRegistry AdapterEvents;
     RxEventRegistry OcclusionEvents;

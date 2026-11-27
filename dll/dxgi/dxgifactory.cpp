@@ -27,6 +27,54 @@ RxAdapterRank(
     return IsBasicRender ? 4 : 3;
 }
 
+/* gdi32's display settings uniqueness, which win32k moves on every display change; 0 without it */
+static
+ULONG
+RxQueryDisplayUniqueness(VOID)
+{
+    typedef ULONG (APIENTRY* PFN_RX_DISPLAY_UNIQUENESS)(VOID);
+    static PFN_RX_DISPLAY_UNIQUENESS Query = []()
+    {
+        HMODULE Gdi32 = GetModuleHandleW(L"gdi32.dll");
+
+        return Gdi32 ? reinterpret_cast<PFN_RX_DISPLAY_UNIQUENESS>(GetProcAddress(Gdi32, "GdiEntry13")) : nullptr;
+    }();
+
+    return Query ? Query() : 0;
+}
+
+/* How many adapters the kernel has; the count is all the first call of the enumeration asks for */
+static
+UINT
+RxCountKernelAdapters(VOID)
+{
+    const KmtThunks* Kmt = RxGetKmtThunks();
+    D3DKMT_ENUMADAPTERS2 Enum = {};
+
+    if (Kmt == nullptr || Kmt->EnumAdapters2 == nullptr || !NT_SUCCESS(Kmt->EnumAdapters2(&Enum)))
+        return 0;
+    return Enum.NumAdapters;
+}
+
+/* After the primary, each adapter's outputs go in source order */
+static
+VOID
+RxSortOutputs(
+    _Inout_ std::vector<RxAdapterInfo>& Adapters,
+    _In_ const std::vector<BOOLEAN>& OwnsPrimary)
+{
+    for (SIZE_T Index = 0; Index < Adapters.size(); Index++)
+    {
+        std::vector<RxOutputInfo>& Outputs = Adapters[Index].Outputs;
+
+        std::stable_sort(Outputs.begin() + (OwnsPrimary[Index] ? 1 : 0), Outputs.end(),
+                         [](const RxOutputInfo& First, const RxOutputInfo& Second)
+                         {
+                             return First.VidPnSourceId < Second.VidPnSourceId;
+                         });
+    }
+}
+
 /*
  * Without the display configuration calls, each attached GDI display is asked for its
  * adapter and source through the kernel thunks; the primary display comes first.
@@ -88,6 +136,8 @@ RxCollectOutputsFromGdi(
             Adapters[Index].Outputs.push_back(Output);
         }
     }
+
+    RxSortOutputs(Adapters, OwnsPrimary);
 }
 
 /* Hands each active display source to the adapter that scans it out */
@@ -181,17 +231,7 @@ RxCollectOutputs(
         }
     }
 
-    /* After the primary, outputs go in source order */
-    for (Index = 0; Index < Adapters.size(); Index++)
-    {
-        std::vector<RxOutputInfo>& Outputs = Adapters[Index].Outputs;
-
-        std::stable_sort(Outputs.begin() + (OwnsPrimary[Index] ? 1 : 0), Outputs.end(),
-                         [](const RxOutputInfo& First, const RxOutputInfo& Second)
-                         {
-                             return First.VidPnSourceId < Second.VidPnSourceId;
-                         });
-    }
+    RxSortOutputs(Adapters, OwnsPrimary);
 }
 
 HRESULT
@@ -239,10 +279,15 @@ RxDxgiFactory::RefreshAdapterList()
     if (Kmt == nullptr || Kmt->EnumAdapters2 == nullptr)
         return DXGI_ERROR_UNSUPPORTED;
 
+    /* Taken first, so a change while the snapshot is made leaves it out of date */
+    DisplayUniqueness = RxQueryDisplayUniqueness();
+    RemoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
+
     /* The first call only counts */
     Status = Kmt->EnumAdapters2(&Enum);
     if (!NT_SUCCESS(Status))
         return RxHresultFromStatus(Status);
+    AdapterCount = Enum.NumAdapters;
 
     Infos.resize(Enum.NumAdapters);
     Enum.pAdapters = Infos.data();
@@ -630,8 +675,9 @@ BOOL
 STDMETHODCALLTYPE
 RxDxgiFactory::IsCurrent(VOID)
 {
-    /* Adapter and display changes are not watched yet, so the snapshot stays current */
-    return TRUE;
+    /* A mode change, a display coming or going, a new adapter or a switch to or from a remote session */
+    return RxQueryDisplayUniqueness() == DisplayUniqueness && RxCountKernelAdapters() == AdapterCount &&
+           (GetSystemMetrics(SM_REMOTESESSION) != 0) == (RemoteSession != FALSE);
 }
 
 BOOL
