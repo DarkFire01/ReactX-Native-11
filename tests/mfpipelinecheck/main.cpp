@@ -8,7 +8,10 @@
 #include "check.hpp"
 
 #include <d3d10.h>
+#include <wmcodecdsp.h>
 #include <stdio.h>
+
+typedef HRESULT (STDAPICALLTYPE *PFN_GET_CLASS_OBJECT)(REFCLSID, REFIID, LPVOID*);
 
 /*
  * The MF modules are delay loaded. Each one is loaded up front, by path from
@@ -49,6 +52,60 @@ LoadModule(
     return TRUE;
 }
 
+/*
+ * Puts the class factories of the ReactX transforms in place of the system ones.
+ * MFTEnumEx still finds the system registrations, which use the same class IDs,
+ * so activating them creates the ReactX objects.
+ */
+static
+VOID
+RegisterTransforms(
+    _In_ const std::wstring& Directory)
+{
+    static const struct
+    {
+        PCWSTR Module;
+        const CLSID* Clsid;
+    } Classes[] =
+    {
+        { L"msmpeg2vdec.dll", &CLSID_MSH264DecoderMFT },
+        { L"msvproc.dll", &CLSID_VideoProcessorMFT },
+        { L"mfh264enc.dll", &CLSID_CMSH264EncoderMFT },
+        { L"msauddecmft.dll", &CLSID_CMSAACDecMFT },
+        { L"msauddecmft.dll", &CLSID_CMSMPEGAudDecMFT },
+    };
+    PFN_GET_CLASS_OBJECT GetClassObject;
+    IClassFactory* Factory;
+    WCHAR Path[MAX_PATH];
+    HMODULE Module;
+    DWORD Cookie;
+    HRESULT hr;
+    ULONG Index;
+
+    for (Index = 0; Index < _countof(Classes); Index++)
+    {
+        swprintf_s(Path, L"%s\\%s", Directory.c_str(), Classes[Index].Module);
+        Module = LoadLibraryExW(Path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        GetClassObject = Module != nullptr ?
+            reinterpret_cast<PFN_GET_CLASS_OBJECT>(GetProcAddress(Module, "DllGetClassObject")) : nullptr;
+        if (GetClassObject == nullptr)
+        {
+            CheckNote("%ls did not load (%lu)", Classes[Index].Module, GetLastError());
+            continue;
+        }
+
+        hr = GetClassObject(*Classes[Index].Clsid, IID_IClassFactory, reinterpret_cast<LPVOID*>(&Factory));
+        if (SUCCEEDED(hr))
+        {
+            /* The registration lasts until the process ends */
+            hr = CoRegisterClassObject(*Classes[Index].Clsid, Factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE,
+                                       &Cookie);
+            Factory->Release();
+        }
+        CheckNote("%ls class %lu: 0x%08lX", Classes[Index].Module, Index, (ULONG)hr);
+    }
+}
+
 static
 VOID
 CreateDevice(
@@ -85,7 +142,7 @@ VOID
 Usage(VOID)
 {
     fprintf(stderr,
-            "mfpipelinecheck [-rx mf,mfreadwrite,mfsrcsnk,mfplat|all] [-dir <reactx dir>] [-clips <dir>]\n"
+            "mfpipelinecheck [-rx mf,mfreadwrite,mfsrcsnk,mfplat,mft|all] [-dir <reactx dir>] [-clips <dir>]\n"
             "                [-out <dir>] [-make] [section...]\n"
             "sections: resolver topology session reader writer sources sinks (default: all)\n");
 }
@@ -132,6 +189,8 @@ wmain(
                     Context.ReactXSrcSnk = TRUE;
                 else if (_wcsicmp(Name, L"mfplat") == 0)
                     Context.ReactXPlat = TRUE;
+                else if (_wcsicmp(Name, L"mft") == 0)
+                    Context.ReactXTransforms = TRUE;
             }
         }
         else if (_wcsicmp(argv[Index], L"-dir") == 0 && Index + 1 < argc)
@@ -174,6 +233,8 @@ wmain(
         Context.SrcSnk = nullptr;
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (Context.ReactXTransforms)
+        RegisterTransforms(Directory);
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     if (FAILED(hr))
     {

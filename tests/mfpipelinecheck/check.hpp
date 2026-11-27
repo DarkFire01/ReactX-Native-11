@@ -47,6 +47,9 @@ struct CheckContext
     BOOLEAN ReactXSrcSnk;
     BOOLEAN ReactXPlat;
 
+    /* The ReactX decoders, encoder and processor stand in for the system classes */
+    BOOLEAN ReactXTransforms;
+
     /* The ReactX mfsrcsnk.dll, loaded by path, for checks that drive its classes directly */
     HMODULE SrcSnk;
 
