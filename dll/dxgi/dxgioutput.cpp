@@ -394,6 +394,15 @@ RxDxgiOutput::GetDesc(
     {
         pDesc->AttachedToDesktop = (pDesc->Monitor != NULL);
         pDesc->Rotation = (DXGI_MODE_ROTATION)(Current.dmDisplayOrientation + DXGI_MODE_ROTATION_IDENTITY);
+
+        /* Without a monitor yet the source still has its place on the desktop */
+        if (pDesc->Monitor == NULL && (Current.dmFields & DM_POSITION))
+        {
+            pDesc->DesktopCoordinates.left = Current.dmPosition.x;
+            pDesc->DesktopCoordinates.top = Current.dmPosition.y;
+            pDesc->DesktopCoordinates.right = Current.dmPosition.x + (LONG)Current.dmPelsWidth;
+            pDesc->DesktopCoordinates.bottom = Current.dmPosition.y + (LONG)Current.dmPelsHeight;
+        }
     }
 
     return S_OK;
