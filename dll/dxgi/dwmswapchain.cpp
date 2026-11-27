@@ -107,17 +107,25 @@ RxDwmSwapChain::TakeOwnership()
     return S_OK;
 }
 
-/* Giving the source up lets GDI's display driver present to it again */
+/*
+ * Giving the source up lets GDI's display driver present to it again. Only this source is let go:
+ * the device may own the adapter's other sources for the DWM's other outputs.
+ */
 VOID
 RxDwmSwapChain::ReleaseOwnership()
 {
     const KmtThunks* Kmt = RxGetKmtThunks();
+    D3DKMT_VIDPNSOURCEOWNER_TYPE Type = D3DKMT_VIDPNSOURCEOWNER_UNOWNED;
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId = Output->GetVidPnSourceId();
     D3DKMT_SETVIDPNSOURCEOWNER1 Owner = {};
 
     if (!OwnsSource)
         return;
 
     Owner.Version0.hDevice = Device->GetKernelDevice();
+    Owner.Version0.pType = &Type;
+    Owner.Version0.pVidPnSourceId = &SourceId;
+    Owner.Version0.VidPnSourceCount = 1;
     if (Kmt->SetVidPnSourceOwner1 != nullptr)
         Kmt->SetVidPnSourceOwner1(&Owner);
     else
@@ -318,12 +326,11 @@ RxDwmSwapChain::Present(
         return DXGI_STATUS_OCCLUDED;
     if (Flags & DXGI_PRESENT_TEST)
     {
-        static LONG LastTest;
-
         /* Only changes are traced; the compositor asks often */
         hr = RxCheckSourceOwnership(Output);
-        if (InterlockedExchange(&LastTest, hr) != hr)
+        if (hr != LastTest)
             RX_TRACE(L"test present on source %u: 0x%08lX", Output->GetVidPnSourceId(), hr);
+        LastTest = hr;
         return hr;
     }
 

@@ -102,5 +102,7 @@ private:
     std::array<RxPresentContext, 8> Contexts;
     UINT NextContext = 0;
     UINT PresentCount = 0;
+    /* What the last test present said, so only changes on this output are traced */
+    HRESULT LastTest = S_OK;
     RxPrivateDataStore PrivateData;
 };
