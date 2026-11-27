@@ -1,0 +1,62 @@
+/*
+ * PROJECT:     ReactX Media Foundation
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Exports of this area that are not written yet
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+/* Only windows.h, so the placeholders do not clash with the SDK prototypes */
+#include <windows.h>
+
+#define MP_PLACEHOLDER(Name)     EXTERN_C     HRESULT     WINAPI     Name(VOID)     {         return E_NOTIMPL;     }
+
+MP_PLACEHOLDER(FormatTagFromWfx)
+MP_PLACEHOLDER(GetAMSubtypeFromD3DFormat)
+MP_PLACEHOLDER(GetD3DFormatFromMFSubtype)
+MP_PLACEHOLDER(MFAverageTimePerFrameToFrameRate)
+MP_PLACEHOLDER(MFCalculateBitmapImageSize)
+MP_PLACEHOLDER(MFCalculateImageSize)
+MP_PLACEHOLDER(MFCompareFullToPartialMediaType)
+MP_PLACEHOLDER(MFConvertColorInfoFromDXVA)
+MP_PLACEHOLDER(MFConvertColorInfoToDXVA)
+MP_PLACEHOLDER(MFConvertFromFP16Array)
+MP_PLACEHOLDER(MFConvertToFP16Array)
+MP_PLACEHOLDER(MFCopyImage)
+MP_PLACEHOLDER(MFCreateAMMediaTypeFromMFMediaType)
+MP_PLACEHOLDER(MFCreateAudioMediaType)
+MP_PLACEHOLDER(MFCreateMFVideoFormatFromMFMediaType)
+MP_PLACEHOLDER(MFCreateMediaType)
+MP_PLACEHOLDER(MFCreateMediaTypeFromProperties)
+MP_PLACEHOLDER(MFCreateMediaTypeFromRepresentation)
+MP_PLACEHOLDER(MFCreateMuxStreamMediaType)
+MP_PLACEHOLDER(MFCreatePropertiesFromMediaType)
+MP_PLACEHOLDER(MFCreateVideoMediaType)
+MP_PLACEHOLDER(MFCreateVideoMediaTypeFromBitMapInfoHeader)
+MP_PLACEHOLDER(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx)
+MP_PLACEHOLDER(MFCreateVideoMediaTypeFromSubtype)
+MP_PLACEHOLDER(MFCreateVideoMediaTypeFromVideoInfoHeader)
+MP_PLACEHOLDER(MFCreateVideoMediaTypeFromVideoInfoHeader2)
+MP_PLACEHOLDER(MFCreateWaveFormatExFromMFMediaType)
+MP_PLACEHOLDER(MFDeserializeMediaTypeFromStream)
+MP_PLACEHOLDER(MFFrameRateToAverageTimePerFrame)
+MP_PLACEHOLDER(MFGetPlaneSize)
+MP_PLACEHOLDER(MFGetStrideForBitmapInfoHeader)
+MP_PLACEHOLDER(MFGetUncompressedVideoFormat)
+MP_PLACEHOLDER(MFInitAMMediaTypeFromMFMediaType)
+MP_PLACEHOLDER(MFInitMediaTypeFromAMMediaType)
+MP_PLACEHOLDER(MFInitMediaTypeFromMFVideoFormat)
+MP_PLACEHOLDER(MFInitMediaTypeFromMPEG1VideoInfo)
+MP_PLACEHOLDER(MFInitMediaTypeFromMPEG2VideoInfo)
+MP_PLACEHOLDER(MFInitMediaTypeFromVideoInfoHeader)
+MP_PLACEHOLDER(MFInitMediaTypeFromVideoInfoHeader2)
+MP_PLACEHOLDER(MFInitMediaTypeFromWaveFormatEx)
+MP_PLACEHOLDER(MFInitVideoFormat)
+MP_PLACEHOLDER(MFInitVideoFormat_RGB)
+MP_PLACEHOLDER(MFIsBottomUpFormat)
+MP_PLACEHOLDER(MFMapDX9FormatToDXGIFormat)
+MP_PLACEHOLDER(MFMapDXGIFormatToDX9Format)
+MP_PLACEHOLDER(MFSerializeMediaTypeToStream)
+MP_PLACEHOLDER(MFUnwrapMediaType)
+MP_PLACEHOLDER(MFValidateMediaTypeSize)
+MP_PLACEHOLDER(MFWrapMediaType)
+MP_PLACEHOLDER(ValidateWaveFormat)
