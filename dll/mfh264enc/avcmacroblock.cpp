@@ -434,24 +434,6 @@ AvcPredictChroma8x8(
     }
 }
 
-/* Whole sample luma copy; motion vectors stay on whole samples */
-static
-VOID
-AvcCompensateLuma(
-    _In_ AvcPicture* Reference,
-    _In_ INT X,
-    _In_ INT Y,
-    _In_reads_(2) const INT* Mv,
-    _Out_writes_(256) UINT8* Pred)
-{
-    INT Stride = Reference->Stride(0);
-    const UINT8* Source = Reference->Plane(0) + (SSIZE_T)(Y + (Mv[1] >> 2)) * Stride + X + (Mv[0] >> 2);
-    UINT Row;
-
-    for (Row = 0; Row < 16; Row++)
-        memcpy(Pred + Row * 16, Source + (SSIZE_T)Row * Stride, 16);
-}
-
 /* Chroma sample interpolation (8.4.2.2.2) at eighth sample precision */
 static
 VOID
@@ -662,6 +644,66 @@ AvcEncoder::PredictMv(
     Mv[1] = AvcMedian(A.Mv[1], B.Mv[1], C.Mv[1]);
 }
 
+static
+INT
+AvcMinPositive(
+    _In_ INT First,
+    _In_ INT Second)
+{
+    if (First >= 0 && Second >= 0)
+        return First < Second ? First : Second;
+    return First > Second ? First : Second;
+}
+
+VOID
+AvcEncoder::PredictDirect(
+    _In_ const PICTURE_CONTEXT& Picture,
+    _In_ UINT MbX,
+    _In_ UINT MbY,
+    _Out_writes_(2) INT* RefIdx,
+    _Out_writes_(2) INT (*Mv)[2]) const
+{
+    const AVC_MB_INFO& Colocated = (*Picture.Colocated)[(SIZE_T)MbY * WidthInMbs + MbX];
+    BOOLEAN IsColocatedStill;
+    BOOLEAN IsZeroPrediction;
+    UINT List;
+
+    for (List = 0; List < 2; List++)
+    {
+        AVC_MV_NEIGHBOR A = AvcMvNeighbor(Neighbor((INT)MbX - 1, MbY, Picture.Slice), List);
+        AVC_MV_NEIGHBOR B = AvcMvNeighbor(Neighbor(MbX, (INT)MbY - 1, Picture.Slice), List);
+        AVC_MV_NEIGHBOR C = AvcMvNeighbor(Neighbor(MbX + 1, (INT)MbY - 1, Picture.Slice), List);
+
+        if (!C.IsAvailable)
+            C = AvcMvNeighbor(Neighbor((INT)MbX - 1, (INT)MbY - 1, Picture.Slice), List);
+        RefIdx[List] = AvcMinPositive(A.RefIdx, AvcMinPositive(B.RefIdx, C.RefIdx));
+    }
+
+    IsZeroPrediction = (RefIdx[0] < 0 && RefIdx[1] < 0);
+    if (IsZeroPrediction)
+    {
+        RefIdx[0] = 0;
+        RefIdx[1] = 0;
+    }
+
+    /* colZeroFlag: the co-located block barely moves against its own first reference */
+    IsColocatedStill = !Colocated.IsIntra && Colocated.RefIdx[0] == 0 && Colocated.Mv[0][0] >= -1 &&
+                       Colocated.Mv[0][0] <= 1 && Colocated.Mv[0][1] >= -1 && Colocated.Mv[0][1] <= 1;
+
+    for (List = 0; List < 2; List++)
+    {
+        if (IsZeroPrediction || RefIdx[List] < 0 || (RefIdx[List] == 0 && IsColocatedStill))
+        {
+            Mv[List][0] = 0;
+            Mv[List][1] = 0;
+        }
+        else
+        {
+            PredictMv(MbX, MbY, List, Picture.Slice, Mv[List]);
+        }
+    }
+}
+
 VOID
 AvcEncoder::PredictSkipMv(
     _In_ UINT MbX,
@@ -779,8 +821,40 @@ AvcEncoder::SearchMotion(
             Try(CenterX + Square[Index][0], CenterY + Square[Index][1]);
     }
 
-    Best[0] = BestX * 4;
-    Best[1] = BestY * 4;
+    /* Half, then quarter sample refinement around the best whole sample vector */
+    {
+        alignas(16) UINT8 Candidate[256];
+        INT BestMv[2] = { BestX * 4, BestY * 4 };
+        INT Distance;
+
+        for (Distance = 2; Distance >= 1; Distance--)
+        {
+            INT CenterMv[2] = { BestMv[0], BestMv[1] };
+
+            for (Index = 0; Index < 8; Index++)
+            {
+                INT TryMv[2] = { CenterMv[0] + Square[Index][0] * Distance, CenterMv[1] + Square[Index][1] * Distance };
+                UINT Value;
+
+                if (TryMv[0] < MinX * 4 || TryMv[0] > MaxX * 4 || TryMv[1] < MinY * 4 || TryMv[1] > MaxY * 4)
+                    continue;
+
+                AvcCompensateLuma(Reference, BaseX, BaseY, TryMv, Candidate);
+                Value = AvcSad16x16(Source, SourceStride, Candidate, 16) +
+                        (UINT)Picture.Lambda * (AvcSeBits(TryMv[0] - Predicted[0]) + AvcSeBits(TryMv[1] - Predicted[1]));
+                if (Value < BestCost)
+                {
+                    BestCost = Value;
+                    BestMv[0] = TryMv[0];
+                    BestMv[1] = TryMv[1];
+                }
+            }
+        }
+
+        Best[0] = BestMv[0];
+        Best[1] = BestMv[1];
+    }
+
     return BestCost;
 }
 
@@ -1039,8 +1113,10 @@ AvcEncoder::CodeMacroblock(
         }
         else
         {
-            UINT Costs[3];
+            UINT Costs[4];
             INT Zero[2] = { 0, 0 };
+            INT DirectRef[2];
+            INT DirectMv[2][2];
 
             PredictMv(MbX, MbY, 0, Picture.Slice, Mvp[0]);
             PredictMv(MbX, MbY, 1, Picture.Slice, Mvp[1]);
@@ -1055,14 +1131,41 @@ AvcEncoder::CodeMacroblock(
                        (UINT)Picture.Lambda * (AvcSeBits(Mv[0][0] - Mvp[0][0]) + AvcSeBits(Mv[0][1] - Mvp[0][1]) +
                                                AvcSeBits(Mv[1][0] - Mvp[1][0]) + AvcSeBits(Mv[1][1] - Mvp[1][1]));
 
+            /* Direct prediction needs no motion vectors, and becomes B_Skip without residual */
+            PredictDirect(Picture, MbX, MbY, DirectRef, DirectMv);
+            if (DirectRef[0] >= 0)
+                AvcCompensateLuma(Picture.RefL0, MbX * 16, MbY * 16, DirectMv[0], LumaPred);
+            if (DirectRef[1] >= 0)
+                AvcCompensateLuma(Picture.RefL1, MbX * 16, MbY * 16, DirectMv[1], DirectRef[0] >= 0 ? OtherPred : LumaPred);
+            if (DirectRef[0] >= 0 && DirectRef[1] >= 0)
+            {
+                for (UINT Index = 0; Index < 256; Index++)
+                    LumaPred[Index] = (UINT8)((LumaPred[Index] + OtherPred[Index] + 1) >> 1);
+            }
+            Costs[3] = AvcSad16x16(SourceLuma, LumaStride, LumaPred, 16);
+
             InterList = 0;
-            if (Costs[1] < Costs[InterList])
-                InterList = 1;
-            if (Costs[2] < Costs[InterList])
-                InterList = 2;
+            for (UINT Index = 1; Index < 4; Index++)
+            {
+                if (Costs[Index] < Costs[InterList])
+                    InterList = Index;
+            }
             InterCost = Costs[InterList];
-            UsesList[0] = (InterList != 1);
-            UsesList[1] = (InterList != 0);
+
+            if (InterList == 3)
+            {
+                for (UINT List = 0; List < 2; List++)
+                {
+                    UsesList[List] = (DirectRef[List] >= 0);
+                    Mv[List][0] = DirectMv[List][0];
+                    Mv[List][1] = DirectMv[List][1];
+                }
+            }
+            else
+            {
+                UsesList[0] = (InterList != 1);
+                UsesList[1] = (InterList != 0);
+            }
         }
     }
 
@@ -1281,8 +1384,9 @@ AvcEncoder::CodeMacroblock(
         Info.Mv[List][1] = (INT16)(Info.RefIdx[List] == 0 ? Mv[List][1] : 0);
     }
 
-    if (Picture.Type == AvcPictureP && !IsIntra && Residual.LumaCbp == 0 && Residual.ChromaCbp == 0 &&
-        Mv[0][0] == SkipMv[0] && Mv[0][1] == SkipMv[1])
+    if (!IsIntra && Residual.LumaCbp == 0 && Residual.ChromaCbp == 0 &&
+        ((Picture.Type == AvcPictureP && Mv[0][0] == SkipMv[0] && Mv[0][1] == SkipMv[1]) ||
+         (Picture.Type == AvcPictureB && InterList == 3)))
     {
         Info.IsSkip = TRUE;
         (*SkipRun)++;
@@ -1318,12 +1422,13 @@ AvcEncoder::CodeMacroblock(
         }
         else
         {
+            /* B_Direct_16x16 is mb_type 0 and carries no motion vector differences */
             if (Picture.Type == AvcPictureP)
                 Bits.WriteUe(0);
             else
-                Bits.WriteUe(InterList + 1);
+                Bits.WriteUe(InterList == 3 ? 0 : InterList + 1);
 
-            for (UINT List = 0; List < 2; List++)
+            for (UINT List = 0; List < 2 && InterList != 3; List++)
             {
                 if (!UsesList[List])
                     continue;

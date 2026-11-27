@@ -82,6 +82,17 @@ public:
     VOID
     ExtendBorders();
 
+    /* Builds the b, h and j half sample planes of a reference picture */
+    VOID
+    BuildHalfSamples();
+
+    const UINT8*
+    HalfPlane(
+        _In_ UINT Index) const
+    {
+        return HalfOrigin[Index];
+    }
+
     UINT8*
     Plane(
         _In_ UINT Index)
@@ -101,7 +112,9 @@ public:
 
 private:
     std::vector<UINT8> Storage;
+    std::vector<UINT8> HalfStorage;
     UINT8* Origin[3] = {};
+    UINT8* HalfOrigin[3] = {};
     INT LumaStride = 0;
     INT ChromaStride = 0;
 };
@@ -200,6 +213,15 @@ struct AVC_MB_INFO
     UINT8 LumaCoeffs[16];
     UINT8 ChromaCoeffs[2][4];
 };
+
+/* Quarter sample luma prediction of a 16x16 block */
+VOID
+AvcCompensateLuma(
+    _In_ AvcPicture* Reference,
+    _In_ INT X,
+    _In_ INT Y,
+    _In_reads_(2) const INT* Mv,
+    _Out_writes_(256) UINT8* Pred);
 
 /* Runs the deblocking filter over a reconstructed picture */
 VOID
@@ -315,6 +337,9 @@ private:
         UINT ChromaQp;
         INT Lambda;
         UINT Slice;
+
+        /* Motion of RefL1, the co-located picture of spatial direct prediction */
+        const std::vector<AVC_MB_INFO>* Colocated;
     };
 
     /* Picks the next IDR picture, or the next anchor and the B pictures before it */
@@ -391,6 +416,15 @@ private:
         _In_ UINT Slice,
         _Out_writes_(2) INT* Mv) const;
 
+    /* Spatial direct prediction (8.4.1.2.2) of B_Skip and B_Direct_16x16 */
+    VOID
+    PredictDirect(
+        _In_ const PICTURE_CONTEXT& Picture,
+        _In_ UINT MbX,
+        _In_ UINT MbY,
+        _Out_writes_(2) INT* RefIdx,
+        _Out_writes_(2) INT (*Mv)[2]) const;
+
     VOID
     PredictSkipMv(
         _In_ UINT MbX,
@@ -420,8 +454,9 @@ private:
     std::deque<LONGLONG> DecodeTimes;
     std::vector<AVC_MB_INFO> MbInfo;
 
-    /* The last two anchors; Anchors[1] is the newest */
+    /* The last two anchors and their motion; Anchors[1] is the newest */
     std::unique_ptr<AvcPicture> Anchors[2];
+    std::vector<AVC_MB_INFO> AnchorMotion[2];
     std::unique_ptr<AvcPicture> Scratch;
 
     BOOLEAN NeedIdr = TRUE;

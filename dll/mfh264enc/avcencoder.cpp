@@ -383,6 +383,7 @@ AvcEncoder::EncodePicture(
     Picture.Recon = Recon.get();
     Picture.RefL0 = (Type == AvcPictureB) ? Anchors[0].get() : Anchors[1].get();
     Picture.RefL1 = Anchors[1].get();
+    Picture.Colocated = &AnchorMotion[1];
     Picture.Qp = ChooseQp(Type);
     Picture.ChromaQp = AvcChromaQp(Picture.Qp);
     Picture.Lambda = (INT)(0.92 * pow(2.0, ((INT)Picture.Qp - 12) / 6.0) + 0.5);
@@ -448,10 +449,13 @@ AvcEncoder::EncodePicture(
     {
         AvcDeblockPicture(Recon.get(), MbInfo, WidthInMbs, HeightInMbs, !Settings.HasDeblockingControl);
         Recon->ExtendBorders();
+        Recon->BuildHalfSamples();
         LastRefFrameNum = FrameNum;
         Scratch = std::move(Anchors[0]);
         Anchors[0] = std::move(Anchors[1]);
         Anchors[1] = std::move(Recon);
+        AnchorMotion[0].swap(AnchorMotion[1]);
+        AnchorMotion[1] = MbInfo;
     }
     else
     {

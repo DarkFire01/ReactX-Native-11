@@ -5,6 +5,7 @@ nt_add_usermode_dll(mfh264enc
         avcdeblock.cpp
         avccavlc.cpp
         avcencoder.cpp
+        avcinterp.cpp
         avcmacroblock.cpp
         codecapi.cpp
         main.cpp
