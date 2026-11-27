@@ -548,6 +548,15 @@ MpUrlExtension(
     return Dot != nullptr ? std::wstring(Dot) : std::wstring();
 }
 
+/* A handler only turns a byte stream into a source, so a request for a byte stream alone is refused */
+static
+BOOLEAN
+MpWantsByteStreamOnly(
+    _In_ DWORD Flags)
+{
+    return (Flags & (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM)) == MF_RESOLUTION_BYTESTREAM;
+}
+
 static
 HRESULT
 MpTryByteStreamClasses(
@@ -562,6 +571,9 @@ MpTryByteStreamClasses(
 {
     RxComPtr<IMFByteStreamHandler> Handler;
     HRESULT hr;
+
+    if (!Classes.empty() && MpWantsByteStreamOnly(Flags))
+        return MF_E_INVALIDREQUEST;
 
     for (const CLSID& Each : Classes)
     {
@@ -599,6 +611,8 @@ MpFindByteStreamHandler(
 
     MpFindLocalHandlers(MpLocalByteStreams, nullptr, Extension.empty() ? nullptr : Extension.c_str(), MimeType,
                         Local);
+    if (!Local.empty() && MpWantsByteStreamOnly(Flags))
+        return MF_E_INVALIDREQUEST;
     for (const RxComPtr<IMFActivate>& Each : Local)
     {
         if (FAILED(Each->ActivateObject(IID_IMFByteStreamHandler, Handler.PutVoid())))
@@ -705,7 +719,7 @@ static const GUID MpResolveIdentity =
 class MpResolveOperation final : public IMFAsyncCallback
 {
 public:
-    MpResolveOperation() : RefCount(1), Flags(0), ObjectType(MF_OBJECT_INVALID) {}
+    MpResolveOperation() : RefCount(1), Flags(0), ObjectType(MF_OBJECT_INVALID), Cancelled(FALSE) {}
 
     RX_DECLARE_IUNKNOWN
 
@@ -750,6 +764,7 @@ public:
     RxComPtr<IMFAsyncResult> Result;
     MF_OBJECT_TYPE ObjectType;
     RxComPtr<IUnknown> Object;
+    LONG Cancelled;
 
 private:
     ~MpResolveOperation() = default;
@@ -828,9 +843,7 @@ MpEndResolve(
     if (Result == nullptr || ObjectType == nullptr || Object == nullptr)
         return E_POINTER;
 
-    *Object = nullptr;
-    *ObjectType = MF_OBJECT_INVALID;
-
+    /* Windows leaves both outputs alone when the resolve failed */
     hr = Result->GetObject(Holder.Put());
     if (FAILED(hr))
         return E_INVALIDARG;
@@ -838,7 +851,7 @@ MpEndResolve(
         return E_INVALIDARG;
 
     /* The object goes to the first End; a later one succeeds with nothing to hand out */
-    hr = Result->GetStatus();
+    hr = ReadAcquire(&Operation->Cancelled) ? E_ABORT : Result->GetStatus();
     if (SUCCEEDED(hr))
     {
         *ObjectType = Operation->ObjectType;
@@ -923,12 +936,21 @@ public:
         return MpEndResolve(Result, ObjectType, Object);
     }
 
-    /* A started resolve runs to its end, the caller simply ignores what it brings */
+    /* A started resolve runs to its end, but its End then reports E_ABORT */
     STDMETHODIMP
     CancelObjectCreation(
         _In_ IUnknown* CancelCookie) override
     {
-        return CancelCookie != nullptr ? S_OK : E_POINTER;
+        MpResolveOperation* Operation;
+
+        if (CancelCookie == nullptr)
+            return E_POINTER;
+        if (SUCCEEDED(CancelCookie->QueryInterface(MpResolveIdentity, reinterpret_cast<void**>(&Operation))))
+        {
+            InterlockedExchange(&Operation->Cancelled, TRUE);
+            Operation->Release();
+        }
+        return S_OK;
     }
 
 private:
@@ -1013,7 +1035,11 @@ MpSourceResolver::BeginCreateObjectFromByteStream(
     Operation->Flags = Flags;
     Operation->Stream = Stream;
     Operation->Properties = Properties;
-    hr = MpBeginResolve(Operation, CancelCookie, Callback, State);
+
+    /* Only a URL resolve can be canceled, a byte stream one hands out no cookie */
+    hr = MpBeginResolve(Operation, nullptr, Callback, State);
+    if (CancelCookie != nullptr)
+        *CancelCookie = nullptr;
     Operation->Release();
     return hr;
 }
