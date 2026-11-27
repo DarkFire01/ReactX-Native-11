@@ -392,6 +392,37 @@ AacWriteAdtsHeader(
     Header[6] = 0xfc;
 }
 
+/* Left and right gains of each channel, in WAVE order, for a stereo downmix by channel configuration */
+static const float AacDownmixGains[8][8][2] =
+{
+    {}, {}, {},
+    { { 1, 0 }, { 0, 1 }, { 0.707f, 0.707f } },
+    { { 1, 0 }, { 0, 1 }, { 0.707f, 0.707f }, { 0.707f, 0.707f } },
+    { { 1, 0 }, { 0, 1 }, { 0.707f, 0.707f }, { 0.707f, 0 }, { 0, 0.707f } },
+    { { 1, 0 }, { 0, 1 }, { 0.707f, 0.707f }, { 0, 0 }, { 0.707f, 0 }, { 0, 0.707f } },
+    {},
+};
+
+/* Without SBR the core samples are interpolated up to the doubled output rate */
+static
+float
+AacSampleAt(
+    _In_reads_(AacFrameLength) const float* Source,
+    _In_ UINT32 Index,
+    _In_ BOOLEAN IsStretched)
+{
+    UINT32 Core;
+
+    if (!IsStretched)
+        return Source[Index];
+
+    Core = Index / 2;
+    if ((Index & 1) == 0 || Core + 1 >= AacFrameLength)
+        return Source[Core];
+
+    return 0.5f * (Source[Core] + Source[Core + 1]);
+}
+
 /* A decoded frame waiting to be handed out */
 struct AacReadyFrame
 {
@@ -716,17 +747,23 @@ private:
 
         for (Index = 0; Index < Length; Index++)
         {
-            /* Without SBR the core is stretched to the doubled rate */
-            UINT32 Core = (Length == AacFrameLength) ? Index : Index / 2;
             float* Out = &Frame.Samples[(SIZE_T)Index * Channels];
+            BOOLEAN IsStretched = (Length != AacFrameLength);
 
-            if (Channels == 2 && Decoded > 2)
+            /* Stereo from more channels: centers and surrounds at -3 dB, LFE dropped */
+            if (Channels == 2 && Decoded > 2 && ChannelConfig < 8)
             {
-                const float Center = 0.70710678f;
-                float Front = Sources[2] != nullptr ? Sources[2][Core] * Center : 0.0f;
+                for (Channel = 0; Channel < Decoded; Channel++)
+                {
+                    float Value;
 
-                Out[0] = Sources[0][Core] + Front + (Sources[4] != nullptr ? Sources[4][Core] * Center : 0.0f);
-                Out[1] = Sources[1][Core] + Front + (Sources[5] != nullptr ? Sources[5][Core] * Center : 0.0f);
+                    if (Sources[Channel] == nullptr)
+                        continue;
+
+                    Value = AacSampleAt(Sources[Channel], Index, IsStretched);
+                    Out[0] += Value * AacDownmixGains[ChannelConfig][Channel][0];
+                    Out[1] += Value * AacDownmixGains[ChannelConfig][Channel][1];
+                }
                 continue;
             }
 
@@ -735,7 +772,7 @@ private:
                 UINT32 From = (Decoded == 1) ? 0 : Channel;
 
                 if (From < Decoded && Sources[From] != nullptr)
-                    Out[Channel] = Sources[From][Core];
+                    Out[Channel] = AacSampleAt(Sources[From], Index, IsStretched);
             }
         }
 
