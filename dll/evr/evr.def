@@ -1,0 +1,30 @@
+LIBRARY EVR.dll
+EXPORTS
+    MFGetUncompressedVideoFormat                = mfplat.MFGetUncompressedVideoFormat @1
+    DllCanUnloadNow                             @2 PRIVATE
+    DllGetClassObject                           @3 PRIVATE
+    DllRegisterServer                           @4 PRIVATE
+    DllUnregisterServer                         @5 PRIVATE
+    MFConvertColorInfoFromDXVA                  = mfplat.MFConvertColorInfoFromDXVA @6
+    MFConvertColorInfoToDXVA                    = mfplat.MFConvertColorInfoToDXVA @7
+    MFConvertFromFP16Array                      = mfplat.MFConvertFromFP16Array @8
+    MFConvertToFP16Array                        = mfplat.MFConvertToFP16Array @9
+    MFCopyImage                                 = mfplat.MFCopyImage @10
+    MFCreateDXSurfaceBuffer                     = mfplat.MFCreateDXSurfaceBuffer @11
+    MFCreateVideoMediaType                      = mfplat.MFCreateVideoMediaType @12
+    MFCreateVideoMediaTypeFromBitMapInfoHeader  = mfplat.MFCreateVideoMediaTypeFromBitMapInfoHeader @13
+    MFCreateVideoMediaTypeFromSubtype           = mfplat.MFCreateVideoMediaTypeFromSubtype @14
+    MFCreateVideoMediaTypeFromVideoInfoHeader   = mfplat.MFCreateVideoMediaTypeFromVideoInfoHeader @15
+    MFCreateVideoMediaTypeFromVideoInfoHeader2  = mfplat.MFCreateVideoMediaTypeFromVideoInfoHeader2 @16
+    MFCreateVideoMixer                          @17
+    MFCreateVideoMixerAndPresenter              @18
+    MFCreateVideoOTA                            @19
+    MFCreateVideoPresenter                      @20
+    MFCreateVideoPresenter2                     @21
+    MFCreateVideoSampleAllocator                @22
+    MFCreateVideoSampleFromSurface              @23
+    MFGetPlaneSize                              = mfplat.MFGetPlaneSize @24
+    MFGetStrideForBitmapInfoHeader              = mfplat.MFGetStrideForBitmapInfoHeader @25
+    MFInitVideoFormat                           = mfplat.MFInitVideoFormat @26
+    MFInitVideoFormat_RGB                       = mfplat.MFInitVideoFormat_RGB @27
+    MFIsFormatYUV                               @28
