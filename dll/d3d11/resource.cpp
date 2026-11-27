@@ -748,7 +748,11 @@ DdiResource::AcquireSync(
 
     /* A timeout or an abandoned mutex is reported as it is, without taking ownership */
     if (Status != STATUS_SUCCESS)
+    {
+        if (Status != STATUS_TIMEOUT)
+            RX_TRACE(L"D3DKMTAcquireKeyedMutex2 key %llu failed 0x%08lX", Key, Status);
         return RxHresultFromStatus(Status);
+    }
 
     IsSyncAcquired = TRUE;
     SyncFenceValue = Acquire.FenceValue;

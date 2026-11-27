@@ -208,6 +208,15 @@ private:
     ListModes(
         _Out_ std::vector<DXGI_MODE_DESC1>& Modes);
 
+    /* What DuplicateOutput and DuplicateOutput1 share once their own checks passed; see outputdupl.cpp */
+    HRESULT
+    CreateDuplication(
+        _In_ IUnknown* Device,
+        _In_ UINT Flags,
+        _In_ UINT FormatCount,
+        _In_reads_(FormatCount) const DXGI_FORMAT* Formats,
+        _COM_Outptr_ IDXGIOutputDuplication** ppOutputDuplication);
+
     LONG RefCount = 1;
     RxDxgiAdapter* Adapter;
     RxOutputInfo Info = {};

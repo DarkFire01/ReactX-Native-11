@@ -77,6 +77,11 @@ RxAllocateCb(
         }
         if (Resource->ShareKind != RxShareKind::GlobalHandle)
             Create.Flags.NtSecuritySharing = TRUE;
+
+        /* The driver never sees this flag; only the kernel limits who may open the resource */
+        if (Resource->ApiFlags.MiscFlags & D3D11_RESOURCE_MISC_RESTRICT_SHARED_RESOURCE)
+            Create.Flags.RestrictSharedAccess = TRUE;
+
         Create.pPrivateRuntimeData = Resource->SharedRecord;
         Create.PrivateRuntimeDataSize = Resource->SharedRecordSize;
 

@@ -87,6 +87,36 @@ RxCopyGroup(
     }
 }
 
+/* Whether the process scales for each monitor itself; a process that cannot be asked counts as one that does */
+static
+BOOLEAN
+RxIsPerMonitorDpiAware(VOID)
+{
+    typedef HANDLE (WINAPI* PFN_RX_PROCESS_DPI_CONTEXT)(HANDLE);
+    typedef INT (WINAPI* PFN_RX_DPI_AWARENESS)(HANDLE);
+    /* DPI_AWARENESS_PER_MONITOR_AWARE, which both per monitor modes report */
+    constexpr INT PerMonitorAware = 2;
+    HMODULE User32 = GetModuleHandleW(L"user32.dll");
+    PFN_RX_PROCESS_DPI_CONTEXT ProcessContext;
+    PFN_RX_DPI_AWARENESS Awareness;
+    HANDLE Context;
+
+    if (User32 == NULL)
+        return TRUE;
+
+    ProcessContext = reinterpret_cast<PFN_RX_PROCESS_DPI_CONTEXT>(
+        GetProcAddress(User32, "GetDpiAwarenessContextForProcess"));
+    Awareness = reinterpret_cast<PFN_RX_DPI_AWARENESS>(GetProcAddress(User32, "GetAwarenessFromDpiAwarenessContext"));
+    if (ProcessContext == nullptr || Awareness == nullptr)
+        return TRUE;
+
+    Context = ProcessContext(GetCurrentProcess());
+    if (Context == NULL)
+        return TRUE;
+
+    return Awareness(Context) == PerMonitorAware;
+}
+
 HRESULT
 STDMETHODCALLTYPE
 RxDxgiOutput::DuplicateOutput(
@@ -95,7 +125,10 @@ RxDxgiOutput::DuplicateOutput(
 {
     static const DXGI_FORMAT DesktopFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 
-    return DuplicateOutput1(pDevice, 0, 1, &DesktopFormat, ppOutputDuplication);
+    if (ppOutputDuplication == nullptr || pDevice == nullptr)
+        return E_INVALIDARG;
+
+    return CreateDuplication(pDevice, 0, 1, &DesktopFormat, ppOutputDuplication);
 }
 
 HRESULT
@@ -107,13 +140,31 @@ RxDxgiOutput::DuplicateOutput1(
     _In_reads_(SupportedFormatsCount) const DXGI_FORMAT* pSupportedFormats,
     _COM_Outptr_ IDXGIOutputDuplication** ppOutputDuplication)
 {
+    if (ppOutputDuplication == nullptr || pDevice == nullptr)
+        return E_INVALIDARG;
+
+    /* Frames come at the monitor's real size, so a process the system scales for would get the wrong one */
+    if (!RxIsPerMonitorDpiAware())
+    {
+        *ppOutputDuplication = nullptr;
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    return CreateDuplication(pDevice, Flags, SupportedFormatsCount, pSupportedFormats, ppOutputDuplication);
+}
+
+HRESULT
+RxDxgiOutput::CreateDuplication(
+    _In_ IUnknown* Device,
+    _In_ UINT Flags,
+    _In_ UINT FormatCount,
+    _In_reads_(FormatCount) const DXGI_FORMAT* Formats,
+    _COM_Outptr_ IDXGIOutputDuplication** ppOutputDuplication)
+{
     DXGI_OUTDUPL_DESC Desc = {};
     DEVMODEW Current = {};
     RxOutputDuplication* Duplication;
     HRESULT hr;
-
-    if (ppOutputDuplication == nullptr || pDevice == nullptr)
-        return E_INVALIDARG;
 
     *ppOutputDuplication = nullptr;
 
@@ -134,8 +185,7 @@ RxDxgiOutput::DuplicateOutput1(
     Desc.Rotation = (DXGI_MODE_ROTATION)(Current.dmDisplayOrientation + DXGI_MODE_ROTATION_IDENTITY);
     Desc.DesktopImageInSystemMemory = FALSE;
 
-    hr = RxOutputDuplication::Create(this, pDevice, Desc, Flags, SupportedFormatsCount, pSupportedFormats,
-                                     &Duplication);
+    hr = RxOutputDuplication::Create(this, Device, Desc, Flags, FormatCount, Formats, &Duplication);
     if (FAILED(hr))
     {
         RX_TRACE(L"DuplicateOutput on source %u failed 0x%08lX", Info.VidPnSourceId, hr);
@@ -294,7 +344,9 @@ RxOutputDuplication::Initialize(
     TextureDesc.SampleDesc.Count = 1;
     TextureDesc.Usage = D3D11_USAGE_DEFAULT;
     TextureDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    TextureDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    /* Without restricted sharing the kernel drops the duplication on the first frame it copies */
+    TextureDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                            D3D11_RESOURCE_MISC_RESTRICT_SHARED_RESOURCE;
 
     /* A caller that cannot take the desktop format, or wants only composed UI, reads a private copy */
     NeedsCopy = (Flags & DXGI_OUTDUPL_COMPOSITED_UI_CAPTURE_ONLY) ||
@@ -610,18 +662,23 @@ RxOutputDuplication::TakeFrame(
 {
     D3DKMT_OUTPUTDUPL_GET_FRAMEINFO Query = {};
     const D3DKMT_OUTPUTDUPL_FRAMEINFO& Kernel = Query.FrameInfo;
+    NTSTATUS Status;
     HRESULT hr;
 
     if (WaitResult == (HRESULT)WAIT_TIMEOUT)
         return DXGI_ERROR_WAIT_TIMEOUT;
-    if (WaitResult == (HRESULT)WAIT_ABANDONED)
-        return DXGI_ERROR_ACCESS_LOST;
-    if (FAILED(WaitResult))
-        return WaitResult;
+    if (WaitResult == (HRESULT)WAIT_ABANDONED || FAILED(WaitResult))
+    {
+        RX_TRACE(L"Waiting on frame %u of source %u returned 0x%08lX", Index, Output->GetVidPnSourceId(), WaitResult);
+        return WaitResult == (HRESULT)WAIT_ABANDONED ? DXGI_ERROR_ACCESS_LOST : WaitResult;
+    }
 
     Query.hAdapter = Output->GetKernelAdapter();
     Query.VidPnSourceId = Output->GetVidPnSourceId();
-    hr = RxDuplicationResult(RxGetKmtThunks()->OutputDuplGetFrameInfo(&Query));
+    Status = RxGetKmtThunks()->OutputDuplGetFrameInfo(&Query);
+    if (!NT_SUCCESS(Status))
+        RX_TRACE(L"D3DKMTOutputDuplGetFrameInfo on source %u failed 0x%08lX", Query.VidPnSourceId, Status);
+    hr = RxDuplicationResult(Status);
     if (SUCCEEDED(hr))
     {
         *DesktopResource = nullptr;
@@ -770,6 +827,7 @@ STDMETHODCALLTYPE
 RxOutputDuplication::ReleaseFrame(VOID)
 {
     D3DKMT_OUTPUTDUPL_RELEASE_FRAME Release = {};
+    NTSTATUS Status;
     HRESULT hr;
 
     AcquireSRWLockExclusive(&Lock);
@@ -781,13 +839,18 @@ RxOutputDuplication::ReleaseFrame(VOID)
 
     /* Key 0 lets the kernel write the next frame; the kernel then names the texture it will use */
     hr = FrameMutexes[CurrentFrame]->ReleaseSync(RxFrameFreeKey);
+    if (FAILED(hr))
+        RX_TRACE(L"ReleaseSync on frame %u failed 0x%08lX", CurrentFrame, hr);
     if (hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_ERROR_DEVICE_REMOVED)
         hr = DXGI_ERROR_ACCESS_LOST;
     if (SUCCEEDED(hr))
     {
         Release.hAdapter = Output->GetKernelAdapter();
         Release.VidPnSourceId = Output->GetVidPnSourceId();
-        hr = RxDuplicationResult(RxGetKmtThunks()->OutputDuplReleaseFrame(&Release));
+        Status = RxGetKmtThunks()->OutputDuplReleaseFrame(&Release);
+        if (!NT_SUCCESS(Status))
+            RX_TRACE(L"D3DKMTOutputDuplReleaseFrame on source %u failed 0x%08lX", Release.VidPnSourceId, Status);
+        hr = RxDuplicationResult(Status);
     }
     if (SUCCEEDED(hr))
     {
