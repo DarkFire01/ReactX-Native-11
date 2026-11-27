@@ -64,15 +64,236 @@ MpUserDataMatches(
     return Same;
 }
 
-/* IMFMediaType on top of the attribute store; Base is IMFMediaType or one of its descendants */
-template <typename Base>
-class MpMediaTypeT : public MpAttributes<Base>
+/*
+ * The IMFVideoMediaType side of a media type. Windows answers it on any type
+ * whose major type is video, so every type carries one that calls back into it.
+ */
+class MpMediaType;
+
+class MpVideoFace final : public IMFVideoMediaType
 {
 public:
     explicit
-    MpMediaTypeT(
-        _In_ MP_MEDIA_TYPE_KIND Kind) : RefCount(1), Kind(Kind)
+    MpVideoFace(
+        _In_ MpMediaType* Owner) : Owner(Owner)
     {
+    }
+
+    STDMETHODIMP
+    QueryInterface(
+        _In_ REFIID riid,
+        _COM_Outptr_ void** ppvObject) override;
+
+    STDMETHODIMP_(ULONG)
+    AddRef(VOID) override;
+
+    STDMETHODIMP_(ULONG)
+    Release(VOID) override;
+
+    STDMETHODIMP
+    GetItem(
+        _In_ REFGUID Key,
+        _Inout_opt_ PROPVARIANT* Value) override;
+
+    STDMETHODIMP
+    GetItemType(
+        _In_ REFGUID Key,
+        _Out_ MF_ATTRIBUTE_TYPE* Type) override;
+
+    STDMETHODIMP
+    CompareItem(
+        _In_ REFGUID Key,
+        _In_ REFPROPVARIANT Value,
+        _Out_ BOOL* Result) override;
+
+    STDMETHODIMP
+    Compare(
+        _In_ IMFAttributes* Theirs,
+        _In_ MF_ATTRIBUTES_MATCH_TYPE MatchType,
+        _Out_ BOOL* Result) override;
+
+    STDMETHODIMP
+    GetUINT32(
+        _In_ REFGUID Key,
+        _Out_ UINT32* Value) override;
+
+    STDMETHODIMP
+    GetUINT64(
+        _In_ REFGUID Key,
+        _Out_ UINT64* Value) override;
+
+    STDMETHODIMP
+    GetDouble(
+        _In_ REFGUID Key,
+        _Out_ double* Value) override;
+
+    STDMETHODIMP
+    GetGUID(
+        _In_ REFGUID Key,
+        _Out_ GUID* Value) override;
+
+    STDMETHODIMP
+    GetStringLength(
+        _In_ REFGUID Key,
+        _Out_ UINT32* Length) override;
+
+    STDMETHODIMP
+    GetString(
+        _In_ REFGUID Key,
+        _Out_writes_(BufferLength) LPWSTR Buffer,
+        _In_ UINT32 BufferLength,
+        _Inout_opt_ UINT32* Length) override;
+
+    STDMETHODIMP
+    GetAllocatedString(
+        _In_ REFGUID Key,
+        _Outptr_ LPWSTR* Value,
+        _Out_ UINT32* Length) override;
+
+    STDMETHODIMP
+    GetBlobSize(
+        _In_ REFGUID Key,
+        _Out_ UINT32* Size) override;
+
+    STDMETHODIMP
+    GetBlob(
+        _In_ REFGUID Key,
+        _Out_writes_bytes_(BufferSize) UINT8* Buffer,
+        _In_ UINT32 BufferSize,
+        _Inout_opt_ UINT32* Size) override;
+
+    STDMETHODIMP
+    GetAllocatedBlob(
+        _In_ REFGUID Key,
+        _Outptr_result_bytebuffer_(*Size) UINT8** Buffer,
+        _Out_ UINT32* Size) override;
+
+    STDMETHODIMP
+    GetUnknown(
+        _In_ REFGUID Key,
+        _In_ REFIID Riid,
+        _COM_Outptr_ LPVOID* Object) override;
+
+    STDMETHODIMP
+    SetItem(
+        _In_ REFGUID Key,
+        _In_ REFPROPVARIANT Value) override;
+
+    STDMETHODIMP
+    DeleteItem(
+        _In_ REFGUID Key) override;
+
+    STDMETHODIMP
+    DeleteAllItems(VOID) override;
+
+    STDMETHODIMP
+    SetUINT32(
+        _In_ REFGUID Key,
+        _In_ UINT32 Value) override;
+
+    STDMETHODIMP
+    SetUINT64(
+        _In_ REFGUID Key,
+        _In_ UINT64 Value) override;
+
+    STDMETHODIMP
+    SetDouble(
+        _In_ REFGUID Key,
+        _In_ double Value) override;
+
+    STDMETHODIMP
+    SetGUID(
+        _In_ REFGUID Key,
+        _In_ REFGUID Value) override;
+
+    STDMETHODIMP
+    SetString(
+        _In_ REFGUID Key,
+        _In_ LPCWSTR Value) override;
+
+    STDMETHODIMP
+    SetBlob(
+        _In_ REFGUID Key,
+        _In_reads_bytes_(Size) const UINT8* Buffer,
+        _In_ UINT32 Size) override;
+
+    STDMETHODIMP
+    SetUnknown(
+        _In_ REFGUID Key,
+        _In_opt_ IUnknown* Unknown) override;
+
+    STDMETHODIMP
+    LockStore(VOID) override;
+
+    STDMETHODIMP
+    UnlockStore(VOID) override;
+
+    STDMETHODIMP
+    GetCount(
+        _Out_ UINT32* Count) override;
+
+    STDMETHODIMP
+    GetItemByIndex(
+        _In_ UINT32 Index,
+        _Out_ GUID* Key,
+        _Inout_opt_ PROPVARIANT* Value) override;
+
+    STDMETHODIMP
+    CopyAllItems(
+        _In_ IMFAttributes* Destination) override;
+
+    STDMETHODIMP
+    GetMajorType(
+        _Out_ GUID* pguidMajorType) override;
+
+    STDMETHODIMP
+    IsCompressedFormat(
+        _Out_ BOOL* pfCompressed) override;
+
+    STDMETHODIMP
+    IsEqual(
+        _In_ IMFMediaType* pIMediaType,
+        _Out_ DWORD* pdwFlags) override;
+
+    STDMETHODIMP
+    GetRepresentation(
+        _In_ GUID guidRepresentation,
+        _Out_ LPVOID* ppvRepresentation) override;
+
+    STDMETHODIMP
+    FreeRepresentation(
+        _In_ GUID guidRepresentation,
+        _In_ LPVOID pvRepresentation) override;
+
+    STDMETHODIMP_(const MFVIDEOFORMAT*)
+    GetVideoFormat(VOID) override;
+
+    STDMETHODIMP
+    GetVideoRepresentation(
+        _In_ GUID guidRepresentation,
+        _Out_ LPVOID* ppvRepresentation,
+        _In_ LONG lStride) override;
+
+private:
+    MpMediaType* Owner;
+};
+
+/* IMFMediaType on top of the attribute store, with the audio and video interfaces Windows puts on every type */
+class MpMediaType final : public MpAttributes<IMFAudioMediaType>
+{
+public:
+    MpMediaType() : RefCount(1), Video(this), AudioFormat(nullptr), VideoFormat(nullptr)
+    {
+    }
+
+    /* The interface for a kind of type, before its major type is set */
+    IUnknown*
+    Face(
+        _In_ MP_MEDIA_TYPE_KIND Kind)
+    {
+        if (Kind == MpMediaTypeVideo)
+            return static_cast<IMFVideoMediaType*>(&Video);
+        return static_cast<IMFAudioMediaType*>(this);
     }
 
     STDMETHODIMP
@@ -80,21 +301,31 @@ public:
         _In_ REFIID riid,
         _COM_Outptr_ void** ppvObject) override
     {
+        GUID Major;
+
         if (ppvObject == nullptr)
             return E_POINTER;
 
+        *ppvObject = nullptr;
         if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IMFAttributes) ||
-            IsEqualIID(riid, IID_IMFMediaType) ||
-            (Kind == MpMediaTypeAudio && IsEqualIID(riid, IID_IMFAudioMediaType)) ||
-            (Kind == MpMediaTypeVideo && IsEqualIID(riid, IID_IMFVideoMediaType)))
+            IsEqualIID(riid, IID_IMFMediaType))
         {
-            *ppvObject = static_cast<Base*>(this);
-            this->AddRef();
-            return S_OK;
+            *ppvObject = static_cast<IMFAudioMediaType*>(this);
+        }
+        else if ((IsEqualIID(riid, IID_IMFAudioMediaType) || IsEqualIID(riid, IID_IMFVideoMediaType)) &&
+                 SUCCEEDED(GetMajorType(&Major)))
+        {
+            /* The audio and video interfaces follow the major type the type has right now */
+            if (IsEqualIID(riid, IID_IMFAudioMediaType) && IsEqualGUID(Major, MFMediaType_Audio))
+                *ppvObject = static_cast<IMFAudioMediaType*>(this);
+            else if (IsEqualIID(riid, IID_IMFVideoMediaType) && IsEqualGUID(Major, MFMediaType_Video))
+                *ppvObject = static_cast<IMFVideoMediaType*>(&Video);
         }
 
-        *ppvObject = nullptr;
-        return E_NOINTERFACE;
+        if (*ppvObject == nullptr)
+            return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
     }
 
     STDMETHODIMP_(ULONG)
@@ -119,7 +350,7 @@ public:
     {
         if (pguidMajorType == nullptr)
             return E_POINTER;
-        return this->Attributes.GetGUID(MF_MT_MAJOR_TYPE, pguidMajorType);
+        return Attributes.GetGUID(MF_MT_MAJOR_TYPE, pguidMajorType);
     }
 
     STDMETHODIMP
@@ -132,7 +363,7 @@ public:
             return E_POINTER;
 
         /* Only MF_MT_ALL_SAMPLES_INDEPENDENT decides, MF_MT_COMPRESSED is not looked at */
-        this->Attributes.GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &Independent);
+        Attributes.GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &Independent);
         *pfCompressed = !Independent;
         return S_OK;
     }
@@ -161,7 +392,7 @@ public:
             Flags |= MF_MEDIATYPE_EQUAL_MAJOR_TYPES;
 
         /* Two types without a subtype have the same format type */
-        hrOurs = this->Attributes.GetGUID(MF_MT_SUBTYPE, &OurSubtype);
+        hrOurs = Attributes.GetGUID(MF_MT_SUBTYPE, &OurSubtype);
         hrTheirs = pIMediaType->GetGUID(MF_MT_SUBTYPE, &TheirSubtype);
         if (FAILED(hrOurs) || FAILED(hrTheirs))
         {
@@ -220,22 +451,6 @@ public:
         return S_OK;
     }
 
-protected:
-    virtual ~MpMediaTypeT() = default;
-
-    LONG RefCount;
-    MP_MEDIA_TYPE_KIND Kind;
-};
-
-typedef MpMediaTypeT<IMFMediaType> MpMediaType;
-
-class MpAudioMediaType final : public MpMediaTypeT<IMFAudioMediaType>
-{
-public:
-    MpAudioMediaType() : MpMediaTypeT(MpMediaTypeAudio), Format(nullptr)
-    {
-    }
-
     /* The format stays valid until the next call or the last release */
     STDMETHODIMP_(const WAVEFORMATEX*)
     GetAudioFormat(VOID) override
@@ -244,49 +459,33 @@ public:
 
         MpLock Lock(&Attributes.Section);
         if (FAILED(MpCreateWaveFormat(this, &Fresh, nullptr, MFWaveFormatExConvertFlag_Normal)))
-            return Format;
+            return AudioFormat;
 
-        CoTaskMemFree(Format);
-        Format = Fresh;
-        return Format;
+        CoTaskMemFree(AudioFormat);
+        AudioFormat = Fresh;
+        return AudioFormat;
     }
 
-private:
-    ~MpAudioMediaType()
-    {
-        CoTaskMemFree(Format);
-    }
-
-    WAVEFORMATEX* Format;
-};
-
-class MpVideoMediaType final : public MpMediaTypeT<IMFVideoMediaType>
-{
-public:
-    MpVideoMediaType() : MpMediaTypeT(MpMediaTypeVideo), Format(nullptr)
-    {
-    }
-
-    STDMETHODIMP_(const MFVIDEOFORMAT*)
-    GetVideoFormat(VOID) override
+    const MFVIDEOFORMAT*
+    GetVideoFormat(VOID)
     {
         MFVIDEOFORMAT* Fresh = nullptr;
         UINT32 Size;
 
         MpLock Lock(&Attributes.Section);
         if (FAILED(MpCreateVideoFormat(this, &Fresh, &Size)))
-            return Format;
+            return VideoFormat;
 
-        CoTaskMemFree(Format);
-        Format = Fresh;
-        return Format;
+        CoTaskMemFree(VideoFormat);
+        VideoFormat = Fresh;
+        return VideoFormat;
     }
 
-    STDMETHODIMP
+    HRESULT
     GetVideoRepresentation(
         _In_ GUID guidRepresentation,
         _Out_ LPVOID* ppvRepresentation,
-        _In_ LONG lStride) override
+        _In_ LONG lStride)
     {
         AM_MEDIA_TYPE* Type;
         HRESULT hr;
@@ -318,13 +517,372 @@ public:
     }
 
 private:
-    ~MpVideoMediaType()
+    ~MpMediaType()
     {
-        CoTaskMemFree(Format);
+        CoTaskMemFree(AudioFormat);
+        CoTaskMemFree(VideoFormat);
     }
 
-    MFVIDEOFORMAT* Format;
+    LONG RefCount;
+    MpVideoFace Video;
+    WAVEFORMATEX* AudioFormat;
+    MFVIDEOFORMAT* VideoFormat;
 };
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::QueryInterface(
+    _In_ REFIID riid,
+    _COM_Outptr_ void** ppvObject)
+{
+    return Owner->QueryInterface(riid, ppvObject);
+}
+
+ULONG
+STDMETHODCALLTYPE
+MpVideoFace::AddRef(VOID)
+{
+    return Owner->AddRef();
+}
+
+ULONG
+STDMETHODCALLTYPE
+MpVideoFace::Release(VOID)
+{
+    return Owner->Release();
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetItem(
+    _In_ REFGUID Key,
+    _Inout_opt_ PROPVARIANT* Value)
+{
+    return Owner->GetItem(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetItemType(
+    _In_ REFGUID Key,
+    _Out_ MF_ATTRIBUTE_TYPE* Type)
+{
+    return Owner->GetItemType(Key, Type);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::CompareItem(
+    _In_ REFGUID Key,
+    _In_ REFPROPVARIANT Value,
+    _Out_ BOOL* Result)
+{
+    return Owner->CompareItem(Key, Value, Result);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::Compare(
+    _In_ IMFAttributes* Theirs,
+    _In_ MF_ATTRIBUTES_MATCH_TYPE MatchType,
+    _Out_ BOOL* Result)
+{
+    return Owner->Compare(Theirs, MatchType, Result);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetUINT32(
+    _In_ REFGUID Key,
+    _Out_ UINT32* Value)
+{
+    return Owner->GetUINT32(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetUINT64(
+    _In_ REFGUID Key,
+    _Out_ UINT64* Value)
+{
+    return Owner->GetUINT64(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetDouble(
+    _In_ REFGUID Key,
+    _Out_ double* Value)
+{
+    return Owner->GetDouble(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetGUID(
+    _In_ REFGUID Key,
+    _Out_ GUID* Value)
+{
+    return Owner->GetGUID(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetStringLength(
+    _In_ REFGUID Key,
+    _Out_ UINT32* Length)
+{
+    return Owner->GetStringLength(Key, Length);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetString(
+    _In_ REFGUID Key,
+    _Out_writes_(BufferLength) LPWSTR Buffer,
+    _In_ UINT32 BufferLength,
+    _Inout_opt_ UINT32* Length)
+{
+    return Owner->GetString(Key, Buffer, BufferLength, Length);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetAllocatedString(
+    _In_ REFGUID Key,
+    _Outptr_ LPWSTR* Value,
+    _Out_ UINT32* Length)
+{
+    return Owner->GetAllocatedString(Key, Value, Length);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetBlobSize(
+    _In_ REFGUID Key,
+    _Out_ UINT32* Size)
+{
+    return Owner->GetBlobSize(Key, Size);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetBlob(
+    _In_ REFGUID Key,
+    _Out_writes_bytes_(BufferSize) UINT8* Buffer,
+    _In_ UINT32 BufferSize,
+    _Inout_opt_ UINT32* Size)
+{
+    return Owner->GetBlob(Key, Buffer, BufferSize, Size);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetAllocatedBlob(
+    _In_ REFGUID Key,
+    _Outptr_result_bytebuffer_(*Size) UINT8** Buffer,
+    _Out_ UINT32* Size)
+{
+    return Owner->GetAllocatedBlob(Key, Buffer, Size);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetUnknown(
+    _In_ REFGUID Key,
+    _In_ REFIID Riid,
+    _COM_Outptr_ LPVOID* Object)
+{
+    return Owner->GetUnknown(Key, Riid, Object);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetItem(
+    _In_ REFGUID Key,
+    _In_ REFPROPVARIANT Value)
+{
+    return Owner->SetItem(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::DeleteItem(
+    _In_ REFGUID Key)
+{
+    return Owner->DeleteItem(Key);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::DeleteAllItems(VOID)
+{
+    return Owner->DeleteAllItems();
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetUINT32(
+    _In_ REFGUID Key,
+    _In_ UINT32 Value)
+{
+    return Owner->SetUINT32(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetUINT64(
+    _In_ REFGUID Key,
+    _In_ UINT64 Value)
+{
+    return Owner->SetUINT64(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetDouble(
+    _In_ REFGUID Key,
+    _In_ double Value)
+{
+    return Owner->SetDouble(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetGUID(
+    _In_ REFGUID Key,
+    _In_ REFGUID Value)
+{
+    return Owner->SetGUID(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetString(
+    _In_ REFGUID Key,
+    _In_ LPCWSTR Value)
+{
+    return Owner->SetString(Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetBlob(
+    _In_ REFGUID Key,
+    _In_reads_bytes_(Size) const UINT8* Buffer,
+    _In_ UINT32 Size)
+{
+    return Owner->SetBlob(Key, Buffer, Size);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::SetUnknown(
+    _In_ REFGUID Key,
+    _In_opt_ IUnknown* Unknown)
+{
+    return Owner->SetUnknown(Key, Unknown);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::LockStore(VOID)
+{
+    return Owner->LockStore();
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::UnlockStore(VOID)
+{
+    return Owner->UnlockStore();
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetCount(
+    _Out_ UINT32* Count)
+{
+    return Owner->GetCount(Count);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetItemByIndex(
+    _In_ UINT32 Index,
+    _Out_ GUID* Key,
+    _Inout_opt_ PROPVARIANT* Value)
+{
+    return Owner->GetItemByIndex(Index, Key, Value);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::CopyAllItems(
+    _In_ IMFAttributes* Destination)
+{
+    return Owner->CopyAllItems(Destination);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetMajorType(
+    _Out_ GUID* pguidMajorType)
+{
+    return Owner->GetMajorType(pguidMajorType);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::IsCompressedFormat(
+    _Out_ BOOL* pfCompressed)
+{
+    return Owner->IsCompressedFormat(pfCompressed);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::IsEqual(
+    _In_ IMFMediaType* pIMediaType,
+    _Out_ DWORD* pdwFlags)
+{
+    return Owner->IsEqual(pIMediaType, pdwFlags);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetRepresentation(
+    _In_ GUID guidRepresentation,
+    _Out_ LPVOID* ppvRepresentation)
+{
+    return Owner->GetRepresentation(guidRepresentation, ppvRepresentation);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::FreeRepresentation(
+    _In_ GUID guidRepresentation,
+    _In_ LPVOID pvRepresentation)
+{
+    return Owner->FreeRepresentation(guidRepresentation, pvRepresentation);
+}
+
+const MFVIDEOFORMAT*
+STDMETHODCALLTYPE
+MpVideoFace::GetVideoFormat(VOID)
+{
+    return Owner->GetVideoFormat();
+}
+
+HRESULT
+STDMETHODCALLTYPE
+MpVideoFace::GetVideoRepresentation(
+    _In_ GUID guidRepresentation,
+    _Out_ LPVOID* ppvRepresentation,
+    _In_ LONG lStride)
+{
+    return Owner->GetVideoRepresentation(guidRepresentation, ppvRepresentation, lStride);
+}
 
 HRESULT
 MpCreateMediaTypeOfKind(
@@ -332,26 +890,26 @@ MpCreateMediaTypeOfKind(
     _In_ REFIID Riid,
     _COM_Outptr_ void** Object)
 {
-    IMFMediaType* Type;
-    HRESULT hr;
+    MpMediaType* Type;
+    IUnknown* Face;
+    HRESULT hr = S_OK;
 
     *Object = nullptr;
-    switch (Kind)
-    {
-        case MpMediaTypeAudio:
-            Type = new (std::nothrow) MpAudioMediaType;
-            break;
-        case MpMediaTypeVideo:
-            Type = new (std::nothrow) MpVideoMediaType;
-            break;
-        default:
-            Type = new (std::nothrow) MpMediaType(MpMediaTypePlain);
-            break;
-    }
+    Type = new (std::nothrow) MpMediaType;
     if (Type == nullptr)
         return E_OUTOFMEMORY;
 
-    hr = Type->QueryInterface(Riid, Object);
+    /* The caller sets the major type afterwards, so the kind picks the interface */
+    if (IsEqualIID(Riid, IID_IMFAudioMediaType) || IsEqualIID(Riid, IID_IMFVideoMediaType))
+    {
+        Face = Type->Face(Kind);
+        Face->AddRef();
+        *Object = Face;
+    }
+    else
+    {
+        hr = Type->QueryInterface(Riid, Object);
+    }
     Type->Release();
     return hr;
 }
