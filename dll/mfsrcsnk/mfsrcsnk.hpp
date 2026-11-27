@@ -59,6 +59,7 @@ struct SsRateTraits
 {
     BOOLEAN Thinning;
     BOOLEAN Reverse;
+    float Fastest = 1000000.0f;
 };
 
 /*
@@ -100,6 +101,21 @@ public:
     {
         return TRUE;
     }
+
+    virtual
+    DWORD
+    GetCharacteristics(VOID)
+    {
+        return MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE | MFMEDIASOURCE_DOES_NOT_USE_NETWORK;
+    }
+
+    /* Whether samples carry MFSampleExtension_Token when the request had none */
+    virtual
+    BOOLEAN
+    TagsNullTokens(VOID)
+    {
+        return TRUE;
+    }
 };
 
 /* Format readers; each fails with MF_E_INVALID_FILE_FORMAT on another format */
@@ -120,6 +136,11 @@ SsOpenMp3Demuxer(
 
 HRESULT
 SsOpenAdtsDemuxer(
+    _In_ IMFByteStream* Stream,
+    _Out_ std::unique_ptr<SsDemuxer>& Demuxer);
+
+HRESULT
+SsOpenMatroskaDemuxer(
     _In_ IMFByteStream* Stream,
     _Out_ std::unique_ptr<SsDemuxer>& Demuxer);
 

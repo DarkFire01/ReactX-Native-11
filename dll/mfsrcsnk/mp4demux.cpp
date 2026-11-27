@@ -8,6 +8,7 @@
 #include "mfsrcsnk.hpp"
 #include "isobmff.hpp"
 #include "codecconfig.hpp"
+#include "av1syntax.hpp"
 
 #include <algorithm>
 
@@ -370,7 +371,27 @@ SsMp4Demuxer::CreateVideoType(
     }
     else if (Config != nullptr && Config->size() > 4)
     {
+        /* av1C: level in the second byte, then the config OBUs with the sequence header */
         Stream.SequenceHeader.assign(Config->begin() + 4, Config->end());
+        if (IsEqualGUID(Subtype, MFVideoFormat_AV1))
+        {
+            Av1SequenceHeader Sequence;
+            SIZE_T Offset = 0;
+            Av1Obu Obu;
+
+            Type->SetUINT32(MF_MT_MPEG2_LEVEL, (*Config)[1] & 0x1F);
+            while (Av1ReadObu(Stream.SequenceHeader.data(), Stream.SequenceHeader.size(), &Offset, &Obu))
+            {
+                if (Obu.Type != Av1ObuSequenceHeader || !Av1ParseSequenceHeader(Obu.Payload, Obu.Size, &Sequence))
+                    continue;
+                Type->SetUINT32(MF_MT_VIDEO_PRIMARIES, SsVideoPrimaries(Sequence.ColorPrimaries));
+                Type->SetUINT32(MF_MT_TRANSFER_FUNCTION, SsTransferFunction(Sequence.TransferCharacteristics));
+                Type->SetUINT32(MF_MT_YUV_MATRIX, SsTransferMatrix(Sequence.MatrixCoefficients));
+                Type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE,
+                                Sequence.ColorRange ? MFNominalRange_0_255 : MFNominalRange_16_235);
+                break;
+            }
+        }
     }
 
     if (!Stream.SequenceHeader.empty())
@@ -389,10 +410,11 @@ SsMp4Demuxer::CreateVideoType(
     MFSetAttributeSize(Type.Get(), MF_MT_FRAME_SIZE, Width, Height);
     Type->SetUINT32(MF_MT_INTERLACE_MODE, Interlace);
 
+    /* Only the NAL codecs report square pixels without a pasp box */
     Aspect = Track.FindEntryBox(RxFourCc('p', 'a', 's', 'p'));
     if (Aspect != nullptr && Aspect->size() >= 8 && RxBe32(Aspect->data()) != 0 && RxBe32(Aspect->data() + 4) != 0)
         MFSetAttributeRatio(Type.Get(), MF_MT_PIXEL_ASPECT_RATIO, RxBe32(Aspect->data()), RxBe32(Aspect->data() + 4));
-    else
+    else if (Stream.Nal != SsNalCodec::None)
         MFSetAttributeRatio(Type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
     *Result = Type.Copy();

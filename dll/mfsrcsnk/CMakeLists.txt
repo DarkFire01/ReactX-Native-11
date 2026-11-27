@@ -8,6 +8,7 @@ nt_add_usermode_dll(mfsrcsnk
         main.cpp
         mediasink.cpp
         mediasource.cpp
+        mkvdemux.cpp
         mp4demux.cpp
         mp4mux.cpp
         rawmux.cpp

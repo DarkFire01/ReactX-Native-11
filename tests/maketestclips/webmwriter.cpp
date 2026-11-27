@@ -9,7 +9,7 @@
 
 #include <stdio.h>
 
-#include "../../NativeVideoDecode/av1syntax.hpp"
+#include "av1syntax.hpp"
 
 /* Everything is assembled in memory; element sizes always use the eight byte form */
 class EbmlWriter

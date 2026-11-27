@@ -1,7 +1,6 @@
 nt_add_console_exe(NativeVideoDecode
     annexbsource.cpp
     av1decoder.cpp
-    av1syntax.cpp
     h264decoder.cpp
     h264syntax.cpp
     main.cpp

@@ -1,4 +1,5 @@
 nt_add_usermode_lib(rxcontainer
+    av1syntax.cpp
     codecconfig.cpp
     isobmff.cpp)
 

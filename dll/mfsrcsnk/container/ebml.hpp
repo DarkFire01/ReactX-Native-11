@@ -44,6 +44,17 @@ enum MatroskaId : UINT32
     MkvCueTrackPositions = 0xB7,
     MkvCueTrack = 0xF7,
     MkvCueClusterPosition = 0xF1,
+    MkvDocType = 0x4282,
+    MkvLanguage = 0x22B59C,
+    MkvFlagDefault = 0x88,
+    MkvFlagForced = 0x55AA,
+    MkvDisplayWidth = 0x54B0,
+    MkvDisplayHeight = 0x54BA,
+    MkvAudio = 0xE1,
+    MkvSamplingFrequency = 0xB5,
+    MkvChannels = 0x9F,
+    MkvBitDepth = 0x6264,
+    MkvBlockDuration = 0x9B,
 };
 
 constexpr UINT64 MkvUnknownSize = ~0ull;

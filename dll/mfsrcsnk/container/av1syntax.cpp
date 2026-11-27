@@ -1,5 +1,5 @@
 /*
- * PROJECT:     ReactX NativeVideoDecode
+ * PROJECT:     ReactX container library
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     AV1 OBU, sequence header and uncompressed frame header syntax (AV1 spec 5)
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>

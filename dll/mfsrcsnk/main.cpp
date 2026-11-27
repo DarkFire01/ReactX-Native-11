@@ -44,6 +44,7 @@ static const SsClass SsClasses[] =
     { &CLSID_RxMfMp3ByteStreamHandler, SsClassKind::Handler, SsOpenMp3Demuxer, MAXULONGLONG, SsContainer::Mp3 },
     { &CLSID_RxMfWavByteStreamHandler, SsClassKind::Handler, SsOpenWaveDemuxer, 44, SsContainer::Wave },
     { &CLSID_RxMfAdtsByteStreamHandler, SsClassKind::Handler, SsOpenAdtsDemuxer, 2048, SsContainer::Adts },
+    { &CLSID_RxMfMkvByteStreamHandler, SsClassKind::Handler, SsOpenMatroskaDemuxer, 1024, SsContainer::Mpeg4 },
     { &CLSID_RxMfMpeg4SinkFactory, SsClassKind::SinkFactory, nullptr, 0, SsContainer::Mpeg4 },
     { &CLSID_RxMfFragmentedMpeg4SinkFactory, SsClassKind::SinkFactory, nullptr, 0, SsContainer::FragmentedMpeg4 },
     { &CLSID_RxMf3gpSinkFactory, SsClassKind::SinkFactory, nullptr, 0, SsContainer::ThreeGp },

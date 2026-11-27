@@ -636,7 +636,7 @@ SsMediaSource::GetCharacteristics(
     if (FAILED(hr))
         return hr;
 
-    *Characteristics = MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE | MFMEDIASOURCE_DOES_NOT_USE_NETWORK;
+    *Characteristics = Demuxer->GetCharacteristics();
     return S_OK;
 }
 
@@ -873,8 +873,7 @@ SsMediaSource::GetFastestRate(
     if (Direction == MFRATE_REVERSE && !Traits.Reverse)
         return MF_E_REVERSE_UNSUPPORTED;
 
-    /* Pull sources have no rate ceiling of their own */
-    *Rate = (Direction == MFRATE_FORWARD) ? 1000000.0f : -1000000.0f;
+    *Rate = (Direction == MFRATE_FORWARD) ? Traits.Fastest : -Traits.Fastest;
     return S_OK;
 }
 
@@ -1099,7 +1098,8 @@ SsMediaSource::DeliverSample(
         return;
     }
 
-    Sample->SetUnknown(MFSampleExtension_Token, Token);
+    if (Token != nullptr || Demuxer->TagsNullTokens())
+        Sample->SetUnknown(MFSampleExtension_Token, Token);
     Stream->Events->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, Sample.Get());
 }
 
