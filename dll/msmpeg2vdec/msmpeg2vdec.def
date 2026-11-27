@@ -1,0 +1,10 @@
+LIBRARY msmpeg2vdec.dll
+EXPORTS
+    GetH264DecoderFunctionTable=MvdGetH264DecoderFunctionTable @1
+    ?GetSurface@CVIDEOfilter@@QEAAJHPEAEJ@Z=MvdFilterGetSurface @2
+    ?GetSurfaceSize@CVIDEOfilter@@QEAAJHPEAJ@Z=MvdFilterGetSurfaceSize @3
+    ?LoadSurface@CVIDEOfilter@@QEAAJHPEAEK@Z=MvdFilterLoadSurface @4
+    DllCanUnloadNow @5 PRIVATE
+    DllGetClassObject @6 PRIVATE
+    DllRegisterServer @7 PRIVATE
+    DllUnregisterServer @8 PRIVATE
