@@ -1737,7 +1737,6 @@ MfVideoStream::ProcessSample(
     _In_opt_ IMFSample* Sample)
 {
     RxComPtr<IMFMediaBuffer> Buffer;
-    RxComPtr<IDirect3DSurface9> Surface;
     RxMfLock Guard(&Parent->Lock);
     MfVideoItem Item;
     HRESULT hr;
@@ -1747,10 +1746,8 @@ MfVideoStream::ProcessSample(
     if (Removed || Parent->IsShutdown)
         return MF_E_STREAMSINK_REMOVED;
 
-    /* The mixer works on Direct3D 9 surfaces; plain memory samples are turned away */
+    /* Surfaces and plain memory are both taken, the mixer uploads memory samples itself */
     hr = Sample->GetBufferByIndex(0, Buffer.Put());
-    if (SUCCEEDED(hr))
-        hr = MFGetService(Buffer.Get(), MR_BUFFER_SERVICE, IID_PPV_ARGS(Surface.Put()));
     if (FAILED(hr))
     {
         /* The request it answered is asked again */
