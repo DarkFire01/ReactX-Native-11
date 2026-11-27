@@ -350,6 +350,16 @@ CreatePropVariant(
             memcpy(&Value->uhVal, Data, Size);
             Value->vt = Type;
             return S_OK;
+        case VT_UNKNOWN:
+        case VT_DISPATCH:
+            /* The data is the pointer itself, and the value takes a reference */
+            if (Size == 0 || Size > sizeof(Value->punkVal))
+                return E_INVALIDARG;
+            memcpy(&Value->punkVal, Data, Size);
+            Value->vt = Type;
+            if (Value->punkVal != nullptr)
+                Value->punkVal->AddRef();
+            return S_OK;
         case VT_BOOL:
             memcpy(&Flag, Data, Size < sizeof(Flag) ? Size : sizeof(Flag));
             Value->vt = VT_BOOL;
