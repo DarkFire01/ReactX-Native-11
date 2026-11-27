@@ -1,0 +1,9 @@
+LIBRARY mfreadwrite.dll
+EXPORTS
+    DllCanUnloadNow                                      @1 PRIVATE
+    DllGetClassObject                                    @2 PRIVATE
+    MFCreateSinkWriterFromMediaSink                      @3
+    MFCreateSinkWriterFromURL                            @4
+    MFCreateSourceReaderFromByteStream                   @5
+    MFCreateSourceReaderFromMediaSource                  @6
+    MFCreateSourceReaderFromURL                          @7
