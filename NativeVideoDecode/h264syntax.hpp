@@ -155,6 +155,24 @@ struct H264Mmco
     UINT32 MaxLongTermFrameIdxPlus1;
 };
 
+/* One ref_pic_list_modification operation: the idc and its abs_diff_pic_num_minus1 or long_term_pic_num */
+struct H264RefModification
+{
+    UINT8 Idc;
+    UINT32 Value;
+};
+
+constexpr UINT H264MaxModifications = 33;
+
+/* One pred_weight_table entry, already filled with the defaults when its flag is clear */
+struct H264WeightEntry
+{
+    INT16 LumaWeight;
+    INT16 LumaOffset;
+    INT16 ChromaWeight[2];
+    INT16 ChromaOffset[2];
+};
+
 struct H264SliceHeader
 {
     UINT8 NalRefIdc;
@@ -174,6 +192,24 @@ struct H264SliceHeader
     BOOLEAN LongTermReference;
     BOOLEAN AdaptiveRefPicMarking;
     std::vector<H264Mmco> Mmcos;
+
+    /* The rest of the header, for decoders that parse the slice data themselves */
+    BOOLEAN DirectSpatialMvPred;
+    UINT8 NumRefIdxActive[2];
+    UINT8 ModificationCount[2];
+    H264RefModification Modifications[2][H264MaxModifications];
+    BOOLEAN HasWeightTable;
+    UINT8 LumaLog2WeightDenom;
+    UINT8 ChromaLog2WeightDenom;
+    H264WeightEntry Weights[2][32];
+    UINT8 CabacInitIdc;
+    INT8 SliceQpDelta;
+    UINT8 DisableDeblockingFilterIdc;
+    INT8 SliceAlphaC0OffsetDiv2;
+    INT8 SliceBetaOffsetDiv2;
+
+    /* RBSP bits the header takes after the NAL header byte, where slice_data starts */
+    UINT32 HeaderBits;
 };
 
 /* One NAL unit inside an Annex B buffer: Offset is the start code, Payload the header byte */

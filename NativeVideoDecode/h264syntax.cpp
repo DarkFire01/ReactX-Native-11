@@ -514,57 +514,77 @@ H264ParsePps(
 }
 
 static
-VOID
-NvdSkipRefPicListModification(
-    _Inout_ BitReader& Reader)
+BOOLEAN
+NvdParseRefPicListModification(
+    _Inout_ BitReader& Reader,
+    _Out_ UINT8* Count,
+    _Out_writes_(H264MaxModifications) H264RefModification* Modifications)
 {
     UINT32 Idc;
 
+    *Count = 0;
     if (!Reader.ReadFlag())
-        return;
+        return TRUE;
 
-    do
+    for (;;)
     {
         Idc = Reader.ReadUe();
-        if (Idc < 3)
-            Reader.ReadUe();
-    } while (Idc != 3 && !Reader.HasFailed());
+        if (Idc == 3 || Reader.HasFailed())
+            break;
+        if (Idc > 5 || *Count >= H264MaxModifications)
+            return FALSE;
+
+        Modifications[*Count].Idc = (UINT8)Idc;
+        Modifications[*Count].Value = Reader.ReadUe();
+        (*Count)++;
+    }
+
+    return TRUE;
 }
 
 static
 VOID
-NvdSkipPredWeightTable(
+NvdParsePredWeightTable(
     _Inout_ BitReader& Reader,
     _In_ BOOLEAN HasChroma,
     _In_ UINT32 RefCountL0,
     _In_ UINT32 RefCountL1,
-    _In_ BOOLEAN IsB)
+    _In_ BOOLEAN IsB,
+    _Inout_ H264SliceHeader* Header)
 {
+    H264WeightEntry* Entry;
     UINT32 List;
     UINT32 Index;
     UINT32 Count;
 
-    Reader.ReadUe();
+    Header->HasWeightTable = TRUE;
+    Header->LumaLog2WeightDenom = (UINT8)std::min<UINT32>(Reader.ReadUe(), 7);
     if (HasChroma)
-        Reader.ReadUe();
+        Header->ChromaLog2WeightDenom = (UINT8)std::min<UINT32>(Reader.ReadUe(), 7);
 
     for (List = 0; List < (IsB ? 2u : 1u); List++)
     {
         Count = (List == 0) ? RefCountL0 : RefCountL1;
         for (Index = 0; Index < Count && !Reader.HasFailed(); Index++)
         {
+            Entry = &Header->Weights[List][Index];
+            Entry->LumaWeight = (INT16)(1 << Header->LumaLog2WeightDenom);
+            Entry->LumaOffset = 0;
+            Entry->ChromaWeight[0] = Entry->ChromaWeight[1] = (INT16)(1 << Header->ChromaLog2WeightDenom);
+            Entry->ChromaOffset[0] = Entry->ChromaOffset[1] = 0;
+
             if (Reader.ReadFlag())
             {
-                Reader.ReadSe();
-                Reader.ReadSe();
+                Entry->LumaWeight = (INT16)Reader.ReadSe();
+                Entry->LumaOffset = (INT16)Reader.ReadSe();
             }
 
             if (HasChroma && Reader.ReadFlag())
             {
-                Reader.ReadSe();
-                Reader.ReadSe();
-                Reader.ReadSe();
-                Reader.ReadSe();
+                Entry->ChromaWeight[0] = (INT16)Reader.ReadSe();
+                Entry->ChromaOffset[0] = (INT16)Reader.ReadSe();
+                Entry->ChromaWeight[1] = (INT16)Reader.ReadSe();
+                Entry->ChromaOffset[1] = (INT16)Reader.ReadSe();
             }
         }
     }
@@ -648,11 +668,12 @@ H264ParseSliceHeader(
 
     IsB = (Header->SliceType == H264SliceB);
     IsP = (Header->SliceType == H264SliceP || Header->SliceType == H264SliceSp);
-    if (IsB)
-        Reader.SkipBits(1);
+    Header->DirectSpatialMvPred = IsB ? Reader.ReadFlag() : FALSE;
 
     RefCountL0 = Pps->NumRefIdxL0DefaultActiveMinus1 + 1u;
     RefCountL1 = Pps->NumRefIdxL1DefaultActiveMinus1 + 1u;
+    Header->ModificationCount[0] = 0;
+    Header->ModificationCount[1] = 0;
     if (IsP || IsB)
     {
         if (Reader.ReadFlag())
@@ -662,18 +683,28 @@ H264ParseSliceHeader(
                 RefCountL1 = Reader.ReadUe() + 1;
         }
 
-        NvdSkipRefPicListModification(Reader);
-        if (IsB)
-            NvdSkipRefPicListModification(Reader);
+        if (RefCountL0 > 32 || RefCountL1 > 32)
+            return FALSE;
+
+        if (!NvdParseRefPicListModification(Reader, &Header->ModificationCount[0], Header->Modifications[0]))
+            return FALSE;
+        if (IsB && !NvdParseRefPicListModification(Reader, &Header->ModificationCount[1], Header->Modifications[1]))
+            return FALSE;
     }
 
+    Header->NumRefIdxActive[0] = (IsP || IsB) ? (UINT8)RefCountL0 : 0;
+    Header->NumRefIdxActive[1] = IsB ? (UINT8)RefCountL1 : 0;
+    Header->HasWeightTable = FALSE;
+    Header->LumaLog2WeightDenom = 0;
+    Header->ChromaLog2WeightDenom = 0;
     if ((Pps->WeightedPred && IsP) || (Pps->WeightedBipredIdc == 1 && IsB))
     {
-        NvdSkipPredWeightTable(Reader,
-                               !Sps->SeparateColourPlane && Sps->ChromaFormatIdc != 0,
-                               RefCountL0,
-                               RefCountL1,
-                               IsB);
+        NvdParsePredWeightTable(Reader,
+                                !Sps->SeparateColourPlane && Sps->ChromaFormatIdc != 0,
+                                RefCountL0,
+                                RefCountL1,
+                                IsB,
+                                Header);
     }
 
     Header->NoOutputOfPriorPics = FALSE;
@@ -715,6 +746,31 @@ H264ParseSliceHeader(
         }
     }
 
+    Header->CabacInitIdc = 0;
+    if (Pps->EntropyCodingMode && (IsP || IsB))
+        Header->CabacInitIdc = (UINT8)std::min<UINT32>(Reader.ReadUe(), 2);
+    Header->SliceQpDelta = (INT8)Reader.ReadSe();
+    if (Header->SliceType == H264SliceSp || Header->SliceType == H264SliceSi)
+    {
+        if (Header->SliceType == H264SliceSp)
+            Reader.SkipBits(1);
+        Reader.ReadSe();
+    }
+
+    Header->DisableDeblockingFilterIdc = 0;
+    Header->SliceAlphaC0OffsetDiv2 = 0;
+    Header->SliceBetaOffsetDiv2 = 0;
+    if (Pps->DeblockingFilterControlPresent)
+    {
+        Header->DisableDeblockingFilterIdc = (UINT8)std::min<UINT32>(Reader.ReadUe(), 2);
+        if (Header->DisableDeblockingFilterIdc != 1)
+        {
+            Header->SliceAlphaC0OffsetDiv2 = (INT8)Reader.ReadSe();
+            Header->SliceBetaOffsetDiv2 = (INT8)Reader.ReadSe();
+        }
+    }
+
+    Header->HeaderBits = (UINT32)Reader.GetPosition();
     return !Reader.HasFailed();
 }
 
