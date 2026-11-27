@@ -954,11 +954,25 @@ MpGetMfSubtype(
     return Mapped;
 }
 
+/* Sets a UINT32 the format block did not already decide */
+static
+HRESULT
+MpSetMissingUInt32(
+    _In_ IMFMediaType* Type,
+    _In_ REFGUID Key,
+    _In_ UINT32 Value)
+{
+    if (SUCCEEDED(Type->GetItem(Key, nullptr)))
+        return S_OK;
+    return Type->SetUINT32(Key, Value);
+}
+
 static
 HRESULT
 MpInitFromAmType(
     _In_ IMFMediaType* Type,
-    _In_ const AM_MEDIA_TYPE* AmType)
+    _In_ const AM_MEDIA_TYPE* AmType,
+    _In_ BOOLEAN KeepFormatType)
 {
     GUID Subtype = MpGetMfSubtype(AmType->subtype);
     HRESULT hr;
@@ -995,22 +1009,27 @@ MpInitFromAmType(
         }
         else
         {
-            /* A format block Media Foundation does not read keeps only the type's identity */
+            /* A format block Media Foundation does not read is kept whole as user data */
             hr = Type->DeleteAllItems();
             if (SUCCEEDED(hr))
                 hr = Type->SetGUID(MF_MT_MAJOR_TYPE, AmType->majortype);
             if (SUCCEEDED(hr))
                 hr = Type->SetGUID(MF_MT_SUBTYPE, AmType->subtype);
+            if (SUCCEEDED(hr) && AmType->pbFormat != nullptr && AmType->cbFormat != 0)
+                hr = Type->SetBlob(MF_MT_USER_DATA, AmType->pbFormat, AmType->cbFormat);
         }
-
-        /* Only these take the sample properties from the DirectShow type */
-        if (SUCCEEDED(hr) && AmType->bFixedSizeSamples)
-            hr = Type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
-        if (SUCCEEDED(hr) && !AmType->bTemporalCompression)
-            hr = Type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-        if (SUCCEEDED(hr) && AmType->lSampleSize != 0)
-            hr = Type->SetUINT32(MF_MT_SAMPLE_SIZE, AmType->lSampleSize);
     }
+
+    if (SUCCEEDED(hr) && KeepFormatType)
+        hr = Type->SetGUID(MF_MT_AM_FORMAT_TYPE, AmType->formattype);
+
+    /* The sample properties of the DirectShow type fill in what the format block left open */
+    if (SUCCEEDED(hr) && !AmType->bTemporalCompression)
+        hr = MpSetMissingUInt32(Type, MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+    if (SUCCEEDED(hr) && AmType->bFixedSizeSamples)
+        hr = MpSetMissingUInt32(Type, MF_MT_FIXED_SIZE_SAMPLES, TRUE);
+    if (SUCCEEDED(hr) && AmType->lSampleSize != 0)
+        hr = MpSetMissingUInt32(Type, MF_MT_SAMPLE_SIZE, AmType->lSampleSize);
     return hr;
 }
 
@@ -1019,12 +1038,7 @@ MFInitMediaTypeFromAMMediaType(
     _In_ IMFMediaType* pMFType,
     _In_ const AM_MEDIA_TYPE* pAMType)
 {
-    HRESULT hr;
-
-    hr = MpInitFromAmType(pMFType, pAMType);
-    if (SUCCEEDED(hr))
-        hr = pMFType->SetGUID(MF_MT_AM_FORMAT_TYPE, pAMType->formattype);
-    return hr;
+    return MpInitFromAmType(pMFType, pAMType, TRUE);
 }
 
 STDAPI
@@ -1044,7 +1058,7 @@ MFCreateMediaTypeFromRepresentation(
 
     hr = MpCreateMediaType(Type.Put());
     if (SUCCEEDED(hr))
-        hr = MpInitFromAmType(Type.Get(), AmType);
+        hr = MpInitFromAmType(Type.Get(), AmType, FALSE);
     if (FAILED(hr))
         return hr;
 
