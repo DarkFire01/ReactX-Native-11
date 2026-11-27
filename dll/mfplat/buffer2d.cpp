@@ -324,18 +324,18 @@ Mp2DBuffer::Lock(
     Length = MpGet2DPlaneSize(&Layout, static_cast<DWORD>(Layout.Stride < 0 ? -Layout.Stride : Layout.Stride));
     if (Lock1DCount == 0)
     {
-        /* The contiguous view is a copy, written back on the last unlock */
-        Contiguous = new (std::nothrow) BYTE[Length != 0 ? Length : 1]();
+        /*
+         * The contiguous view is a copy, written back on the last unlock. It lives as long
+         * as the buffer, so a pointer kept past the unlock still reads the image, as on Windows.
+         */
+        if (Contiguous == nullptr)
+            Contiguous = new (std::nothrow) BYTE[Length != 0 ? Length : 1]();
         if (Contiguous == nullptr)
             return E_OUTOFMEMORY;
 
         hr = InternalLock2D(MF2DBuffer_LockFlags_Read, &Scanline0, &Pitch, &Start, &Mapped);
         if (FAILED(hr))
-        {
-            delete[] Contiguous;
-            Contiguous = nullptr;
             return hr;
-        }
         MpCopy2DToContiguous(&Layout, Scanline0, Pitch, Contiguous);
         InternalUnlock2D();
 
@@ -374,8 +374,6 @@ Mp2DBuffer::Unlock(VOID)
         MpCopyContiguousTo2D(&Layout, Contiguous, Scanline0, Pitch);
         InternalUnlock2D();
     }
-    delete[] Contiguous;
-    Contiguous = nullptr;
     return hr;
 }
 
