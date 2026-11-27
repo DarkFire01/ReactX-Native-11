@@ -1,0 +1,906 @@
+/*
+ * PROJECT:     ReactX tests
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Printing of results, attributes and media types in a form two runs can diff
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#include "check.hpp"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <algorithm>
+
+VOID
+CheckPrint(
+    _In_z_ _Printf_format_string_ PCSTR Format,
+    ...)
+{
+    va_list Arguments;
+
+    va_start(Arguments, Format);
+    vfprintf(stdout, Format, Arguments);
+    va_end(Arguments);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+
+VOID
+CheckNote(
+    _In_z_ _Printf_format_string_ PCSTR Format,
+    ...)
+{
+    va_list Arguments;
+
+    va_start(Arguments, Format);
+    fputs("# ", stderr);
+    vfprintf(stderr, Format, Arguments);
+    va_end(Arguments);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+struct CheckNamedHr
+{
+    HRESULT Value;
+    PCSTR Name;
+};
+
+#define CHECK_HR(Name) { Name, #Name }
+
+static const CheckNamedHr CheckHrNames[] =
+{
+    CHECK_HR(S_OK),
+    CHECK_HR(S_FALSE),
+    CHECK_HR(E_FAIL),
+    CHECK_HR(E_POINTER),
+    CHECK_HR(E_INVALIDARG),
+    CHECK_HR(E_NOTIMPL),
+    CHECK_HR(E_NOINTERFACE),
+    CHECK_HR(E_OUTOFMEMORY),
+    CHECK_HR(E_UNEXPECTED),
+    CHECK_HR(E_ACCESSDENIED),
+    CHECK_HR(E_ABORT),
+    CHECK_HR(E_PENDING),
+    CHECK_HR(CLASS_E_CLASSNOTAVAILABLE),
+    CHECK_HR(REGDB_E_CLASSNOTREG),
+    CHECK_HR(HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)),
+    CHECK_HR(HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)),
+    CHECK_HR(HRESULT_FROM_WIN32(ERROR_INVALID_NAME)),
+    CHECK_HR(MF_E_PLATFORM_NOT_INITIALIZED),
+    CHECK_HR(MF_E_BUFFERTOOSMALL),
+    CHECK_HR(MF_E_INVALIDREQUEST),
+    CHECK_HR(MF_E_INVALIDSTREAMNUMBER),
+    CHECK_HR(MF_E_INVALIDMEDIATYPE),
+    CHECK_HR(MF_E_NOTACCEPTING),
+    CHECK_HR(MF_E_NOT_INITIALIZED),
+    CHECK_HR(MF_E_UNSUPPORTED_REPRESENTATION),
+    CHECK_HR(MF_E_NO_MORE_TYPES),
+    CHECK_HR(MF_E_UNSUPPORTED_SERVICE),
+    CHECK_HR(MF_E_UNEXPECTED),
+    CHECK_HR(MF_E_INVALIDNAME),
+    CHECK_HR(MF_E_INVALIDTYPE),
+    CHECK_HR(MF_E_INVALID_FILE_FORMAT),
+    CHECK_HR(MF_E_INVALIDINDEX),
+    CHECK_HR(MF_E_INVALID_TIMESTAMP),
+    CHECK_HR(MF_E_UNSUPPORTED_SCHEME),
+    CHECK_HR(MF_E_UNSUPPORTED_BYTESTREAM_TYPE),
+    CHECK_HR(MF_E_UNSUPPORTED_TIME_FORMAT),
+    CHECK_HR(MF_E_NO_SAMPLE_TIMESTAMP),
+    CHECK_HR(MF_E_NO_SAMPLE_DURATION),
+    CHECK_HR(MF_E_INVALID_STREAM_DATA),
+    CHECK_HR(MF_E_UNSUPPORTED_RATE),
+    CHECK_HR(MF_E_THINNING_UNSUPPORTED),
+    CHECK_HR(MF_E_REVERSE_UNSUPPORTED),
+    CHECK_HR(MF_E_UNSUPPORTED_RATE_TRANSITION),
+    CHECK_HR(MF_E_ATTRIBUTENOTFOUND),
+    CHECK_HR(MF_E_PROPERTY_TYPE_NOT_ALLOWED),
+    CHECK_HR(MF_E_PROPERTY_NOT_FOUND),
+    CHECK_HR(MF_E_INVALID_FORMAT),
+    CHECK_HR(MF_E_NOT_FOUND),
+    CHECK_HR(MF_E_NOT_AVAILABLE),
+    CHECK_HR(MF_E_SHUTDOWN),
+    CHECK_HR(MF_E_INVALID_POSITION),
+    CHECK_HR(MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS),
+    CHECK_HR(MF_E_MEDIAPROC_WRONGSTATE),
+    CHECK_HR(MF_E_INVALID_STATE_TRANSITION),
+    CHECK_HR(MF_E_END_OF_STREAM),
+    CHECK_HR(MF_E_SAMPLE_HAS_TOO_MANY_BUFFERS),
+    CHECK_HR(MF_E_SAMPLE_NOT_WRITABLE),
+    CHECK_HR(MF_E_ALREADY_INITIALIZED),
+    CHECK_HR(MF_E_MULTIPLE_BEGIN),
+    CHECK_HR(MF_E_MULTIPLE_SUBSCRIBERS),
+    CHECK_HR(MF_E_NO_EVENTS_AVAILABLE),
+    CHECK_HR(MF_E_INVALID_STATE_TRANSITION),
+    CHECK_HR(MF_E_STREAMSINK_REMOVED),
+    CHECK_HR(MF_E_STREAMSINKS_OUT_OF_SYNC),
+    CHECK_HR(MF_E_STREAMSINKS_FIXED),
+    CHECK_HR(MF_E_STREAMSINK_EXISTS),
+    CHECK_HR(MF_E_SINK_ALREADYSTOPPED),
+    CHECK_HR(MF_E_CLOCK_NO_TIME_SOURCE),
+    CHECK_HR(MF_E_CLOCK_STATE_ALREADY_SET),
+    CHECK_HR(MF_E_CLOCK_NOT_SIMPLE),
+    CHECK_HR(MF_E_NO_CLOCK),
+    CHECK_HR(MF_E_TOPO_INVALID_OPTIONAL_NODE),
+    CHECK_HR(MF_E_TOPO_CANNOT_FIND_DECRYPTOR),
+    CHECK_HR(MF_E_TOPO_CODEC_NOT_FOUND),
+    CHECK_HR(MF_E_TOPO_CANNOT_CONNECT),
+    CHECK_HR(MF_E_TOPO_UNSUPPORTED),
+    CHECK_HR(MF_E_TOPO_INVALID_TIME_ATTRIBUTES),
+    CHECK_HR(MF_E_TOPO_LOOPS_IN_TOPOLOGY),
+    CHECK_HR(MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR),
+    CHECK_HR(MF_E_TOPO_MISSING_STREAM_DESCRIPTOR),
+    CHECK_HR(MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED),
+    CHECK_HR(MF_E_TOPO_MISSING_SOURCE),
+    CHECK_HR(MF_E_TOPO_SINK_ACTIVATES_UNSUPPORTED),
+    CHECK_HR(MF_E_TRANSFORM_TYPE_NOT_SET),
+    CHECK_HR(MF_E_TRANSFORM_STREAM_CHANGE),
+    CHECK_HR(MF_E_TRANSFORM_NEED_MORE_INPUT),
+    CHECK_HR(MF_E_TRANSFORM_NOT_POSSIBLE_FOR_CURRENT_MEDIATYPE_COMBINATION),
+    CHECK_HR(MF_E_SESSION_PAUSEWHILESTOPPED),
+    CHECK_HR(MF_E_HW_MFT_FAILED_START_STREAMING),
+    CHECK_HR(MF_E_OPERATION_CANCELLED),
+    CHECK_HR(MF_E_BYTESTREAM_NOT_SEEKABLE),
+    CHECK_HR(MF_E_DISABLED_IN_SAFEMODE),
+    CHECK_HR(MF_E_CANNOT_PARSE_BYTESTREAM),
+    CHECK_HR(MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS),
+    CHECK_HR(MF_E_UNSUPPORTED_CHARACTERISTICS),
+    CHECK_HR(MF_E_NO_AUDIO_PLAYBACK_DEVICE),
+    CHECK_HR(MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED),
+    CHECK_HR(MF_E_SINK_NO_STREAMS),
+    CHECK_HR(MF_E_SINK_NO_SAMPLES_PROCESSED),
+    CHECK_HR(MF_E_DXGI_DEVICE_NOT_INITIALIZED),
+    CHECK_HR(MF_E_ASF_FILESINK_BITRATE_UNKNOWN),
+    CHECK_HR(MF_E_NO_MORE_DROP_MODES),
+    CHECK_HR(MF_E_INVALID_KEY),
+    CHECK_HR(MF_E_BAD_STARTUP_VERSION),
+    CHECK_HR(MF_E_TIMER_ORPHANED),
+    CHECK_HR(MF_E_STATE_TRANSITION_PENDING),
+    CHECK_HR(MF_E_UNSUPPORTED_STATE_TRANSITION),
+    CHECK_HR(MF_E_UNRECOVERABLE_ERROR_OCCURRED),
+    CHECK_HR(MF_E_SAMPLEALLOCATOR_EMPTY),
+    CHECK_HR(MF_E_BUFFERTOOSMALL),
+    CHECK_HR(MF_E_NET_UNSUPPORTED_CONFIGURATION),
+    CHECK_HR(MF_E_UNSUPPORTED_FORMAT),
+    CHECK_HR(MF_E_RATE_CHANGE_PREEMPTED),
+    CHECK_HR(MF_E_NOT_PROTECTED),
+    CHECK_HR(MF_E_NO_VIDEO_SAMPLE_AVAILABLE),
+    CHECK_HR(MF_S_SINK_NOT_FINALIZED),
+    CHECK_HR(MF_S_MULTIPLE_BEGIN),
+    CHECK_HR(MF_S_ACTIVATE_REPLACED),
+};
+
+std::string
+CheckHrName(
+    _In_ HRESULT Result)
+{
+    CHAR Text[32];
+    SIZE_T Index;
+
+    for (Index = 0; Index < _countof(CheckHrNames); Index++)
+    {
+        if (CheckHrNames[Index].Value == Result)
+            return CheckHrNames[Index].Name;
+    }
+
+    sprintf_s(Text, "0x%08lX", (ULONG)Result);
+    return Text;
+}
+
+BOOLEAN
+CheckResult(
+    _In_z_ PCSTR What,
+    _In_ HRESULT Result)
+{
+    CheckPrint("%s: %s", What, CheckHrName(Result).c_str());
+    return SUCCEEDED(Result);
+}
+
+struct CheckNamedGuid
+{
+    const GUID* Guid;
+    PCSTR Name;
+};
+
+#define CHECK_GUID(Name) { &Name, #Name }
+
+static const CheckNamedGuid CheckGuidNames[] =
+{
+    CHECK_GUID(MFMediaType_Video),
+    CHECK_GUID(MFMediaType_Audio),
+    CHECK_GUID(MFMediaType_Stream),
+    CHECK_GUID(MFMediaType_SAMI),
+    CHECK_GUID(MFMediaType_Script),
+    CHECK_GUID(MFMediaType_Protected),
+    CHECK_GUID(MFMediaType_Binary),
+    CHECK_GUID(MFMediaType_Subtitle),
+    CHECK_GUID(MFVideoFormat_H264),
+    CHECK_GUID(MFVideoFormat_H264_ES),
+    CHECK_GUID(MFVideoFormat_HEVC),
+    CHECK_GUID(MFVideoFormat_HEVC_ES),
+    CHECK_GUID(MFVideoFormat_AV1),
+    CHECK_GUID(MFVideoFormat_VP80),
+    CHECK_GUID(MFVideoFormat_VP90),
+    CHECK_GUID(MFVideoFormat_MP4V),
+    CHECK_GUID(MFVideoFormat_MP4S),
+    CHECK_GUID(MFVideoFormat_M4S2),
+    CHECK_GUID(MFVideoFormat_MJPG),
+    CHECK_GUID(MFVideoFormat_NV12),
+    CHECK_GUID(MFVideoFormat_YUY2),
+    CHECK_GUID(MFVideoFormat_IYUV),
+    CHECK_GUID(MFVideoFormat_I420),
+    CHECK_GUID(MFVideoFormat_YV12),
+    CHECK_GUID(MFVideoFormat_P010),
+    CHECK_GUID(MFVideoFormat_RGB32),
+    CHECK_GUID(MFVideoFormat_ARGB32),
+    CHECK_GUID(MFVideoFormat_RGB24),
+    CHECK_GUID(MFVideoFormat_RGB555),
+    CHECK_GUID(MFVideoFormat_RGB565),
+    CHECK_GUID(MFVideoFormat_AYUV),
+    CHECK_GUID(MFVideoFormat_UYVY),
+    CHECK_GUID(MFVideoFormat_A2R10G10B10),
+    CHECK_GUID(MFVideoFormat_A16B16G16R16F),
+    CHECK_GUID(MFAudioFormat_PCM),
+    CHECK_GUID(MFAudioFormat_Float),
+    CHECK_GUID(MFAudioFormat_AAC),
+    CHECK_GUID(MFAudioFormat_ADTS),
+    CHECK_GUID(MFAudioFormat_MP3),
+    CHECK_GUID(MFAudioFormat_MPEG),
+    CHECK_GUID(MFAudioFormat_Dolby_AC3),
+    CHECK_GUID(MFAudioFormat_Dolby_AC3_SPDIF),
+    CHECK_GUID(MFAudioFormat_Dolby_DDPlus),
+    CHECK_GUID(MFAudioFormat_ALAC),
+    CHECK_GUID(MFAudioFormat_FLAC),
+    CHECK_GUID(MFAudioFormat_Opus),
+    CHECK_GUID(MFAudioFormat_WMAudioV8),
+    CHECK_GUID(MFAudioFormat_WMAudioV9),
+    CHECK_GUID(MFAudioFormat_AMR_NB),
+    CHECK_GUID(MFStreamFormat_MPEG2Transport),
+    CHECK_GUID(MFStreamFormat_MPEG2Program),
+    CHECK_GUID(MFTranscodeContainerType_MPEG4),
+    CHECK_GUID(MFTranscodeContainerType_FMPEG4),
+    CHECK_GUID(MFTranscodeContainerType_3GP),
+    CHECK_GUID(MFTranscodeContainerType_MP3),
+    CHECK_GUID(MFTranscodeContainerType_ADTS),
+    CHECK_GUID(MFTranscodeContainerType_WAVE),
+    CHECK_GUID(MFTranscodeContainerType_AVI),
+    CHECK_GUID(MFTranscodeContainerType_ASF),
+    CHECK_GUID(MFTranscodeContainerType_AC3),
+    CHECK_GUID(MFTranscodeContainerType_AMR),
+    CHECK_GUID(MFTranscodeContainerType_FLAC),
+    CHECK_GUID(MFT_CATEGORY_VIDEO_DECODER),
+    CHECK_GUID(MFT_CATEGORY_VIDEO_ENCODER),
+    CHECK_GUID(MFT_CATEGORY_VIDEO_PROCESSOR),
+    CHECK_GUID(MFT_CATEGORY_VIDEO_EFFECT),
+    CHECK_GUID(MFT_CATEGORY_AUDIO_DECODER),
+    CHECK_GUID(MFT_CATEGORY_AUDIO_ENCODER),
+    CHECK_GUID(MFT_CATEGORY_AUDIO_EFFECT),
+    CHECK_GUID(MFT_CATEGORY_MULTIPLEXER),
+    CHECK_GUID(MFT_CATEGORY_DEMULTIPLEXER),
+    CHECK_GUID(MFT_CATEGORY_OTHER),
+
+    CHECK_GUID(MF_MT_MAJOR_TYPE),
+    CHECK_GUID(MF_MT_SUBTYPE),
+    CHECK_GUID(MF_MT_ALL_SAMPLES_INDEPENDENT),
+    CHECK_GUID(MF_MT_FIXED_SIZE_SAMPLES),
+    CHECK_GUID(MF_MT_COMPRESSED),
+    CHECK_GUID(MF_MT_SAMPLE_SIZE),
+    CHECK_GUID(MF_MT_WRAPPED_TYPE),
+    CHECK_GUID(MF_MT_AUDIO_NUM_CHANNELS),
+    CHECK_GUID(MF_MT_AUDIO_SAMPLES_PER_SECOND),
+    CHECK_GUID(MF_MT_AUDIO_FLOAT_SAMPLES_PER_SECOND),
+    CHECK_GUID(MF_MT_AUDIO_AVG_BYTES_PER_SECOND),
+    CHECK_GUID(MF_MT_AUDIO_BLOCK_ALIGNMENT),
+    CHECK_GUID(MF_MT_AUDIO_BITS_PER_SAMPLE),
+    CHECK_GUID(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE),
+    CHECK_GUID(MF_MT_AUDIO_SAMPLES_PER_BLOCK),
+    CHECK_GUID(MF_MT_AUDIO_CHANNEL_MASK),
+    CHECK_GUID(MF_MT_AUDIO_FOLDDOWN_MATRIX),
+    CHECK_GUID(MF_MT_AUDIO_WMADRC_PEAKREF),
+    CHECK_GUID(MF_MT_AUDIO_WMADRC_PEAKTARGET),
+    CHECK_GUID(MF_MT_AUDIO_WMADRC_AVGREF),
+    CHECK_GUID(MF_MT_AUDIO_WMADRC_AVGTARGET),
+    CHECK_GUID(MF_MT_AUDIO_PREFER_WAVEFORMATEX),
+    CHECK_GUID(MF_MT_AAC_PAYLOAD_TYPE),
+    CHECK_GUID(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION),
+    CHECK_GUID(MF_MT_FRAME_SIZE),
+    CHECK_GUID(MF_MT_FRAME_RATE),
+    CHECK_GUID(MF_MT_FRAME_RATE_RANGE_MAX),
+    CHECK_GUID(MF_MT_FRAME_RATE_RANGE_MIN),
+    CHECK_GUID(MF_MT_PIXEL_ASPECT_RATIO),
+    CHECK_GUID(MF_MT_DRM_FLAGS),
+    CHECK_GUID(MF_MT_PAD_CONTROL_FLAGS),
+    CHECK_GUID(MF_MT_SOURCE_CONTENT_HINT),
+    CHECK_GUID(MF_MT_VIDEO_CHROMA_SITING),
+    CHECK_GUID(MF_MT_INTERLACE_MODE),
+    CHECK_GUID(MF_MT_TRANSFER_FUNCTION),
+    CHECK_GUID(MF_MT_VIDEO_PRIMARIES),
+    CHECK_GUID(MF_MT_CUSTOM_VIDEO_PRIMARIES),
+    CHECK_GUID(MF_MT_YUV_MATRIX),
+    CHECK_GUID(MF_MT_VIDEO_LIGHTING),
+    CHECK_GUID(MF_MT_VIDEO_NOMINAL_RANGE),
+    CHECK_GUID(MF_MT_GEOMETRIC_APERTURE),
+    CHECK_GUID(MF_MT_MINIMUM_DISPLAY_APERTURE),
+    CHECK_GUID(MF_MT_PAN_SCAN_APERTURE),
+    CHECK_GUID(MF_MT_PAN_SCAN_ENABLED),
+    CHECK_GUID(MF_MT_AVG_BITRATE),
+    CHECK_GUID(MF_MT_AVG_BIT_ERROR_RATE),
+    CHECK_GUID(MF_MT_MAX_KEYFRAME_SPACING),
+    CHECK_GUID(MF_MT_DEFAULT_STRIDE),
+    CHECK_GUID(MF_MT_PALETTE),
+    CHECK_GUID(MF_MT_USER_DATA),
+    CHECK_GUID(MF_MT_AM_FORMAT_TYPE),
+    CHECK_GUID(MF_MT_MPEG_START_TIME_CODE),
+    CHECK_GUID(MF_MT_MPEG2_PROFILE),
+    CHECK_GUID(MF_MT_MPEG2_LEVEL),
+    CHECK_GUID(MF_MT_MPEG2_FLAGS),
+    CHECK_GUID(MF_MT_MPEG_SEQUENCE_HEADER),
+    CHECK_GUID(MF_MT_MPEG2_STANDARD),
+    CHECK_GUID(MF_MT_MPEG2_TIMECODE),
+    CHECK_GUID(MF_MT_MPEG2_CONTENT_PACKET),
+    CHECK_GUID(MF_MT_MPEG4_SAMPLE_DESCRIPTION),
+    CHECK_GUID(MF_MT_MPEG4_CURRENT_SAMPLE_ENTRY),
+    CHECK_GUID(MF_MT_ORIGINAL_4CC),
+    CHECK_GUID(MF_MT_ORIGINAL_WAVE_FORMAT_TAG),
+    CHECK_GUID(MF_MT_FRAME_RATE_RANGE_MAX),
+    CHECK_GUID(MF_MT_VIDEO_ROTATION),
+    CHECK_GUID(MF_MT_VIDEO_3D),
+    CHECK_GUID(MF_MT_ARBITRARY_HEADER),
+    CHECK_GUID(MF_MT_ARBITRARY_FORMAT),
+    CHECK_GUID(MF_MT_IMAGE_LOSS_TOLERANT),
+    CHECK_GUID(MF_MT_H264_MAX_CODEC_CONFIG_DELAY),
+    CHECK_GUID(MF_MT_H264_SUPPORTED_SLICE_MODES),
+    CHECK_GUID(MF_MT_H264_SUPPORTED_SYNC_FRAME_TYPES),
+    CHECK_GUID(MF_MT_H264_RESOLUTION_SCALING),
+    CHECK_GUID(MF_MT_H264_SIMULCAST_SUPPORT),
+    CHECK_GUID(MF_MT_H264_SUPPORTED_RATE_CONTROL_MODES),
+    CHECK_GUID(MF_MT_H264_MAX_MB_PER_SEC),
+    CHECK_GUID(MF_MT_H264_SUPPORTED_USAGES),
+    CHECK_GUID(MF_MT_H264_CAPABILITIES),
+    CHECK_GUID(MF_MT_H264_SVC_CAPABILITIES),
+    CHECK_GUID(MF_MT_H264_USAGE),
+    CHECK_GUID(MF_MT_H264_RATE_CONTROL_MODES),
+    CHECK_GUID(MF_MT_H264_LAYOUT_PER_STREAM),
+    CHECK_GUID(MF_MT_VIDEO_PROFILE),
+    CHECK_GUID(MF_MT_VIDEO_LEVEL),
+    CHECK_GUID(MF_MT_TIMESTAMP_CAN_BE_DTS),
+    CHECK_GUID(MF_MT_FORWARD_CUSTOM_NALU),
+    CHECK_GUID(MF_MT_FORWARD_CUSTOM_SEI),
+    CHECK_GUID(MF_MT_VIDEO_RENDERER_EXTENSION_PROFILE),
+    CHECK_GUID(MF_MT_DECODER_USE_MAX_RESOLUTION),
+    CHECK_GUID(MF_MT_DECODER_MAX_DPB_COUNT),
+    CHECK_GUID(MF_MT_MAX_LUMINANCE_LEVEL),
+    CHECK_GUID(MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL),
+    CHECK_GUID(MF_MT_MAX_MASTERING_LUMINANCE),
+    CHECK_GUID(MF_MT_MIN_MASTERING_LUMINANCE),
+    CHECK_GUID(MF_MT_REALTIME_CONTENT),
+    CHECK_GUID(MF_MT_IN_BAND_PARAMETER_SET),
+    CHECK_GUID(MF_MT_OUTPUT_BUFFER_NUM),
+    CHECK_GUID(MF_MT_SECURE),
+    CHECK_GUID(MF_MT_SPATIAL_AUDIO_MAX_DYNAMIC_OBJECTS),
+    CHECK_GUID(MF_MT_SPATIAL_AUDIO_OBJECT_METADATA_FORMAT_ID),
+    CHECK_GUID(MF_MT_SPATIAL_AUDIO_OBJECT_METADATA_LENGTH),
+    CHECK_GUID(MF_MT_SPATIAL_AUDIO_MAX_METADATA_ITEMS),
+    CHECK_GUID(MF_MT_SPATIAL_AUDIO_MIN_METADATA_ITEM_OFFSET_SPACING),
+    CHECK_GUID(MF_MT_SPATIAL_AUDIO_DATA_PRESENT),
+    CHECK_GUID(MF_NALU_LENGTH_SET),
+    CHECK_GUID(MF_NALU_LENGTH_INFORMATION),
+    CHECK_GUID(MF_MT_DV_AAUX_SRC_PACK_0),
+    CHECK_GUID(MF_MT_DV_VAUX_SRC_PACK),
+
+    CHECK_GUID(MF_PD_DURATION),
+    CHECK_GUID(MF_PD_MIME_TYPE),
+    CHECK_GUID(MF_PD_TOTAL_FILE_SIZE),
+    CHECK_GUID(MF_PD_AUDIO_ENCODING_BITRATE),
+    CHECK_GUID(MF_PD_VIDEO_ENCODING_BITRATE),
+    CHECK_GUID(MF_PD_AUDIO_ISVARIABLEBITRATE),
+    CHECK_GUID(MF_PD_LAST_MODIFIED_TIME),
+    CHECK_GUID(MF_PD_PLAYBACK_ELEMENT_ID),
+    CHECK_GUID(MF_PD_PREFERRED_LANGUAGE),
+    CHECK_GUID(MF_PD_PLAYBACK_BOUNDARY_TIME),
+    CHECK_GUID(MF_PD_PMPHOST_CONTEXT),
+    CHECK_GUID(MF_PD_APP_CONTEXT),
+    CHECK_GUID(MF_PD_SAMI_STYLELIST),
+    CHECK_GUID(MF_PD_ADAPTIVE_STREAMING),
+    CHECK_GUID(MF_SD_LANGUAGE),
+    CHECK_GUID(MF_SD_PROTECTED),
+    CHECK_GUID(MF_SD_STREAM_NAME),
+    CHECK_GUID(MF_SD_MUTUALLY_EXCLUSIVE),
+    CHECK_GUID(MF_SD_SAMI_LANGUAGE),
+
+    CHECK_GUID(MFSampleExtension_CleanPoint),
+    CHECK_GUID(MFSampleExtension_Discontinuity),
+    CHECK_GUID(MFSampleExtension_Token),
+    CHECK_GUID(MFSampleExtension_DecodeTimestamp),
+    CHECK_GUID(MFSampleExtension_VideoEncodePictureType),
+    CHECK_GUID(MFSampleExtension_VideoEncodeQP),
+    CHECK_GUID(MFSampleExtension_Interlaced),
+    CHECK_GUID(MFSampleExtension_BottomFieldFirst),
+    CHECK_GUID(MFSampleExtension_RepeatFirstField),
+    CHECK_GUID(MFSampleExtension_SingleField),
+    CHECK_GUID(MFSampleExtension_DerivedFromTopField),
+    CHECK_GUID(MFSampleExtension_FrameCorruption),
+    CHECK_GUID(MFSampleExtension_MeanAbsoluteDifference),
+    CHECK_GUID(MFSampleExtension_LongTermReferenceFrameInfo),
+    CHECK_GUID(MFSampleExtension_ForwardedDecodeUnits),
+    CHECK_GUID(MFSampleExtension_TargetGlobalLuminance),
+    CHECK_GUID(MFSampleExtension_PacketCrossOffsets),
+    CHECK_GUID(MFSampleExtension_ClosedCaption_CEA708),
+
+    CHECK_GUID(MF_TOPOLOGY_PROJECTSTART),
+    CHECK_GUID(MF_TOPOLOGY_PROJECTSTOP),
+    CHECK_GUID(MF_TOPOLOGY_NO_MARKIN_MARKOUT),
+    CHECK_GUID(MF_TOPOLOGY_DXVA_MODE),
+    CHECK_GUID(MF_TOPOLOGY_STATIC_PLAYBACK_OPTIMIZATIONS),
+    CHECK_GUID(MF_TOPOLOGY_PLAYBACK_MAX_DIMS),
+    CHECK_GUID(MF_TOPOLOGY_HARDWARE_MODE),
+    CHECK_GUID(MF_TOPOLOGY_PLAYBACK_FRAMERATE),
+    CHECK_GUID(MF_TOPOLOGY_DYNAMIC_CHANGE_NOT_ALLOWED),
+    CHECK_GUID(MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES),
+    CHECK_GUID(MF_TOPOLOGY_START_TIME_ON_PRESENTATION_SWITCH),
+    CHECK_GUID(MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK),
+    CHECK_GUID(MF_TOPOLOGY_RESOLUTION_STATUS),
+    CHECK_GUID(MF_TOPONODE_FLUSH),
+    CHECK_GUID(MF_TOPONODE_DRAIN),
+    CHECK_GUID(MF_TOPONODE_D3DAWARE),
+    CHECK_GUID(MF_TOPOLOGY_RESOLUTION_STATUS),
+    CHECK_GUID(MF_TOPONODE_ERRORCODE),
+    CHECK_GUID(MF_TOPONODE_CONNECT_METHOD),
+    CHECK_GUID(MF_TOPONODE_LOCKED),
+    CHECK_GUID(MF_TOPONODE_WORKQUEUE_ID),
+    CHECK_GUID(MF_TOPONODE_WORKQUEUE_MMCSS_CLASS),
+    CHECK_GUID(MF_TOPONODE_DECRYPTOR),
+    CHECK_GUID(MF_TOPONODE_DISCARDABLE),
+    CHECK_GUID(MF_TOPONODE_ERROR_MAJORTYPE),
+    CHECK_GUID(MF_TOPONODE_ERROR_SUBTYPE),
+    CHECK_GUID(MF_TOPONODE_WORKQUEUE_MMCSS_TASKID),
+    CHECK_GUID(MF_TOPONODE_WORKQUEUE_MMCSS_PRIORITY),
+    CHECK_GUID(MF_TOPONODE_WORKQUEUE_ITEM_PRIORITY),
+    CHECK_GUID(MF_TOPONODE_MARKIN_HERE),
+    CHECK_GUID(MF_TOPONODE_MARKOUT_HERE),
+    CHECK_GUID(MF_TOPONODE_DECODER),
+    CHECK_GUID(MF_TOPONODE_MEDIASTART),
+    CHECK_GUID(MF_TOPONODE_MEDIASTOP),
+    CHECK_GUID(MF_TOPONODE_SOURCE),
+    CHECK_GUID(MF_TOPONODE_PRESENTATION_DESCRIPTOR),
+    CHECK_GUID(MF_TOPONODE_STREAM_DESCRIPTOR),
+    CHECK_GUID(MF_TOPONODE_SEQUENCE_ELEMENTID),
+    CHECK_GUID(MF_TOPONODE_TRANSFORM_OBJECTID),
+    CHECK_GUID(MF_TOPONODE_STREAMID),
+    CHECK_GUID(MF_TOPONODE_NOSHUTDOWN_ON_REMOVE),
+    CHECK_GUID(MF_TOPONODE_RATELESS),
+    CHECK_GUID(MF_TOPONODE_DISABLE_PREROLL),
+    CHECK_GUID(MF_TOPONODE_PRIMARYOUTPUT),
+
+    CHECK_GUID(MF_EVENT_DO_THINNING),
+    CHECK_GUID(MF_EVENT_SCRUBSAMPLE_TIME),
+    CHECK_GUID(MF_EVENT_OUTPUT_NODE),
+    CHECK_GUID(MF_EVENT_MFT_INPUT_STREAM_ID),
+    CHECK_GUID(MF_EVENT_MFT_CONTEXT),
+    CHECK_GUID(MF_EVENT_PRESENTATION_TIME_OFFSET),
+    CHECK_GUID(MF_EVENT_SOURCE_FAKE_START),
+    CHECK_GUID(MF_EVENT_SOURCE_PROJECTSTART),
+    CHECK_GUID(MF_EVENT_SOURCE_ACTUAL_START),
+    CHECK_GUID(MF_EVENT_SOURCE_TOPOLOGY_CANCELED),
+    CHECK_GUID(MF_EVENT_SOURCE_CHARACTERISTICS),
+    CHECK_GUID(MF_EVENT_SOURCE_CHARACTERISTICS_OLD),
+    CHECK_GUID(MF_EVENT_START_PRESENTATION_TIME),
+    CHECK_GUID(MF_EVENT_START_PRESENTATION_TIME_AT_OUTPUT),
+    CHECK_GUID(MF_EVENT_TOPOLOGY_STATUS),
+    CHECK_GUID(MF_SESSION_TOPOLOADER),
+    CHECK_GUID(MF_SESSION_GLOBAL_TIME),
+    CHECK_GUID(MF_SESSION_QUALITY_MANAGER),
+    CHECK_GUID(MF_SESSION_CONTENT_PROTECTION_MANAGER),
+    CHECK_GUID(MF_SESSION_SERVER_CONTEXT),
+    CHECK_GUID(MF_SESSION_REMOTE_SOURCE_MODE),
+    CHECK_GUID(MF_SESSION_APPROX_EVENT_OCCURRENCE_TIME),
+
+    CHECK_GUID(MF_SOURCE_READER_ASYNC_CALLBACK),
+    CHECK_GUID(MF_SOURCE_READER_D3D_MANAGER),
+    CHECK_GUID(MF_SOURCE_READER_DISABLE_DXVA),
+    CHECK_GUID(MF_SOURCE_READER_MEDIASOURCE_CONFIG),
+    CHECK_GUID(MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS),
+    CHECK_GUID(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING),
+    CHECK_GUID(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING),
+    CHECK_GUID(MF_SOURCE_READER_DISABLE_CAMERA_PLUGINS),
+    CHECK_GUID(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN),
+    CHECK_GUID(MF_SOURCE_READER_ENABLE_TRANSCODE_ONLY_TRANSFORMS),
+    CHECK_GUID(MF_SOURCE_READER_D3D11_BIND_FLAGS),
+    CHECK_GUID(MF_READWRITE_DISABLE_CONVERTERS),
+    CHECK_GUID(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS),
+    CHECK_GUID(MF_READWRITE_MMCSS_CLASS),
+    CHECK_GUID(MF_READWRITE_MMCSS_PRIORITY),
+    CHECK_GUID(MF_READWRITE_MMCSS_CLASS_AUDIO),
+    CHECK_GUID(MF_READWRITE_MMCSS_PRIORITY_AUDIO),
+    CHECK_GUID(MF_READWRITE_D3D_OPTIONAL),
+    CHECK_GUID(MF_READWRITE_ENABLE_AUTOFINALIZE),
+    CHECK_GUID(MF_SINK_WRITER_ASYNC_CALLBACK),
+    CHECK_GUID(MF_SINK_WRITER_DISABLE_THROTTLING),
+    CHECK_GUID(MF_SINK_WRITER_D3D_MANAGER),
+    CHECK_GUID(MF_SINK_WRITER_ENCODER_CONFIG),
+    CHECK_GUID(MF_MPEG4SINK_SPSPPS_PASSTHROUGH),
+    CHECK_GUID(MF_MPEG4SINK_MOOV_BEFORE_MDAT),
+    CHECK_GUID(MF_MPEG4SINK_MINIMUM_PROPERTIES_SIZE),
+    CHECK_GUID(MF_MPEG4SINK_MIN_FRAGMENT_DURATION),
+    CHECK_GUID(MF_MPEG4SINK_MAX_CODED_SEQUENCES_PER_FRAGMENT),
+    CHECK_GUID(MF_TRANSCODE_CONTAINERTYPE),
+    CHECK_GUID(MF_TRANSCODE_SKIP_METADATA_TRANSFER),
+    CHECK_GUID(MF_TRANSCODE_TOPOLOGYMODE),
+    CHECK_GUID(MF_TRANSCODE_ADJUST_PROFILE),
+    CHECK_GUID(MF_TRANSCODE_ENCODINGPROFILE),
+    CHECK_GUID(MF_TRANSCODE_QUALITYVSSPEED),
+    CHECK_GUID(MF_TRANSCODE_DONOT_INSERT_ENCODER),
+    CHECK_GUID(MF_BYTESTREAM_ORIGIN_NAME),
+    CHECK_GUID(MF_BYTESTREAM_CONTENT_TYPE),
+    CHECK_GUID(MF_BYTESTREAM_DURATION),
+    CHECK_GUID(MF_BYTESTREAM_LAST_MODIFIED_TIME),
+    CHECK_GUID(MF_BYTESTREAM_IFO_FILE_URI),
+    CHECK_GUID(MF_BYTESTREAM_DLNA_PROFILE_ID),
+    CHECK_GUID(MF_BYTESTREAM_EFFECTIVE_URL),
+    CHECK_GUID(MF_BYTESTREAM_TRANSCODED),
+    CHECK_GUID(MF_SA_D3D_AWARE),
+    CHECK_GUID(MF_SA_D3D11_AWARE),
+    CHECK_GUID(MF_SA_D3D11_BINDFLAGS),
+    CHECK_GUID(MF_SA_D3D11_USAGE),
+    CHECK_GUID(MF_SA_D3D11_SHARED),
+    CHECK_GUID(MF_SA_BUFFERS_PER_SAMPLE),
+    CHECK_GUID(MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT),
+    CHECK_GUID(MF_TRANSFORM_ASYNC),
+    CHECK_GUID(MF_TRANSFORM_ASYNC_UNLOCK),
+    CHECK_GUID(MF_TRANSFORM_FLAGS_Attribute),
+    CHECK_GUID(MF_TRANSFORM_CATEGORY_Attribute),
+    CHECK_GUID(MFT_TRANSFORM_CLSID_Attribute),
+    CHECK_GUID(MFT_INPUT_TYPES_Attributes),
+    CHECK_GUID(MFT_OUTPUT_TYPES_Attributes),
+    CHECK_GUID(MFT_ENUM_HARDWARE_URL_Attribute),
+    CHECK_GUID(MFT_FRIENDLY_NAME_Attribute),
+    CHECK_GUID(MFT_CONNECTED_STREAM_ATTRIBUTE),
+    CHECK_GUID(MFT_CONNECTED_TO_HW_STREAM),
+    CHECK_GUID(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute),
+    CHECK_GUID(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE),
+    CHECK_GUID(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID),
+    CHECK_GUID(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE),
+    CHECK_GUID(MF_AUDIO_RENDERER_ATTRIBUTE_FLAGS),
+    CHECK_GUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID),
+    CHECK_GUID(MF_AUDIO_RENDERER_ATTRIBUTE_STREAM_CATEGORY),
+    CHECK_GUID(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET),
+    CHECK_GUID(MF_SAMPLEGRABBERSINK_IGNORE_CLOCK),
+    CHECK_GUID(MF_ACTIVATE_VIDEO_WINDOW),
+    CHECK_GUID(MF_ACTIVATE_CUSTOM_VIDEO_MIXER_CLSID),
+    CHECK_GUID(MF_ACTIVATE_CUSTOM_VIDEO_PRESENTER_CLSID),
+    CHECK_GUID(MF_ACTIVATE_MFT_LOCKED),
+    CHECK_GUID(MF_LOW_LATENCY),
+};
+
+std::string
+CheckGuidName(
+    _In_ REFGUID Guid)
+{
+    CHAR Text[64];
+    SIZE_T Index;
+
+    for (Index = 0; Index < _countof(CheckGuidNames); Index++)
+    {
+        if (IsEqualGUID(*CheckGuidNames[Index].Guid, Guid))
+            return CheckGuidNames[Index].Name;
+    }
+
+    sprintf_s(Text, "{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", Guid.Data1, Guid.Data2, Guid.Data3,
+              Guid.Data4[0], Guid.Data4[1], Guid.Data4[2], Guid.Data4[3], Guid.Data4[4], Guid.Data4[5],
+              Guid.Data4[6], Guid.Data4[7]);
+    return Text;
+}
+
+struct CheckNamedEvent
+{
+    MediaEventType Type;
+    PCSTR Name;
+};
+
+#define CHECK_EVENT(Name) { Name, #Name }
+
+static const CheckNamedEvent CheckEventNames[] =
+{
+    CHECK_EVENT(MEUnknown),
+    CHECK_EVENT(MEError),
+    CHECK_EVENT(MEExtendedType),
+    CHECK_EVENT(MENonFatalError),
+    CHECK_EVENT(MESessionUnknown),
+    CHECK_EVENT(MESessionTopologySet),
+    CHECK_EVENT(MESessionTopologiesCleared),
+    CHECK_EVENT(MESessionStarted),
+    CHECK_EVENT(MESessionPaused),
+    CHECK_EVENT(MESessionStopped),
+    CHECK_EVENT(MESessionClosed),
+    CHECK_EVENT(MESessionEnded),
+    CHECK_EVENT(MESessionRateChanged),
+    CHECK_EVENT(MESessionScrubSampleComplete),
+    CHECK_EVENT(MESessionCapabilitiesChanged),
+    CHECK_EVENT(MESessionTopologyStatus),
+    CHECK_EVENT(MESessionNotifyPresentationTime),
+    CHECK_EVENT(MENewPresentation),
+    CHECK_EVENT(MELicenseAcquisitionStart),
+    CHECK_EVENT(MELicenseAcquisitionCompleted),
+    CHECK_EVENT(MEIndividualizationStart),
+    CHECK_EVENT(MEIndividualizationCompleted),
+    CHECK_EVENT(MEEnablerProgress),
+    CHECK_EVENT(MEEnablerCompleted),
+    CHECK_EVENT(MEPolicyError),
+    CHECK_EVENT(MEPolicyReport),
+    CHECK_EVENT(MEBufferingStarted),
+    CHECK_EVENT(MEBufferingStopped),
+    CHECK_EVENT(MEConnectStart),
+    CHECK_EVENT(MEConnectEnd),
+    CHECK_EVENT(MEReconnectStart),
+    CHECK_EVENT(MEReconnectEnd),
+    CHECK_EVENT(MERendererEvent),
+    CHECK_EVENT(MESessionStreamSinkFormatChanged),
+    CHECK_EVENT(MESourceUnknown),
+    CHECK_EVENT(MESourceStarted),
+    CHECK_EVENT(MEStreamStarted),
+    CHECK_EVENT(MESourceSeeked),
+    CHECK_EVENT(MEStreamSeeked),
+    CHECK_EVENT(MENewStream),
+    CHECK_EVENT(MEUpdatedStream),
+    CHECK_EVENT(MESourceStopped),
+    CHECK_EVENT(MEStreamStopped),
+    CHECK_EVENT(MESourcePaused),
+    CHECK_EVENT(MEStreamPaused),
+    CHECK_EVENT(MEEndOfPresentation),
+    CHECK_EVENT(MEEndOfStream),
+    CHECK_EVENT(MEMediaSample),
+    CHECK_EVENT(MEStreamTick),
+    CHECK_EVENT(MEStreamThinMode),
+    CHECK_EVENT(MEStreamFormatChanged),
+    CHECK_EVENT(MESourceRateChanged),
+    CHECK_EVENT(MEEndOfPresentationSegment),
+    CHECK_EVENT(MESourceCharacteristicsChanged),
+    CHECK_EVENT(MESourceRateChangeRequested),
+    CHECK_EVENT(MESourceMetadataChanged),
+    CHECK_EVENT(MESequencerSourceTopologyUpdated),
+    CHECK_EVENT(MESinkUnknown),
+    CHECK_EVENT(MEStreamSinkStarted),
+    CHECK_EVENT(MEStreamSinkStopped),
+    CHECK_EVENT(MEStreamSinkPaused),
+    CHECK_EVENT(MEStreamSinkRateChanged),
+    CHECK_EVENT(MEStreamSinkRequestSample),
+    CHECK_EVENT(MEStreamSinkMarker),
+    CHECK_EVENT(MEStreamSinkPrerolled),
+    CHECK_EVENT(MEStreamSinkScrubSampleComplete),
+    CHECK_EVENT(MEStreamSinkFormatChanged),
+    CHECK_EVENT(MEStreamSinkDeviceChanged),
+    CHECK_EVENT(MEQualityNotify),
+    CHECK_EVENT(MESinkInvalidated),
+    CHECK_EVENT(MEAudioSessionNameChanged),
+    CHECK_EVENT(MEAudioSessionVolumeChanged),
+    CHECK_EVENT(MEAudioSessionDeviceRemoved),
+    CHECK_EVENT(MEAudioSessionServerShutdown),
+    CHECK_EVENT(MEAudioSessionGroupingParamChanged),
+    CHECK_EVENT(MEAudioSessionIconChanged),
+    CHECK_EVENT(MEAudioSessionFormatChanged),
+    CHECK_EVENT(MEAudioSessionDisconnected),
+    CHECK_EVENT(MEAudioSessionExclusiveModeOverride),
+    CHECK_EVENT(MECaptureAudioSessionVolumeChanged),
+    CHECK_EVENT(MECaptureAudioSessionDeviceRemoved),
+    CHECK_EVENT(METrustUnknown),
+    CHECK_EVENT(MEPolicyChanged),
+    CHECK_EVENT(MEContentProtectionMessage),
+    CHECK_EVENT(MEPolicySet),
+    CHECK_EVENT(MEWMDRMLicenseBackupCompleted),
+    CHECK_EVENT(MEWMDRMLicenseBackupProgress),
+    CHECK_EVENT(MEWMDRMLicenseRestoreCompleted),
+    CHECK_EVENT(MEWMDRMLicenseRestoreProgress),
+    CHECK_EVENT(MEWMDRMLicenseAcquisitionCompleted),
+    CHECK_EVENT(MEWMDRMIndividualizationCompleted),
+    CHECK_EVENT(MEWMDRMIndividualizationProgress),
+    CHECK_EVENT(METransformUnknown),
+    CHECK_EVENT(METransformNeedInput),
+    CHECK_EVENT(METransformHaveOutput),
+    CHECK_EVENT(METransformDrainComplete),
+    CHECK_EVENT(METransformMarker),
+    CHECK_EVENT(METransformInputStreamStateChanged),
+    CHECK_EVENT(MEByteStreamCharacteristicsChanged),
+    CHECK_EVENT(MEVideoCaptureDeviceRemoved),
+    CHECK_EVENT(MEVideoCaptureDevicePreempted),
+    CHECK_EVENT(MEStreamSinkFormatInvalidated),
+    CHECK_EVENT(MEEncodingParameters),
+    CHECK_EVENT(MEContentProtectionMetadata),
+    CHECK_EVENT(MEDeviceThermalStateChanged),
+};
+
+std::string
+CheckEventName(
+    _In_ MediaEventType Type)
+{
+    CHAR Text[32];
+    SIZE_T Index;
+
+    for (Index = 0; Index < _countof(CheckEventNames); Index++)
+    {
+        if (CheckEventNames[Index].Type == Type)
+            return CheckEventNames[Index].Name;
+    }
+
+    sprintf_s(Text, "event%lu", (ULONG)Type);
+    return Text;
+}
+
+/* Keys whose UINT64 holds two packed UINT32 values */
+static
+BOOLEAN
+CheckIsPackedKey(
+    _In_ REFGUID Key)
+{
+    return IsEqualGUID(Key, MF_MT_FRAME_SIZE) || IsEqualGUID(Key, MF_MT_FRAME_RATE) ||
+           IsEqualGUID(Key, MF_MT_PIXEL_ASPECT_RATIO) || IsEqualGUID(Key, MF_MT_FRAME_RATE_RANGE_MAX) ||
+           IsEqualGUID(Key, MF_MT_FRAME_RATE_RANGE_MIN);
+}
+
+static
+std::string
+CheckFormatValue(
+    _In_ REFGUID Key,
+    _In_ const PROPVARIANT& Value)
+{
+    std::string Text;
+    CHAR Part[96];
+    ULONG Index;
+
+    switch (Value.vt)
+    {
+        case VT_UI4:
+            sprintf_s(Part, "%lu", Value.ulVal);
+            return Part;
+
+        case VT_UI8:
+            if (CheckIsPackedKey(Key))
+                sprintf_s(Part, "%lu:%lu", (ULONG)(Value.uhVal.QuadPart >> 32), (ULONG)Value.uhVal.QuadPart);
+            else
+                sprintf_s(Part, "%llu", Value.uhVal.QuadPart);
+            return Part;
+
+        case VT_R8:
+            sprintf_s(Part, "%g", Value.dblVal);
+            return Part;
+
+        case VT_CLSID:
+            return CheckGuidName(*Value.puuid);
+
+        case VT_LPWSTR:
+            WideCharToMultiByte(CP_UTF8, 0, Value.pwszVal, -1, Part, sizeof(Part), NULL, NULL);
+            return std::string("\"") + Part + "\"";
+
+        case VT_UNKNOWN:
+            return "IUnknown";
+
+        case VT_VECTOR | VT_UI1:
+            sprintf_s(Part, "blob[%lu]", Value.caub.cElems);
+            Text = Part;
+            for (Index = 0; Index < Value.caub.cElems && Index < 96; Index++)
+            {
+                sprintf_s(Part, "%s%02X", Index == 0 ? " " : "", Value.caub.pElems[Index]);
+                Text += Part;
+            }
+            if (Value.caub.cElems > 96)
+                Text += "...";
+            return Text;
+
+        default:
+            sprintf_s(Part, "vt%u", Value.vt);
+            return Part;
+    }
+}
+
+VOID
+CheckDumpAttributes(
+    _In_z_ PCSTR Prefix,
+    _In_opt_ IMFAttributes* Attributes)
+{
+    std::vector<std::pair<std::string, std::string>> Lines;
+    PROPVARIANT Value;
+    UINT32 Count = 0;
+    UINT32 Index;
+    GUID Key;
+
+    if (Attributes == nullptr)
+    {
+        CheckPrint("%s (none)", Prefix);
+        return;
+    }
+
+    Attributes->GetCount(&Count);
+    for (Index = 0; Index < Count; Index++)
+    {
+        PropVariantInit(&Value);
+        if (FAILED(Attributes->GetItemByIndex(Index, &Key, &Value)))
+            continue;
+        Lines.emplace_back(CheckGuidName(Key), CheckFormatValue(Key, Value));
+        PropVariantClear(&Value);
+    }
+
+    std::sort(Lines.begin(), Lines.end());
+    for (const auto& Line : Lines)
+        CheckPrint("%s %s = %s", Prefix, Line.first.c_str(), Line.second.c_str());
+}
+
+VOID
+CheckDumpMediaType(
+    _In_z_ PCSTR Prefix,
+    _In_opt_ IMFMediaType* Type)
+{
+    CheckDumpAttributes(Prefix, Type);
+}
+
+static
+UINT32
+CheckCrc32(
+    _In_reads_bytes_(Size) const BYTE* Data,
+    _In_ SIZE_T Size)
+{
+    static UINT32 Table[256];
+    UINT32 Crc = 0xFFFFFFFF;
+    UINT32 Entry;
+    SIZE_T Index;
+    UINT Bit;
+
+    if (Table[1] == 0)
+    {
+        for (Index = 0; Index < 256; Index++)
+        {
+            Entry = (UINT32)Index;
+            for (Bit = 0; Bit < 8; Bit++)
+                Entry = (Entry & 1) ? (Entry >> 1) ^ 0xEDB88320 : Entry >> 1;
+            Table[Index] = Entry;
+        }
+    }
+
+    for (Index = 0; Index < Size; Index++)
+        Crc = Table[(Crc ^ Data[Index]) & 0xFF] ^ (Crc >> 8);
+
+    return ~Crc;
+}
+
+UINT32
+CheckSampleCrc(
+    _In_ IMFSample* Sample,
+    _Out_opt_ DWORD* Length)
+{
+    ComPtr<IMFMediaBuffer> Buffer;
+    BYTE* Data = nullptr;
+    DWORD Current = 0;
+    UINT32 Crc;
+
+    if (Length != nullptr)
+        *Length = 0;
+    if (FAILED(Sample->ConvertToContiguousBuffer(&Buffer)) || FAILED(Buffer->Lock(&Data, nullptr, &Current)))
+        return 0;
+
+    Crc = CheckCrc32(Data, Current);
+    Buffer->Unlock();
+    if (Length != nullptr)
+        *Length = Current;
+    return Crc;
+}
+
+UINT32
+CheckSampleCrcPrefix(
+    _In_ IMFSample* Sample,
+    _In_ DWORD Limit,
+    _Out_opt_ DWORD* Length)
+{
+    ComPtr<IMFMediaBuffer> Buffer;
+    BYTE* Data = nullptr;
+    DWORD Current = 0;
+    UINT32 Crc;
+
+    if (Length != nullptr)
+        *Length = 0;
+    if (FAILED(Sample->ConvertToContiguousBuffer(&Buffer)) || FAILED(Buffer->Lock(&Data, nullptr, &Current)))
+        return 0;
+
+    Crc = CheckCrc32(Data, Limit != 0 && Limit < Current ? Limit : Current);
+    Buffer->Unlock();
+    if (Length != nullptr)
+        *Length = Current;
+    return Crc;
+}
