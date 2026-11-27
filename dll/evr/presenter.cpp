@@ -509,6 +509,8 @@ EvPresenter::BeginScrub(VOID)
 VOID
 EvPresenter::PullFromMixer(VOID)
 {
+    BOOLEAN Delivered = FALSE;
+
     while (Mixer.Get() != nullptr && MediaType.Get() != nullptr && !Free.empty())
     {
         RxComPtr<IMFSample> Sample = Free.back();
@@ -533,8 +535,12 @@ EvPresenter::PullFromMixer(VOID)
         }
         Free.pop_back();
         Deliver(Sample.Get());
+        Delivered = TRUE;
     }
-    SetEvent(Wake);
+
+    /* The scheduler only needs waking for new pictures, a full pool waits for the next one due */
+    if (Delivered)
+        SetEvent(Wake);
 }
 
 /* Presents what is due, drops what fell more than a frame behind, and says how long to sleep */
@@ -824,6 +830,8 @@ EvPresenter::OnClockRestart(
 {
     EnterCriticalSection(&Lock);
     State = EvStarted;
+    if (Rate == 0.0f)
+        BeginScrub();
     SetEvent(Wake);
     LeaveCriticalSection(&Lock);
     return S_OK;
