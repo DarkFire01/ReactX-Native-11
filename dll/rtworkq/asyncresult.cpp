@@ -10,14 +10,18 @@
 /* Answered only by the results this module makes, so it can tell them apart */
 static const GUID RqIidAsyncResult = { 0xa1bfd2d9, 0x3150, 0x44a0, { 0x9a, 0x70, 0x6f, 0x9d, 0x3e, 0xbc, 0x85, 0xd0 } };
 
-/* Callers cast the result to RTWQASYNCRESULT or MFASYNCRESULT, so the public layout comes first */
+/*
+ * Callers cast the result to RTWQASYNCRESULT or MFASYNCRESULT, so the public
+ * layout comes first. Windows components also read the object and the state
+ * by offset, so those sit where the Windows result keeps them.
+ */
 class RqAsyncResult final : public RTWQASYNCRESULT
 {
 public:
     RqAsyncResult(
         _In_opt_ IUnknown* Object,
         _In_opt_ IRtwqAsyncCallback* Callback,
-        _In_opt_ IUnknown* State) : RefCount(1), Object(Object), State(State), TaskId(0)
+        _In_opt_ IUnknown* State) : Spare(nullptr), RefCount(1), Object(Object), State(State), TaskId(0)
     {
         ZeroMemory(&overlapped, sizeof(overlapped));
         pCallback = Callback;
@@ -30,6 +34,10 @@ public:
             Callback->AddRef();
         if (State != nullptr)
             State->AddRef();
+#ifdef _WIN64
+        static_assert(FIELD_OFFSET(RqAsyncResult, Object) == 0x50, "object moved");
+        static_assert(FIELD_OFFSET(RqAsyncResult, State) == 0x58, "state moved");
+#endif
     }
 
     STDMETHODIMP
@@ -134,6 +142,7 @@ private:
             State->Release();
     }
 
+    PVOID Spare;
     LONG RefCount;
     IUnknown* Object;
     IUnknown* State;
