@@ -14,6 +14,13 @@ nt_add_usermode_dll(msmpeg2vdec
         h264mft.cpp
         main.cpp
         remux.cpp
+        swh264.cpp
+        swh264deblock.cpp
+        swh264entropy.cpp
+        swh264inter.cpp
+        swh264mb.cpp
+        swh264recon.cpp
+        swh264tables.cpp
         ${_nvd_sources})
 
 # The shared decoder prints its diagnostics; inside a transform they go to the ReactX trace instead

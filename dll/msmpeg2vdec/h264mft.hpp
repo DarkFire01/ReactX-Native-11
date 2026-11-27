@@ -10,6 +10,7 @@
 #include "precomp.hpp"
 
 #include "h264decoder.hpp"
+#include "swh264.hpp"
 
 /* The picture formats the decoder can produce, in the order Windows offers them */
 struct MVD_OUTPUT_FORMAT
@@ -32,7 +33,10 @@ struct MvdStreamFormat
     BOOLEAN HasPicture;
 };
 
-/* One hardware decoder with its surfaces; replaced when the device or the picture size changes */
+/*
+ * One decoder: the hardware one with its surfaces, or the software one when there is
+ * no hardware decoder; replaced when the device or the picture size changes.
+ */
 class MvdSession
 {
 public:
@@ -41,8 +45,21 @@ public:
     {
     }
 
+    BOOLEAN
+    IsConfigured(VOID) const
+    {
+        return (Software != nullptr) ? Software->IsConfigured() : Decoder.IsConfigured();
+    }
+
+    const H264Sps&
+    GetActiveSps(VOID) const
+    {
+        return (Software != nullptr) ? Software->GetActiveSps() : Decoder.GetActiveSps();
+    }
+
     PlaybackStats Stats;
     H264Decoder Decoder;
+    std::unique_ptr<SwH264Decoder> Software;
     ComPtr<ID3D11Device> Device;
     ComPtr<ID3D11DeviceContext> Context;
     ComPtr<ID3D11Texture2D> Staging;
@@ -63,10 +80,12 @@ struct MvdPictureInfo
     UINT32 NonReferencePercent;
 };
 
+/* A picture waiting for output: a hardware surface, or a software picture when Picture is set */
 struct MvdReadyFrame
 {
     std::shared_ptr<MvdSession> Session;
     DecodedFrame Frame;
+    SwPictureRef Picture;
     MvdPictureInfo Info;
 };
 
@@ -385,7 +404,8 @@ private:
 
     HRESULT
     CreateSession(
-        _Out_ std::shared_ptr<MvdSession>& Session);
+        _Out_ std::shared_ptr<MvdSession>& Session,
+        _In_ BOOLEAN IsSoftware);
 
     HRESULT
     DecodeUnit(
@@ -395,6 +415,19 @@ private:
     CollectFrames(
         _In_ const std::shared_ptr<MvdSession>& Session,
         _In_ std::vector<DecodedFrame>& Frames);
+
+    VOID
+    CollectSoftwareFrames(
+        _In_ const std::shared_ptr<MvdSession>& Session,
+        _In_ std::vector<SwOutputFrame>& Frames);
+
+    HRESULT
+    DecodeWithSession(
+        _In_ const AccessUnit& Access);
+
+    VOID
+    RememberParameterSets(
+        _In_ const MvdUnit& Unit);
 
     VOID
     DrainDecoder(VOID);
@@ -432,12 +465,16 @@ private:
 
     BOOLEAN IsElementaryStream = FALSE;
     std::vector<UINT8> SequenceHeader;
+
+    /* The latest SPS and PPS NAL units, so a software decoder taking over can start mid stream */
+    std::map<UINT, std::vector<UINT8>> ParameterSets;
     MvdAccessUnitSplitter Splitter;
 
     std::shared_ptr<MvdSession> Session;
     UINT NextGeneration = 1;
     UINT NegotiatedGeneration = 0;
     MvdStreamFormat NegotiatedFormat = {};
+    BOOLEAN IsNegotiatedSoftware = FALSE;
 
     std::vector<MvdReadyFrame> ReadyFrames;
     std::map<INT64, MvdPictureInfo> Pictures;

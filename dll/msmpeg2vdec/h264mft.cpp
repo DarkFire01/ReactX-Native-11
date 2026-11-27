@@ -7,6 +7,8 @@
 
 #include "h264mft.hpp"
 
+#include "bitreader.hpp"
+
 #include <algorithm>
 
 static const MVD_OUTPUT_FORMAT MvdOutputFormats[] =
@@ -465,8 +467,8 @@ MvdH264Decoder::BuildOutputType(
     if (InputType == nullptr)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
 
-    /* Once the stream is known, a decoder with a device offers its surfaces in NV12 only */
-    IsDeviceType = DeviceManager != nullptr && Format.HasPicture;
+    /* Once the stream is known, a hardware decoder with a device offers its surfaces in NV12 only */
+    IsDeviceType = DeviceManager != nullptr && Format.HasPicture && !IsNegotiatedSoftware;
     if (TypeIndex >= (IsDeviceType ? 1u : (DWORD)_countof(MvdOutputFormats)))
         return MF_E_NO_MORE_TYPES;
 
@@ -610,7 +612,7 @@ MvdH264Decoder::CheckOutputType(
     if (Major != MFMediaType_Video)
         return MF_E_INVALIDMEDIATYPE;
 
-    Count = (DeviceManager != nullptr && Format.HasPicture) ? 1 : (DWORD)_countof(MvdOutputFormats);
+    Count = (DeviceManager != nullptr && Format.HasPicture && !IsNegotiatedSoftware) ? 1 : (DWORD)_countof(MvdOutputFormats);
     for (Index = 0; Index < Count; Index++)
     {
         if (*MvdOutputFormats[Index].Subtype == Subtype)
@@ -789,6 +791,10 @@ MvdReleaseReadyFrames(
 {
     for (MvdReadyFrame& Ready : Frames)
     {
+        /* Software pictures go back to their pool when the last reference drops */
+        if (Ready.Picture != nullptr)
+            continue;
+
         AcquireSRWLockExclusive(&Ready.Session->SurfaceLock);
         Ready.Session->Decoder.ReleaseFrame(Ready.Frame.SurfaceIndex);
         ReleaseSRWLockExclusive(&Ready.Session->SurfaceLock);
@@ -806,6 +812,7 @@ MvdH264Decoder::ResetStreaming(VOID)
     Pictures.clear();
     NegotiatedGeneration = 0;
     NegotiatedFormat = MvdStreamFormat();
+    IsNegotiatedSoftware = FALSE;
     NextOutputTime = 0;
     IsDraining = FALSE;
     IsDiscontinuityPending = FALSE;
@@ -823,6 +830,10 @@ MvdH264Decoder::SetDeviceManager(
 
     if (Manager != nullptr)
     {
+        /* Like Windows, a decoder told to decode in software takes no device */
+        if (MFGetAttributeUINT32(Attributes.Get(), CODECAPI_AVDecVideoAcceleration_H264, 1) == 0)
+            return E_FAIL;
+
         /* A Direct3D 9 manager is accepted, and decoding then goes to system memory */
         if (FAILED(Manager->QueryInterface(IID_PPV_ARGS(&NewManager))))
             return S_OK;
@@ -908,7 +919,8 @@ MvdH264Decoder::UnlockDevice(VOID)
 
 HRESULT
 MvdH264Decoder::CreateSession(
-    _Out_ std::shared_ptr<MvdSession>& NewSession)
+    _Out_ std::shared_ptr<MvdSession>& NewSession,
+    _In_ BOOLEAN IsSoftware)
 {
     ComPtr<ID3D11Device> Device;
     UINT ConsumerSurfaces = 2;
@@ -916,6 +928,20 @@ MvdH264Decoder::CreateSession(
     HRESULT hr;
 
     NewSession.reset();
+    if (IsSoftware)
+    {
+        NewSession = std::make_shared<MvdSession>();
+        NewSession->Software.reset(new (std::nothrow) SwH264Decoder());
+        if (NewSession->Software == nullptr)
+        {
+            NewSession.reset();
+            return E_OUTOFMEMORY;
+        }
+
+        NewSession->Generation = NextGeneration++;
+        return S_OK;
+    }
+
     hr = LockDevice(&Device);
     if (FAILED(hr))
         return hr;
@@ -978,12 +1004,46 @@ MvdH264Decoder::CollectFrames(
 }
 
 VOID
+MvdH264Decoder::CollectSoftwareFrames(
+    _In_ const std::shared_ptr<MvdSession>& Owner,
+    _In_ std::vector<SwOutputFrame>& Frames)
+{
+    std::vector<DecodedFrame> Tags;
+    SIZE_T First = ReadyFrames.size();
+    SIZE_T Index;
+
+    /* The picture bookkeeping is shared with the hardware path; only the sample source differs */
+    for (const SwOutputFrame& Frame : Frames)
+    {
+        DecodedFrame Tag = {};
+
+        Tag.PresentationTime = Frame.PresentationTime;
+        Tag.Visible = Owner->Software->GetActiveSps().Crop;
+        Tags.push_back(Tag);
+    }
+
+    CollectFrames(Owner, Tags);
+    for (Index = 0; Index < Frames.size(); Index++)
+        ReadyFrames[First + Index].Picture = Frames[Index].Picture;
+
+    Frames.clear();
+}
+
+VOID
 MvdH264Decoder::DrainDecoder(VOID)
 {
+    std::vector<SwOutputFrame> Decoded;
     std::vector<DecodedFrame> Frames;
 
     if (Session == nullptr)
         return;
+
+    if (Session->Software != nullptr)
+    {
+        Session->Software->Drain(Decoded);
+        CollectSoftwareFrames(Session, Decoded);
+        return;
+    }
 
     AcquireSRWLockExclusive(&Session->SurfaceLock);
     Session->Decoder.Drain(Frames);
@@ -991,17 +1051,86 @@ MvdH264Decoder::DrainDecoder(VOID)
     CollectFrames(Session, Frames);
 }
 
+/* Keeps the newest copy of every SPS and PPS the stream carried */
+VOID
+MvdH264Decoder::RememberParameterSets(
+    _In_ const MvdUnit& Unit)
+{
+    std::vector<UINT8> Head;
+    SwBitReader Bits;
+    SIZE_T Code;
+    SIZE_T Next;
+    UINT8 Type;
+    UINT Key;
+
+    for (Code = MvdFindStartCode(Unit.Data.data(), Unit.Data.size(), 0); Code < Unit.Data.size(); Code = Next)
+    {
+        Next = MvdFindStartCode(Unit.Data.data(), Unit.Data.size(), Code + 3);
+        if (Code + 5 > Unit.Data.size())
+            break;
+
+        Type = Unit.Data[Code + 3] & 0x1F;
+        if (Type != 7 && Type != 8)
+            continue;
+
+        /* seq_parameter_set_id follows three bytes of profile and level; pic_parameter_set_id comes first */
+        Head = NvdUnescapeRbsp(&Unit.Data[Code + 4], std::min<SIZE_T>(Next - Code - 4, 16));
+        Head.insert(Head.end(), 16, 0);
+        Bits.Initialize(Head.data(), Head.size() - 16, (Type == 7) ? 24 : 0);
+        Key = ((UINT)Type << 16) | (Bits.ReadUe() & 0xFFFF);
+        ParameterSets[Key].assign(Unit.Data.begin() + Code, Unit.Data.begin() + Next);
+    }
+}
+
+/* Runs one access unit through the session's decoder, hardware or software */
+HRESULT
+MvdH264Decoder::DecodeWithSession(
+    _In_ const AccessUnit& Access)
+{
+    std::vector<SwOutputFrame> Decoded;
+    std::vector<DecodedFrame> Frames;
+    ComPtr<ID3D11Device> Device;
+    BOOLEAN IsLowLatency = MFGetAttributeUINT32(Attributes.Get(), MF_LOW_LATENCY, 0) != 0;
+    HRESULT hr;
+
+    if (Session->Software != nullptr)
+    {
+        Session->Software->SetReorderBumping(IsLowLatency);
+        hr = Session->Software->DecodeAccessUnit(Access, Decoded);
+        CollectSoftwareFrames(Session, Decoded);
+        return hr;
+    }
+
+    if (DeviceManager != nullptr)
+    {
+        hr = LockDevice(&Device);
+        if (FAILED(hr))
+            return hr;
+    }
+
+    AcquireSRWLockExclusive(&Session->SurfaceLock);
+    Session->Decoder.SetReorderBumping(IsLowLatency);
+    hr = Session->Decoder.DecodeAccessUnit(Access, Frames);
+    ReleaseSRWLockExclusive(&Session->SurfaceLock);
+    if (DeviceManager != nullptr)
+        UnlockDevice();
+
+    CollectFrames(Session, Frames);
+    return hr;
+}
+
 HRESULT
 MvdH264Decoder::DecodeUnit(
     _In_ MvdUnit& Unit)
 {
-    std::vector<DecodedFrame> Frames;
     ComPtr<ID3D11Device> Device;
     MvdPictureInfo Info = {};
     AccessUnit Access;
+    AccessUnit Retry;
     BOOLEAN HasSlice = FALSE;
     BOOLEAN IsReference = FALSE;
     BOOLEAN IsNewSize = FALSE;
+    BOOLEAN IsSoftware;
     SIZE_T Code;
     SIZE_T Next;
     UINT8 Type;
@@ -1021,10 +1150,10 @@ MvdH264Decoder::DecodeUnit(
             HasSlice = TRUE;
             IsReference = (Unit.Data[Code + 3] & 0x60) != 0;
         }
-        else if (Type == 7 && Session != nullptr && Session->Decoder.IsConfigured() &&
+        else if (Type == 7 && Session != nullptr && Session->IsConfigured() &&
                  H264ParseSps(&Unit.Data[Code + 3], Next - Code - 3, &Sps))
         {
-            const H264Sps& Active = Session->Decoder.GetActiveSps();
+            const H264Sps& Active = Session->GetActiveSps();
 
             IsNewSize |= Sps.CodedWidth != Active.CodedWidth || Sps.CodedHeight != Active.CodedHeight ||
                          Sps.ChromaFormatIdc != Active.ChromaFormatIdc ||
@@ -1046,7 +1175,7 @@ MvdH264Decoder::DecodeUnit(
         Session.reset();
     }
 
-    if (Session != nullptr && DeviceManager != nullptr)
+    if (Session != nullptr && Session->Software == nullptr && DeviceManager != nullptr)
     {
         hr = LockDevice(&Device);
         if (FAILED(hr))
@@ -1059,13 +1188,21 @@ MvdH264Decoder::DecodeUnit(
         }
     }
 
+    /* AVDecVideoAcceleration_H264 at zero asks for software decoding, as on Windows */
     if (Session == nullptr)
     {
-        hr = CreateSession(Session);
+        IsSoftware = MFGetAttributeUINT32(Attributes.Get(), CODECAPI_AVDecVideoAcceleration_H264, 1) == 0;
+        hr = CreateSession(Session, IsSoftware);
+        if (FAILED(hr) && !IsSoftware)
+        {
+            RX_TRACE(L"no hardware H.264 decoder (0x%08lX), decoding in software", hr);
+            hr = CreateSession(Session, TRUE);
+        }
         if (FAILED(hr))
             return hr;
     }
 
+    RememberParameterSets(Unit);
     if (Session->NeedsParameterSets && !SequenceHeader.empty())
         Access.Data = SequenceHeader;
     Session->NeedsParameterSets = FALSE;
@@ -1087,23 +1224,26 @@ MvdH264Decoder::DecodeUnit(
     Pictures.erase(Pictures.begin(), Pictures.lower_bound(NextTag - MvdPictureTagWindow));
     NextTag++;
 
-    if (DeviceManager != nullptr)
+    hr = DecodeWithSession(Access);
+
+    /* A hardware decoder that cannot take this stream at all hands it to the software one */
+    if (FAILED(hr) && Session->Software == nullptr && !Session->IsConfigured() && HasSlice)
     {
-        hr = LockDevice(&Device);
+        RX_TRACE(L"hardware decoder refused the stream (0x%08lX), decoding in software", hr);
+        Session.reset();
+        hr = CreateSession(Session, TRUE);
         if (FAILED(hr))
             return hr;
+
+        Session->NeedsParameterSets = FALSE;
+        Retry.PresentationTime = Access.PresentationTime;
+        for (const auto& Entry : ParameterSets)
+            Retry.Data.insert(Retry.Data.end(), Entry.second.begin(), Entry.second.end());
+        Retry.Data.insert(Retry.Data.end(), Access.Data.begin(), Access.Data.end());
+        hr = DecodeWithSession(Retry);
     }
 
-    AcquireSRWLockExclusive(&Session->SurfaceLock);
-    Session->Decoder.SetReorderBumping(MFGetAttributeUINT32(Attributes.Get(), MF_LOW_LATENCY, 0) != 0);
-    hr = Session->Decoder.DecodeAccessUnit(Access, Frames);
-    ReleaseSRWLockExclusive(&Session->SurfaceLock);
-    if (DeviceManager != nullptr)
-        UnlockDevice();
-
-    CollectFrames(Session, Frames);
-
-    /* A picture the hardware cannot take is lost, as a corrupt one would be, and decoding goes on */
+    /* A picture the decoder cannot take is lost, as a corrupt one would be, and decoding goes on */
     if (FAILED(hr))
         RX_TRACE(L"access unit %lld not decoded (0x%08lX)", Access.PresentationTime, hr);
 
@@ -1130,7 +1270,10 @@ MvdH264Decoder::ProcessMessage(
             if (Session != nullptr)
             {
                 AcquireSRWLockExclusive(&Session->SurfaceLock);
-                Session->Decoder.Reset();
+                if (Session->Software != nullptr)
+                    Session->Software->Reset();
+                else
+                    Session->Decoder.Reset();
                 ReleaseSRWLockExclusive(&Session->SurfaceLock);
             }
             break;
@@ -1239,9 +1382,10 @@ BOOLEAN
 MvdH264Decoder::NeedsFormatChange(
     _In_ const MvdSession& Candidate) const
 {
-    const H264Sps& Sps = Candidate.Decoder.GetActiveSps();
+    const H264Sps& Sps = Candidate.GetActiveSps();
     UINT32 Width = 0;
     UINT32 Height = 0;
+    BOOLEAN IsUnnamed;
 
     if (FAILED(MFGetAttributeSize(OutputType.Get(), MF_MT_FRAME_SIZE, &Width, &Height)))
         MFGetAttributeSize(InputType.Get(), MF_MT_FRAME_SIZE, &Width, &Height);
@@ -1249,8 +1393,9 @@ MvdH264Decoder::NeedsFormatChange(
     if (Width != Sps.CodedWidth || Height != Sps.CodedHeight)
         return TRUE;
 
-    /* The first output type of a decoder with a device does not name its surfaces yet */
-    if (UsesDeviceOutput() && FAILED(OutputType->GetItem(MvdAttributeDecoderProfile, nullptr)))
+    /* The first output type of a hardware decoder with a device does not name its surfaces yet */
+    IsUnnamed = FAILED(OutputType->GetItem(MvdAttributeDecoderProfile, nullptr));
+    if (UsesDeviceOutput() && Candidate.Software == nullptr && IsUnnamed)
         return TRUE;
 
     if (NegotiatedFormat.HasPicture && !EqualRect(&NegotiatedFormat.Visible, &Sps.Crop))
@@ -1323,12 +1468,13 @@ MvdH264Decoder::ProcessOutput(
 
     /* The format of the next picture, or of a decoder that has just learned its stream, is announced first */
     Target = ReadyFrames.empty() ? Session : ReadyFrames.front().Session;
-    if (Target != nullptr && Target->Generation != NegotiatedGeneration && Target->Decoder.IsConfigured())
+    if (Target != nullptr && Target->Generation != NegotiatedGeneration && Target->IsConfigured())
     {
         BOOLEAN IsChange = NeedsFormatChange(*Target);
 
         NegotiatedGeneration = Target->Generation;
-        NegotiatedFormat = MvdFormatFromSps(Target->Decoder.GetActiveSps(), InputType.Get());
+        NegotiatedFormat = MvdFormatFromSps(Target->GetActiveSps(), InputType.Get());
+        IsNegotiatedSoftware = Target->Software != nullptr;
         if (IsChange)
         {
             OutputSamples[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
@@ -1348,7 +1494,7 @@ MvdH264Decoder::ProcessOutput(
     Ready = ReadyFrames.front();
     ReadyFrames.erase(ReadyFrames.begin());
 
-    if (UsesDeviceOutput())
+    if (UsesDeviceOutput() && Ready.Picture == nullptr)
     {
         hr = DeliverToDevice(Ready, &Produced);
         if (SUCCEEDED(hr))
@@ -1393,7 +1539,7 @@ MvdH264Decoder::SetSampleItems(
     Sample->SetBlob(MFSampleExtension_NALULengthInfo, &Empty, 0);
     if (SUCCEEDED(MFCreateCollection(&Forwarded)))
         Sample->SetUnknown(MFSampleExtension_ForwardedDecodeUnits, Forwarded.Get());
-    if (UsesDeviceOutput())
+    if (UsesDeviceOutput() && Ready.Picture == nullptr)
         Sample->SetUINT32(MFSampleExtension_Encryption_ResumeVideoOutput, FALSE);
     return S_OK;
 }
@@ -1445,13 +1591,22 @@ MvdH264Decoder::DeliverToDevice(
     return S_OK;
 }
 
-/* Writes the visible rows of an NV12 picture in one of the system memory layouts */
+/* Where the decoded samples are: NV12 from a mapped surface, or the planes of a software picture */
+struct MVD_SOURCE_PICTURE
+{
+    const BYTE* Luma;
+    const BYTE* U;
+    const BYTE* V;
+    UINT LumaPitch;
+    UINT ChromaPitch;
+    UINT ChromaStep;
+};
+
+/* Writes the visible rows of a 4:2:0 picture in one of the system memory layouts */
 static
 VOID
 MvdWritePicture(
-    _In_ const BYTE* Source,
-    _In_ UINT SourcePitch,
-    _In_ UINT SourceRows,
+    _In_ const MVD_SOURCE_PICTURE& Source,
     _In_ UINT Width,
     _In_ UINT Height,
     _In_ REFGUID Subtype,
@@ -1459,10 +1614,10 @@ MvdWritePicture(
     _In_ LONG TargetPitch,
     _In_ UINT TargetRows)
 {
-    const BYTE* SourceChroma = Source + (SIZE_T)SourcePitch * SourceRows;
     BYTE* FirstPlane;
     BYTE* SecondPlane;
     LONG ChromaPitch;
+    UINT Step = Source.ChromaStep;
     UINT Row;
     UINT Column;
 
@@ -1470,31 +1625,44 @@ MvdWritePicture(
     {
         for (Row = 0; Row < Height; Row++)
         {
-            const BYTE* Luma = Source + (SIZE_T)Row * SourcePitch;
-            const BYTE* Chroma = SourceChroma + (SIZE_T)(Row / 2) * SourcePitch;
+            const BYTE* Luma = Source.Luma + (SIZE_T)Row * Source.LumaPitch;
+            const BYTE* U = Source.U + (SIZE_T)(Row / 2) * Source.ChromaPitch;
+            const BYTE* V = Source.V + (SIZE_T)(Row / 2) * Source.ChromaPitch;
             BYTE* Line = Target + (SSIZE_T)Row * TargetPitch;
 
             for (Column = 0; Column + 1 < Width; Column += 2)
             {
                 Line[Column * 2] = Luma[Column];
-                Line[Column * 2 + 1] = Chroma[Column];
+                Line[Column * 2 + 1] = U[(Column / 2) * Step];
                 Line[Column * 2 + 2] = Luma[Column + 1];
-                Line[Column * 2 + 3] = Chroma[Column + 1];
+                Line[Column * 2 + 3] = V[(Column / 2) * Step];
             }
         }
         return;
     }
 
     for (Row = 0; Row < Height; Row++)
-        memcpy(Target + (SSIZE_T)Row * TargetPitch, Source + (SIZE_T)Row * SourcePitch, Width);
+        memcpy(Target + (SSIZE_T)Row * TargetPitch, Source.Luma + (SIZE_T)Row * Source.LumaPitch, Width);
 
     if (Subtype == MFVideoFormat_NV12)
     {
         for (Row = 0; Row < Height / 2; Row++)
         {
-            memcpy(Target + ((SSIZE_T)TargetRows + Row) * TargetPitch,
-                   SourceChroma + (SIZE_T)Row * SourcePitch,
-                   Width);
+            const BYTE* U = Source.U + (SIZE_T)Row * Source.ChromaPitch;
+            const BYTE* V = Source.V + (SIZE_T)Row * Source.ChromaPitch;
+            BYTE* Line = Target + ((SSIZE_T)TargetRows + Row) * TargetPitch;
+
+            if (Step == 2)
+            {
+                memcpy(Line, U, Width);
+                continue;
+            }
+
+            for (Column = 0; Column < Width / 2; Column++)
+            {
+                Line[Column * 2] = U[Column];
+                Line[Column * 2 + 1] = V[Column];
+            }
         }
         return;
     }
@@ -1505,16 +1673,58 @@ MvdWritePicture(
     SecondPlane = FirstPlane + (SSIZE_T)(TargetRows / 2) * ChromaPitch;
     for (Row = 0; Row < Height / 2; Row++)
     {
-        const BYTE* Chroma = SourceChroma + (SIZE_T)Row * SourcePitch;
+        const BYTE* SourceU = Source.U + (SIZE_T)Row * Source.ChromaPitch;
+        const BYTE* SourceV = Source.V + (SIZE_T)Row * Source.ChromaPitch;
         BYTE* U = ((Subtype == MFVideoFormat_YV12) ? SecondPlane : FirstPlane) + (SSIZE_T)Row * ChromaPitch;
         BYTE* V = ((Subtype == MFVideoFormat_YV12) ? FirstPlane : SecondPlane) + (SSIZE_T)Row * ChromaPitch;
 
         for (Column = 0; Column < Width / 2; Column++)
         {
-            U[Column] = Chroma[Column * 2];
-            V[Column] = Chroma[Column * 2 + 1];
+            U[Column] = SourceU[Column * Step];
+            V[Column] = SourceV[Column * Step];
         }
     }
+}
+
+/* Writes the picture into the first buffer of Sample, through IMF2DBuffer when it has one */
+static
+HRESULT
+MvdWriteSample(
+    _In_ const MVD_SOURCE_PICTURE& Source,
+    _In_ UINT Width,
+    _In_ UINT Height,
+    _In_ const MvdStreamFormat& Format,
+    _In_ REFGUID Subtype,
+    _In_ DWORD Needed,
+    _In_ IMFMediaBuffer* Buffer)
+{
+    ComPtr<IMF2DBuffer> Buffer2D;
+    BYTE* Target = nullptr;
+    LONG Pitch = 0;
+    DWORD MaxLength = 0;
+    HRESULT hr;
+
+    if (SUCCEEDED(Buffer->QueryInterface(IID_PPV_ARGS(&Buffer2D))) && SUCCEEDED(Buffer2D->Lock2D(&Target, &Pitch)))
+    {
+        MvdWritePicture(Source, Width, Height, Subtype, Target, Pitch, Format.Height);
+        Buffer2D->Unlock2D();
+        return Buffer->SetCurrentLength(Needed);
+    }
+
+    hr = Buffer->Lock(&Target, &MaxLength, nullptr);
+    if (FAILED(hr))
+        return hr;
+
+    if (MaxLength < Needed)
+    {
+        Buffer->Unlock();
+        return MF_E_BUFFERTOOSMALL;
+    }
+
+    Pitch = (Subtype == MFVideoFormat_YUY2) ? (LONG)Format.Width * 2 : (LONG)Format.Width;
+    MvdWritePicture(Source, Width, Height, Subtype, Target, Pitch, Format.Height);
+    Buffer->Unlock();
+    return Buffer->SetCurrentLength(Needed);
 }
 
 HRESULT
@@ -1526,16 +1736,13 @@ MvdH264Decoder::DeliverToMemory(
     D3D11_MAPPED_SUBRESOURCE Mapped = {};
     D3D11_TEXTURE2D_DESC Desc = {};
     MvdStreamFormat Format = GetCurrentFormat();
+    MVD_SOURCE_PICTURE Source = {};
     ComPtr<IMFSample> Allocated;
     ComPtr<IMFMediaBuffer> Buffer;
-    ComPtr<IMF2DBuffer> Buffer2D;
     ComPtr<ID3D11Device> Device;
     MvdSession& Owner = *Ready.Session;
     GUID Subtype = MFVideoFormat_NV12;
     IMFSample* Sample = *Output;
-    BYTE* Target = nullptr;
-    LONG Pitch = 0;
-    DWORD MaxLength = 0;
     DWORD Needed;
     UINT Width;
     UINT Height;
@@ -1552,7 +1759,7 @@ MvdH264Decoder::DeliverToMemory(
 
     if (Sample == nullptr)
     {
-        /* A device manager with a non NV12 output: the transform allocates the memory sample itself */
+        /* With a device manager the caller expects samples from the transform; it makes a memory one */
         if (DeviceManager == nullptr)
         {
             MvdReleaseReadyFrames(Done);
@@ -1581,70 +1788,70 @@ MvdH264Decoder::DeliverToMemory(
         }
     }
 
-    hr = LockDevice(&Device);
-    if (FAILED(hr))
+    if (Ready.Picture != nullptr)
     {
-        MvdReleaseReadyFrames(Done);
-        return hr;
-    }
+        const SwPicture& Picture = *Ready.Picture;
 
-    Owner.Decoder.GetTexture()->GetDesc(&Desc);
-    if (Owner.Staging == nullptr)
+        Source.Luma = Picture.Plane[0];
+        Source.U = Picture.Plane[1];
+        Source.V = Picture.Plane[2];
+        Source.LumaPitch = (UINT)Picture.Stride[0];
+        Source.ChromaPitch = (UINT)Picture.Stride[1];
+        Source.ChromaStep = 1;
+        Width = std::min<UINT>(Format.Width, Picture.Width);
+        Height = std::min<UINT>(Format.Height, Picture.Height);
+    }
+    else
     {
-        Desc.ArraySize = 1;
-        Desc.Usage = D3D11_USAGE_STAGING;
-        Desc.BindFlags = 0;
-        Desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        Desc.MiscFlags = 0;
-        hr = Owner.Device->CreateTexture2D(&Desc, nullptr, &Owner.Staging);
-    }
+        hr = LockDevice(&Device);
+        if (FAILED(hr))
+        {
+            MvdReleaseReadyFrames(Done);
+            return hr;
+        }
 
-    if (SUCCEEDED(hr))
-    {
-        Owner.Context->CopySubresourceRegion(Owner.Staging.Get(), 0, 0, 0, 0, Owner.Decoder.GetTexture(),
-                                             Ready.Frame.SurfaceIndex, nullptr);
-        hr = Owner.Context->Map(Owner.Staging.Get(), 0, D3D11_MAP_READ, 0, &Mapped);
-    }
+        Owner.Decoder.GetTexture()->GetDesc(&Desc);
+        if (Owner.Staging == nullptr)
+        {
+            Desc.ArraySize = 1;
+            Desc.Usage = D3D11_USAGE_STAGING;
+            Desc.BindFlags = 0;
+            Desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            Desc.MiscFlags = 0;
+            hr = Owner.Device->CreateTexture2D(&Desc, nullptr, &Owner.Staging);
+        }
 
-    Width = std::min<UINT>(Format.Width, Desc.Width);
-    Height = std::min<UINT>(Format.Height, Desc.Height);
+        if (SUCCEEDED(hr))
+        {
+            Owner.Context->CopySubresourceRegion(Owner.Staging.Get(), 0, 0, 0, 0, Owner.Decoder.GetTexture(),
+                                                 Ready.Frame.SurfaceIndex, nullptr);
+            hr = Owner.Context->Map(Owner.Staging.Get(), 0, D3D11_MAP_READ, 0, &Mapped);
+        }
+
+        Source.Luma = static_cast<const BYTE*>(Mapped.pData);
+        Source.U = Source.Luma + (SIZE_T)Mapped.RowPitch * Desc.Height;
+        Source.V = Source.U + 1;
+        Source.LumaPitch = Mapped.RowPitch;
+        Source.ChromaPitch = Mapped.RowPitch;
+        Source.ChromaStep = 2;
+        Width = std::min<UINT>(Format.Width, Desc.Width);
+        Height = std::min<UINT>(Format.Height, Desc.Height);
+    }
 
     /* Windows copies NV12 only down to the visible bottom and leaves the padding rows alone */
     if (Subtype == MFVideoFormat_NV12 && Format.HasPicture)
         Height = std::min<UINT>(Height, (UINT)Format.Visible.bottom & ~1u);
 
     if (SUCCEEDED(hr))
+        hr = MvdWriteSample(Source, Width, Height, Format, Subtype, Needed, Buffer.Get());
+
+    if (Ready.Picture == nullptr)
     {
-        if (SUCCEEDED(Buffer.As(&Buffer2D)) && SUCCEEDED(Buffer2D->Lock2D(&Target, &Pitch)))
-        {
-            MvdWritePicture(static_cast<const BYTE*>(Mapped.pData), Mapped.RowPitch, Desc.Height, Width, Height,
-                            Subtype, Target, Pitch, Format.Height);
-            Buffer2D->Unlock2D();
-            Buffer->SetCurrentLength(Needed);
-        }
-        else
-        {
-            hr = Buffer->Lock(&Target, &MaxLength, nullptr);
-            if (SUCCEEDED(hr) && MaxLength < Needed)
-            {
-                Buffer->Unlock();
-                hr = MF_E_BUFFERTOOSMALL;
-            }
-
-            if (SUCCEEDED(hr))
-            {
-                Pitch = (Subtype == MFVideoFormat_YUY2) ? (LONG)Format.Width * 2 : (LONG)Format.Width;
-                MvdWritePicture(static_cast<const BYTE*>(Mapped.pData), Mapped.RowPitch, Desc.Height, Width, Height,
-                                Subtype, Target, Pitch, Format.Height);
-                Buffer->Unlock();
-                Buffer->SetCurrentLength(Needed);
-            }
-        }
-
-        Owner.Context->Unmap(Owner.Staging.Get(), 0);
+        if (Mapped.pData != nullptr)
+            Owner.Context->Unmap(Owner.Staging.Get(), 0);
+        UnlockDevice();
     }
 
-    UnlockDevice();
     MvdReleaseReadyFrames(Done);
     if (FAILED(hr))
         return hr;
