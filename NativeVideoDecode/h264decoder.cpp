@@ -718,7 +718,7 @@ H264Decoder::DecodePicture(
 
         if (Waiting == 0)
             break;
-        if (Waiting <= ActiveSps.ReorderFrames && Dpb.size() <= ActiveSps.MaxDpbFrames)
+        if ((!IsReorderBumping || Waiting <= ActiveSps.ReorderFrames) && Dpb.size() <= ActiveSps.MaxDpbFrames)
             break;
 
         OutputOne(Ready);

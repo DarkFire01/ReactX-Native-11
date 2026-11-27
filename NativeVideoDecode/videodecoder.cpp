@@ -127,7 +127,7 @@ VideoDecoder::CreateDecoder(
     TextureDesc.Format = Format;
     TextureDesc.SampleDesc.Count = 1;
     TextureDesc.Usage = D3D11_USAGE_DEFAULT;
-    TextureDesc.BindFlags = D3D11_BIND_DECODER;
+    TextureDesc.BindFlags = D3D11_BIND_DECODER | ExtraBindFlags;
 
     hr = Device->CreateTexture2D(&TextureDesc, nullptr, &Texture);
     if (FAILED(hr))

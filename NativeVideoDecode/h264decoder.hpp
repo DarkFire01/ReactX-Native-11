@@ -51,6 +51,20 @@ public:
         return ActiveSps.MaxDpbFrames;
     }
 
+    /* TRUE outputs as soon as the reorder depth allows, FALSE holds pictures until the DPB is full */
+    VOID
+    SetReorderBumping(
+        _In_ BOOLEAN Enable)
+    {
+        IsReorderBumping = Enable;
+    }
+
+    const H264Sps&
+    GetActiveSps() const
+    {
+        return ActiveSps;
+    }
+
 private:
     struct Picture
     {
@@ -150,4 +164,5 @@ private:
     INT32 MaxLongTermFrameIdx = -1;
     BOOLEAN HasSeenIdr = FALSE;
     BOOLEAN WarnedGap = FALSE;
+    BOOLEAN IsReorderBumping = TRUE;
 };

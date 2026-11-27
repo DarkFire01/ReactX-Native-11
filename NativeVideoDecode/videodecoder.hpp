@@ -124,6 +124,28 @@ public:
         return (UINT)SurfaceRefs.size();
     }
 
+    UINT
+    GetFreeSurfaceCount() const
+    {
+        UINT Count = 0;
+
+        for (UINT Refs : SurfaceRefs)
+        {
+            if (Refs == 0)
+                Count++;
+        }
+
+        return Count;
+    }
+
+    /* Bind flags added to the surface array, for consumers that sample it; takes effect on the next decoder */
+    VOID
+    SetExtraBindFlags(
+        _In_ UINT Flags)
+    {
+        ExtraBindFlags = Flags;
+    }
+
 protected:
     /* Creates the decoder, its surface array and one output view per surface */
     HRESULT
@@ -168,6 +190,7 @@ protected:
     D3D11_VIDEO_DECODER_CONFIG Config = {};
     UINT ConfigIndex = 0;
     UINT ConsumerSurfaces = 0;
+    UINT ExtraBindFlags = 0;
 
     /* One count per holder: the reference structures and every frame handed out */
     std::vector<UINT> SurfaceRefs;
