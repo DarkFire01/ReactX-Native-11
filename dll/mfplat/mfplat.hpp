@@ -544,3 +544,11 @@ MpCreateMediaEvent(
     _In_ HRESULT Status,
     _In_opt_ const PROPVARIANT* Value,
     _Outptr_ IMFMediaEvent** Event);
+
+/* What each part of the module shares with the others */
+#include "workqueue.hpp"
+#include "mediatype.hpp"
+#include "buffer.hpp"
+#include "bytestream.hpp"
+#include "mft.hpp"
+#include "misc.hpp"

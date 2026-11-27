@@ -6,7 +6,7 @@ nt_add_usermode_dll(rxmfplat
     DEF mfplat.def
     SOURCES ${_mfplat_sources})
 
-target_link_libraries(rxmfplat PRIVATE rxcommon rxrtworkq ole32 oleaut32 propsys shlwapi advapi32 mfuuid strmiids dxguid uuid)
+target_link_libraries(rxmfplat PRIVATE rxcommon rxrtworkq ole32 oleaut32 propsys shlwapi advapi32 mfuuid strmiids dxguid uuid bcrypt runtimeobject)
 
 set_target_properties(rxmfplat PROPERTIES
     OUTPUT_NAME mfplat
