@@ -1,0 +1,6 @@
+LIBRARY mfsrcsnk.dll
+EXPORTS
+    DllCanUnloadNow                                      @1 PRIVATE
+    DllGetClassObject                                    @2 PRIVATE
+    MFCreateAVIMediaSink                                 @3
+    MFCreateWAVEMediaSink                                @4

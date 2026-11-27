@@ -1,5 +1,5 @@
 /*
- * PROJECT:     ReactX NativeVideoDecode
+ * PROJECT:     ReactX container library
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Bit reader over an RBSP with Exp-Golomb support
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>

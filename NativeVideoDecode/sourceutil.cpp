@@ -1,110 +1,11 @@
 /*
  * PROJECT:     ReactX NativeVideoDecode
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
- * PURPOSE:     Codec configuration records shared by the container readers
+ * PURPOSE:     Picks the container reader for a file
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
  */
 
 #include "source.hpp"
-
-BOOLEAN
-NvdParseAvcConfig(
-    _In_reads_bytes_(Size) const UINT8* Config,
-    _In_ SIZE_T Size,
-    _Out_ std::vector<UINT8>& ParameterSets,
-    _Out_ UINT32* LengthSize,
-    _Out_ std::string& Error)
-{
-    static const UINT8 StartCode[4] = { 0, 0, 0, 1 };
-    SIZE_T Offset = 6;
-    UINT32 Count;
-    UINT32 Length;
-    UINT32 Index;
-    UINT32 Group;
-
-    ParameterSets.clear();
-    *LengthSize = 4;
-
-    if (Size < 7 || Config[0] != 1)
-    {
-        Error = "avcC record is missing or malformed";
-        return FALSE;
-    }
-
-    *LengthSize = (Config[4] & 3) + 1;
-
-    /* SPS group first, then the PPS group with its own count byte */
-    for (Group = 0; Group < 2; Group++)
-    {
-        if (Offset >= Size)
-            break;
-        Count = (Group == 0) ? (Config[5] & 0x1F) : Config[Offset++];
-
-        for (Index = 0; Index < Count; Index++)
-        {
-            if (Offset + 2 > Size)
-                break;
-            Length = ((UINT32)Config[Offset] << 8) | Config[Offset + 1];
-            Offset += 2;
-            if (Offset + Length > Size)
-                break;
-
-            ParameterSets.insert(ParameterSets.end(), StartCode, StartCode + 4);
-            ParameterSets.insert(ParameterSets.end(), Config + Offset, Config + Offset + Length);
-            Offset += Length;
-        }
-    }
-
-    return TRUE;
-}
-
-BOOLEAN
-NvdParseAv1Config(
-    _In_reads_bytes_(Size) const UINT8* Config,
-    _In_ SIZE_T Size,
-    _Out_ std::vector<UINT8>& ConfigObus,
-    _Out_ std::string& Error)
-{
-    ConfigObus.clear();
-
-    /* marker bit and version 1 make the first byte 0x81 */
-    if (Size < 4 || Config[0] != 0x81)
-    {
-        Error = "av1C record is missing or malformed";
-        return FALSE;
-    }
-
-    ConfigObus.assign(Config + 4, Config + Size);
-    return TRUE;
-}
-
-VOID
-NvdAppendAnnexB(
-    _In_reads_bytes_(Size) const UINT8* Data,
-    _In_ SIZE_T Size,
-    _In_ UINT32 LengthSize,
-    _Inout_ std::vector<UINT8>& Out)
-{
-    SIZE_T Offset = 0;
-    UINT32 Length;
-    UINT32 Byte;
-
-    while (Offset + LengthSize <= Size)
-    {
-        Length = 0;
-        for (Byte = 0; Byte < LengthSize; Byte++)
-            Length = (Length << 8) | Data[Offset + Byte];
-        Offset += LengthSize;
-        if (Length == 0 || Length > Size - Offset)
-            break;
-
-        Out.push_back(0);
-        Out.push_back(0);
-        Out.push_back(1);
-        Out.insert(Out.end(), Data + Offset, Data + Offset + Length);
-        Offset += Length;
-    }
-}
 
 std::unique_ptr<VideoSource>
 NvdOpenSource(

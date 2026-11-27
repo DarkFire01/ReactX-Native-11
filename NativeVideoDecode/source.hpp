@@ -9,6 +9,8 @@
 
 #include <windows.h>
 
+#include "codecconfig.hpp"
+
 #include <memory>
 #include <string>
 #include <vector>
@@ -105,28 +107,3 @@ std::unique_ptr<VideoSource>
 NvdOpenSource(
     _In_z_ PCWSTR Path,
     _Out_ std::string& Error);
-
-/* avcC: start code prefixed SPS and PPS units, and the NAL length field size */
-BOOLEAN
-NvdParseAvcConfig(
-    _In_reads_bytes_(Size) const UINT8* Config,
-    _In_ SIZE_T Size,
-    _Out_ std::vector<UINT8>& ParameterSets,
-    _Out_ UINT32* LengthSize,
-    _Out_ std::string& Error);
-
-/* av1C: the configOBUs that follow the four byte header (usually a sequence header) */
-BOOLEAN
-NvdParseAv1Config(
-    _In_reads_bytes_(Size) const UINT8* Config,
-    _In_ SIZE_T Size,
-    _Out_ std::vector<UINT8>& ConfigObus,
-    _Out_ std::string& Error);
-
-/* Appends length prefixed NAL units to Out as start code prefixed ones */
-VOID
-NvdAppendAnnexB(
-    _In_reads_bytes_(Size) const UINT8* Data,
-    _In_ SIZE_T Size,
-    _In_ UINT32 LengthSize,
-    _Inout_ std::vector<UINT8>& Out);
