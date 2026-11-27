@@ -1,0 +1,5 @@
+LIBRARY msvproc.dll
+EXPORTS
+    DllGetActivationFactory @1 PRIVATE
+    DllCanUnloadNow @2 PRIVATE
+    DllGetClassObject @3 PRIVATE
