@@ -4,10 +4,11 @@
  * PURPOSE:     Drives the Media Foundation transforms of ReactX and of the system the same way
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
  *
- * mftcheck [-mft system|reactx] [-d3d system|reactx] [-runtime system|reactx] [-suite <name>[,<name>]] [-v]
+ * mftcheck [-mft system|reactx] [-d3d system|reactx] [-runtime system|reactx] [-suite <name>[,<name>]] [-v] [-dump]
  *
  * Suites: probe, h264dec, mpeg2dec, vproc, h264enc, auddec, all (the default).
  * -runtime sets both the transform and Direct3D copies. Run it once per runtime and compare the output.
+ * -dump writes the first decoded picture of each run next to the executable.
  */
 
 #include "mftcheck.hpp"
@@ -114,9 +115,13 @@ wmain(
         {
             McConfig.Verbose = TRUE;
         }
+        else if (_wcsicmp(argv[Index], L"-dump") == 0)
+        {
+            McConfig.DumpFrames = TRUE;
+        }
         else
         {
-            wprintf(L"usage: mftcheck [-mft system|reactx] [-d3d system|reactx] [-runtime system|reactx] [-suite names] [-v]\n");
+            wprintf(L"usage: mftcheck [-mft system|reactx] [-d3d system|reactx] [-runtime system|reactx] [-suite names] [-v] [-dump]\n");
             return 2;
         }
     }

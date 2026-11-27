@@ -363,6 +363,22 @@ McDrainOutput(
         hr = McReadVideoFrame(Output.pSample, Width, Height, Setup.Output == MFVideoFormat_P010, Frame, Kind);
         Crcs.push_back(McCrc32(Frame.data(), Frame.size()));
 
+        if (McConfig.DumpFrames && *FrameIndex == 0)
+        {
+            std::vector<UINT8> Raw;
+            std::wstring Path;
+            WCHAR File[160];
+            FILE* Dump = nullptr;
+
+            swprintf_s(File, L"dump_%S_%s.bin", Key, McConfig.Mft == McRuntime::System ? L"system" : L"reactx");
+            Path = McConfig.ExeFolder + File;
+            if (SUCCEEDED(McReadSample(Output.pSample, Raw)) && _wfopen_s(&Dump, Path.c_str(), L"wb") == 0)
+            {
+                fwrite(Raw.data(), 1, Raw.size(), Dump);
+                fclose(Dump);
+            }
+        }
+
         if (*FrameIndex < 3 || McConfig.Verbose)
         {
             sprintf_s(Name, "%s.frame.%u", Key, *FrameIndex);
@@ -932,6 +948,48 @@ McRunH264DecoderSuite(VOID)
             Setup.FlushMidway = TRUE;
             sprintf_s(Key, "%s.d3d_flush", Clip.Name);
             Failures += McRunDecode(Key, Clip, Units, Setup, Manager.Get());
+        }
+    }
+
+    /* A picture size change mid stream; frames are read at the smaller size so both halves fit */
+    {
+        static const McDecodeClip Resize = { "resize", 320, 240, 16, eAVEncH264VProfile_Main, 0 };
+        std::vector<McUnit> First;
+        std::vector<McUnit> Second;
+
+        hr = McEncodeReferenceH264(320, 240, 8, eAVEncH264VProfile_Main, 0, First);
+        if (SUCCEEDED(hr))
+            hr = McEncodeReferenceH264(640, 360, 8, eAVEncH264VProfile_Main, 0, Second);
+        McReport("clip.resize", "%s units=%zu+%zu", McHr(hr).c_str(), First.size(), Second.size());
+        if (FAILED(hr) || First.empty() || Second.empty())
+            return Failures + 1;
+
+        for (McUnit& Unit : Second)
+        {
+            Unit.Time += First.back().Time + First.back().Duration;
+            First.push_back(std::move(Unit));
+        }
+
+        {
+            McDecodeSetup Setup;
+
+            Failures += McRunDecode("resize.sw", Resize, First, Setup, nullptr);
+        }
+
+        if (Manager != nullptr)
+        {
+            McDecodeSetup Setup;
+
+            Setup.UseD3D = TRUE;
+            Failures += McRunDecode("resize.d3d", Resize, First, Setup, Manager.Get());
+        }
+
+        {
+            McDecodeSetup Setup;
+
+            Setup.ElementaryStream = TRUE;
+            Setup.ChunkSize = 1500;
+            Failures += McRunDecode("resize.es_chunks", Resize, First, Setup, nullptr);
         }
     }
 
