@@ -1438,6 +1438,9 @@ MfVideoRenderer::OnClockRestart(
     if (IsShutdown)
         return MF_E_SHUTDOWN;
 
+    /* Resuming at rate zero scrubs to the picture already up, which the presenter reports */
+    for (const std::unique_ptr<MfVideoStream>& Stream : Streams)
+        Stream->Scrubbing = !Stream->Removed && Rate == 0.0f && Stream->Id == 0;
     if (Presenter.Get() != nullptr && SUCCEEDED(Presenter->QueryInterface(IID_PPV_ARGS(PresenterClock.Put()))))
         PresenterClock->OnClockRestart(SystemTime);
     Running = TRUE;
