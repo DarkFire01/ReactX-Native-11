@@ -1067,13 +1067,19 @@ EvMixer::Blit(
             hr = Service->CreateVideoProcessor(Mode, &Desc, TargetDesc.Format, 0, Processor.Put());
         if (FAILED(hr) && Mode != DXVA2_VideoProcProgressiveDevice)
             hr = Service->CreateVideoProcessor(DXVA2_VideoProcProgressiveDevice, &Desc, TargetDesc.Format, 0, Processor.Put());
-        if (FAILED(hr))
-            return hr;
     }
 
     Input->GetSampleTime(&Time);
     Input->GetSampleDuration(&Duration);
     EvPictureArea(Streams[0].Type.Get(), &Area);
+
+    /* A device without a DXVA2 video processor still converts and scales through StretchRect */
+    if (Processor.Get() == nullptr)
+    {
+        Device.Device->ColorFill(Target.Get(), nullptr,
+                                 D3DCOLOR_XRGB(GetRValue(Background), GetGValue(Background), GetBValue(Background)));
+        return Device.Device->StretchRect(Source.Get(), &Area, Target.Get(), nullptr, D3DTEXF_LINEAR);
+    }
 
     Params.TargetFrame = Time;
     SetRect(&Params.TargetRect, 0, 0, TargetDesc.Width, TargetDesc.Height);
