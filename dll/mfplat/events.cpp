@@ -527,21 +527,38 @@ MFCreateEventQueue(
     return *ppMediaEventQueue != nullptr ? S_OK : E_OUTOFMEMORY;
 }
 
-/* What MFCreateMediaEventResult hands out: a bare result that keeps an object alive */
+/*
+ * What MFCreateMediaEventResult hands out. Event generators in the Windows
+ * sources fill in the state, link the result into their own list and take the
+ * event back by offset, so the fields below sit where theirs do.
+ */
 class MpEventResult final : public MFASYNCRESULT
 {
 public:
     explicit
     MpEventResult(
-        _In_opt_ IUnknown* Held) : RefCount(1), Held(Held)
+        _In_opt_ IUnknown* Held)
     {
         ZeroMemory(&overlapped, sizeof(overlapped));
         pCallback = nullptr;
         hrStatusResult = S_OK;
         dwBytesTransferred = 0;
         hEvent = nullptr;
+        Spare = nullptr;
+        RefCount = 1;
+        Object = nullptr;
+        State = nullptr;
+        Flags[0] = Flags[1] = 0;
+        ZeroMemory(Pool, sizeof(Pool));
+        Link.Flink = Link.Blink = nullptr;
+        Event = Held;
         if (Held != nullptr)
             Held->AddRef();
+#ifdef _WIN64
+        static_assert(FIELD_OFFSET(MpEventResult, State) == 0x58, "state moved");
+        static_assert(FIELD_OFFSET(MpEventResult, Link) == 0x80, "link moved");
+        static_assert(FIELD_OFFSET(MpEventResult, Event) == 0x90, "event moved");
+#endif
     }
 
     STDMETHODIMP
@@ -583,8 +600,11 @@ public:
     GetState(
         _Out_ IUnknown** ppunkState) override
     {
-        UNREFERENCED_PARAMETER(ppunkState);
-        return E_POINTER;
+        if (State == nullptr)
+            return E_POINTER;
+        *ppunkState = State;
+        State->AddRef();
+        return S_OK;
     }
 
     STDMETHODIMP
@@ -605,25 +625,42 @@ public:
     GetObject(
         _Out_ IUnknown** ppObject) override
     {
-        UNREFERENCED_PARAMETER(ppObject);
-        return E_POINTER;
+        if (Object == nullptr)
+            return E_POINTER;
+        *ppObject = Object;
+        Object->AddRef();
+        return S_OK;
     }
 
     STDMETHODIMP_(IUnknown*)
     GetStateNoAddRef(VOID) override
     {
-        return nullptr;
+        return State;
     }
 
 private:
     ~MpEventResult()
     {
-        if (Held != nullptr)
-            Held->Release();
+        if (pCallback != nullptr)
+            pCallback->Release();
+        if (Object != nullptr)
+            Object->Release();
+        if (State != nullptr)
+            State->Release();
+        if (Event != nullptr)
+            Event->Release();
+        if (hEvent != nullptr)
+            CloseHandle(hEvent);
     }
 
+    PVOID Spare;
     LONG RefCount;
-    IUnknown* Held;
+    IUnknown* Object;
+    IUnknown* State;
+    DWORD Flags[2];
+    PVOID Pool[3];
+    LIST_ENTRY Link;
+    IUnknown* Event;
 };
 
 EXTERN_C
