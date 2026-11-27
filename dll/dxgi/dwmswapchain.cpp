@@ -41,7 +41,9 @@ RxDwmSwapChain::Create(
         hr = NewSwapChain->CreateBuffers();
     if (FAILED(hr))
     {
-        RX_TRACE(L"DWM swapchain on source %u failed 0x%08lX", Output->GetVidPnSourceId(), hr);
+        RX_TRACE(L"DWM swapchain on source %u failed 0x%08lX (%ux%u format %u at %u/%u Hz)", Output->GetVidPnSourceId(),
+                 hr, Desc.BufferDesc.Width, Desc.BufferDesc.Height, Desc.BufferDesc.Format,
+                 Desc.BufferDesc.RefreshRate.Numerator, Desc.BufferDesc.RefreshRate.Denominator);
         NewSwapChain->Release();
         return hr;
     }
