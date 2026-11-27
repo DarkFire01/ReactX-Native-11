@@ -1,6 +1,7 @@
 nt_add_usermode_dll(evr
     DEF evr.def
     SOURCES
+        filter.cpp
         guids.cpp
         main.cpp
         mixer.cpp

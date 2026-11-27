@@ -132,6 +132,12 @@ EvCreateMixer(
     _In_ REFIID Riid,
     _COM_Outptr_ void** Object);
 
+/* filter.cpp */
+HRESULT
+EvCreateFilter(
+    _In_ REFIID Riid,
+    _COM_Outptr_ void** Object);
+
 /* presenter.cpp */
 HRESULT
 EvCreatePresenter(

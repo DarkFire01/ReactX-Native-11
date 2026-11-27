@@ -209,6 +209,7 @@ static const CLSID EvPresenterTwoClsid = { 0xf7afd75b, 0xbf8c, 0x4a11, { 0xbd, 0
 
 static EvClassObject EvMixerClass(EvCreateMixer);
 static EvClassObject EvPresenterClass(EvCreatePresenter);
+static EvClassObject EvFilterClass(EvCreateFilter);
 
 /* Classes this module registers, with the names Windows gives them */
 struct EvRegistration
@@ -219,6 +220,7 @@ struct EvRegistration
 
 static const EvRegistration EvClasses[] =
 {
+    { &CLSID_EnhancedVideoRenderer, L"Enhanced Video Renderer" },
     { &CLSID_MFVideoMixer9, L"MF Video Mixer" },
     { &CLSID_MFVideoPresenter9, L"MF Video Presenter" },
     { &CLSID_EVRTearlessWindowPresenter9, L"Tearless Window Presenter" },
@@ -251,7 +253,7 @@ DllCanUnloadNow(VOID)
     return EvLockCount == 0 ? S_OK : S_FALSE;
 }
 
-/* The DirectShow filter and the playback pipeline optimizer are not provided */
+/* The playback pipeline optimizer is not provided */
 extern "C"
 HRESULT
 WINAPI
@@ -263,6 +265,8 @@ DllGetClassObject(
     if (Object == nullptr)
         return E_POINTER;
     *Object = nullptr;
+    if (Clsid == CLSID_EnhancedVideoRenderer)
+        return EvFilterClass.QueryInterface(Riid, Object);
     if (Clsid == CLSID_MFVideoMixer9)
         return EvMixerClass.QueryInterface(Riid, Object);
     if (Clsid == CLSID_MFVideoPresenter9 || Clsid == CLSID_EVRTearlessWindowPresenter9 || Clsid == EvPresenterTwoClsid)
