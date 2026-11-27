@@ -625,8 +625,12 @@ SsStreamSink::GetMajorType(
         return E_POINTER;
     if (Events.Get() == nullptr)
         return MF_E_STREAMSINK_REMOVED;
+    /* Only the audio only containers start a stream without a type */
     if (Type.Get() == nullptr)
-        return MF_E_NOT_INITIALIZED;
+    {
+        *MajorType = MFMediaType_Audio;
+        return S_OK;
+    }
     return Type->GetGUID(MF_MT_MAJOR_TYPE, MajorType);
 }
 

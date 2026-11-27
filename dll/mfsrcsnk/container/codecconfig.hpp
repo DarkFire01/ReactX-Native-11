@@ -129,8 +129,8 @@ struct RxHevcSps
 
     BOOLEAN HasSignalType = FALSE;
     BOOLEAN FullRange = FALSE;
-    BOOLEAN HasColour = FALSE;
-    UINT8 ColourPrimaries = 2;
+    BOOLEAN HasColor = FALSE;
+    UINT8 ColorPrimaries = 2;
     UINT8 TransferCharacteristics = 2;
     UINT8 MatrixCoefficients = 2;
 };

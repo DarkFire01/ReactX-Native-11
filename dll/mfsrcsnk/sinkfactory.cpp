@@ -88,8 +88,6 @@ public:
                         Identifiers.push_back(Index + 1);
                     }
                 }
-                if (Present.empty())
-                    return E_INVALIDARG;
                 Muxer = SsCreateMpeg4Muxer(Container, Configuration);
                 break;
 

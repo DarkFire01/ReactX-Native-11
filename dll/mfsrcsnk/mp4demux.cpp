@@ -348,9 +348,9 @@ SsMp4Demuxer::CreateVideoType(
                 if (Sps.HasSignalType)
                     Type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE,
                                     Sps.FullRange ? MFNominalRange_0_255 : MFNominalRange_16_235);
-                if (Sps.HasColour)
+                if (Sps.HasColor)
                 {
-                    Type->SetUINT32(MF_MT_VIDEO_PRIMARIES, SsVideoPrimaries(Sps.ColourPrimaries));
+                    Type->SetUINT32(MF_MT_VIDEO_PRIMARIES, SsVideoPrimaries(Sps.ColorPrimaries));
                     Type->SetUINT32(MF_MT_TRANSFER_FUNCTION, SsTransferFunction(Sps.TransferCharacteristics));
                     Type->SetUINT32(MF_MT_YUV_MATRIX, SsTransferMatrix(Sps.MatrixCoefficients));
                 }

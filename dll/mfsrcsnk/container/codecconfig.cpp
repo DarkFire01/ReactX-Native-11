@@ -528,8 +528,8 @@ RxReadHevcSps(
             Sps->FullRange = Reader.ReadFlag();
             if (Reader.ReadFlag())
             {
-                Sps->HasColour = TRUE;
-                Sps->ColourPrimaries = (UINT8)Reader.ReadBits(8);
+                Sps->HasColor = TRUE;
+                Sps->ColorPrimaries = (UINT8)Reader.ReadBits(8);
                 Sps->TransferCharacteristics = (UINT8)Reader.ReadBits(8);
                 Sps->MatrixCoefficients = (UINT8)Reader.ReadBits(8);
             }

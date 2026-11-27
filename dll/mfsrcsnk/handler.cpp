@@ -53,7 +53,7 @@ public:
     RxComPtr<IMFByteStream> Stream;
     SsOpenFunction Open;
     RxComPtr<IMFMediaSource> Source;
-    volatile LONG Cancelled = 0;
+    volatile LONG Canceled = 0;
 
 private:
     LONG RefCount = 1;
@@ -184,7 +184,7 @@ public:
     {
         if (CancelCookie == nullptr)
             return E_INVALIDARG;
-        InterlockedExchange(&static_cast<SsCreateRequest*>(CancelCookie)->Cancelled, 1);
+        InterlockedExchange(&static_cast<SsCreateRequest*>(CancelCookie)->Canceled, 1);
         return S_OK;
     }
 
@@ -225,7 +225,7 @@ public:
         Caller->GetObject(Holder.Put());
         Request = static_cast<SsCreateRequest*>(Holder.Get());
 
-        if (Request->Cancelled)
+        if (Request->Canceled)
             hr = MF_E_OPERATION_CANCELLED;
         else
             hr = Request->Open(Request->Stream.Get(), Demuxer);
