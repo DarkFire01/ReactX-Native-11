@@ -4588,6 +4588,13 @@ HcLowerer::Intrinsic(
             UINT Spec = Op1(HcIrExp, Op2(HcIrMul, Op1(HcIrLog, Op2(HcIrMax, Specular, Float(0.0f))), Power));
             UINT Mask = Op2(HcIrAnd, Op2(HcIrLt, Float(0.0f), Diffuse), Op2(HcIrLt, Float(0.0f), Specular));
 
+            /* Vertex shaders before 4_0 select with arithmetic, so the power stays finite where it is thrown away */
+            if (Model.LegacyMajor != 0 && Model.Stage == 'v')
+            {
+                UINT Scaled = Op2(HcIrMul, Op1(HcIrLog, Op2(HcIrMax, Specular, Float(1.17549435e-38f))), Power);
+
+                Spec = Op1(HcIrExp, Op2(HcIrAnd, Mask, Scaled));
+            }
             return HC_VALUES{ Float(1.0f), Lit, Op2(HcIrAnd, Mask, Spec), Float(1.0f) };
         }
         case HcIntrinsicDst:

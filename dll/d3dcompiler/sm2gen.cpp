@@ -2569,7 +2569,8 @@ HcLegacyTranslator::FindBoolIfs(VOID)
 
             BoolIfs[If] = std::make_pair(Slot, Register);
             BoolTests.insert(std::make_pair(Slot, Register));
-            if (!HcReadsLaneAfter(Program, Test + 1, Temp, Lane, If))
+            if (!HcReadsLaneAfter(Program, Test + 1, Temp, Lane, If) &&
+                (Program[Test].Operand[0].Mask & (Program[Test].Operand[0].Mask - 1)) == 0)
                 Skipped.insert(Test);
         }
     }
@@ -2775,10 +2776,21 @@ HcLegacyTranslator::FindCountedLoops(VOID)
             return FALSE;
         };
 
+        /* Only instructions that write nothing but the lane can go */
+        auto Alone = [&](UINT Position) -> BOOL {
+            UINT Mask;
+
+            if (Position == HC_NONE)
+                return TRUE;
+            Mask = Program[Position].Operand[0].Mask;
+            return (Mask & (Mask - 1)) == 0;
+        };
+
         Others = ReadElsewhere(Test + 1, Flag, FlagLane, { Exit });
-        if (!Others)
+        if (!Others && Alone(Test))
             Skipped.insert(Test);
-        Others = ReadElsewhere(Init + 1, Counter, CounterLane, { Test, Step, Copy });
+        Others = !Alone(Init) || !Alone(Step) || (Copy != HC_NONE && !Alone(Copy));
+        Others = Others || ReadElsewhere(Init + 1, Counter, CounterLane, { Test, Step, Copy });
         if (!Others && Copy != HC_NONE)
         {
             Others = ReadElsewhere(Step + 1, (UINT)Program[Copy].Operand[1].Index[0].Value,
