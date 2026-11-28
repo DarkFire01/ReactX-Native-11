@@ -1311,12 +1311,13 @@ HcCodegen::PackSignature(
             continue;
         }
 
+        /* Patch constant arrays leave the rest of their rows to other patch constants */
         if (PerRegister || Element.Array)
         {
             Element.Register = (UINT)Rows.size();
             Element.FirstComponent = 0;
             Rows.emplace_back();
-            Rows.back().Used = 4;
+            Rows.back().Used = &Elements == &Ir.Patch ? Element.Components : 4;
             continue;
         }
 
@@ -4448,6 +4449,10 @@ HcCodegen::EmitDeclarations(VOID)
         {
             UINT Mask = ((1u << Element->Components) - 1) << Element->FirstComponent;
 
+            /* A patch phase declares the components it writes */
+            if (Phase != nullptr)
+                Mask = PhaseOutputs[Element - OutList->data()] << Element->FirstComponent;
+
             if (Element->Register == HC_NONE)
             {
                 D3D10_SB_OPERAND_TYPE File = Element->SystemValue == D3D_NAME_DEPTH ? D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH
@@ -5151,6 +5156,8 @@ HcCodegen::Run(VOID)
         }
         else
         {
+            std::vector<UINT> Source(Ir.Outputs.size(), HC_NONE);
+
             /* The signatures still read and write every control point component */
             for (const HC_IR_OUTPUT& Write : Ir.Writes)
             {
@@ -5158,6 +5165,18 @@ HcCodegen::Run(VOID)
 
                 Ir.Outputs[Write.Element].UsedMask |= 1u << Write.Component;
                 Ir.Inputs[Info.Element].UsedMask |= 1u << Info.Offset;
+                Source[Write.Element] = Info.Element;
+            }
+
+            /* Control point outputs the patch function reads are the input control points */
+            for (HC_IR_VALUE& Value : Ir.Values)
+            {
+                if (Value.Kind == HcValueInput && Value.Space == HC_SPACE_CONTROL_OUT && Value.Element < Source.size() &&
+                    Source[Value.Element] != HC_NONE)
+                {
+                    Value.Space = HC_SPACE_CONTROL_IN;
+                    Value.Element = Source[Value.Element];
+                }
             }
         }
 

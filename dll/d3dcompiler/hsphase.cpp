@@ -129,7 +129,7 @@ HcPhaseSplitter::Scan(
     return TRUE;
 }
 
-/* Instructions an output computes itself, and the outputs whose values it reads */
+/* Instruction lanes an output computes itself, and the outputs whose values it reads */
 VOID
 HcPhaseSplitter::Cone(
     _In_ UINT Output,
@@ -164,8 +164,9 @@ HcPhaseSplitter::Cone(
             const HC_IR_INST& Inst = Ir.Insts[Info.Inst];
             std::vector<UINT> Args;
 
+            /* Lanes of one instruction are separate work */
             if (!Through)
-                Own.insert(Info.Inst);
+                Own.insert(HcIsLaneOp(Inst.Op) ? Info.Inst * 4 + Info.Lane : Info.Inst * 4);
             if (HcIsLaneOp(Inst.Op))
             {
                 for (UINT Operand = 0; Operand < Inst.ArgCount; Operand++)
@@ -644,7 +645,16 @@ UINT
 HcPhaseSplitter::Rank(
     _In_ UINT Value)
 {
-    const HC_IR_VALUE& Info = Ir.Values[Ir.Resolve(Value)];
+    Value = Ir.Resolve(Value);
+
+    /* A negated or absolute operand ranks as what it modifies */
+    while (Ir.Values[Value].Kind == HcValueInst &&
+           (Ir.Insts[Ir.Values[Value].Inst].Op == HcIrNeg || Ir.Insts[Ir.Values[Value].Inst].Op == HcIrAbs))
+    {
+        Value = Ir.Resolve(Ir.Insts[Ir.Values[Value].Inst].Args[Ir.Values[Value].Lane]);
+    }
+
+    const HC_IR_VALUE& Info = Ir.Values[Value];
 
     switch (Info.Kind)
     {
@@ -783,7 +793,7 @@ HcPhaseSplitter::Schedule(
     Ir.Blocks[Block].Nodes = Fixed;
 }
 
-/* Float x + 0 and x * 1 fold once the phase is on its own */
+/* x + 0 and x * 1 fold once the phase is on its own */
 VOID
 HcPhaseSplitter::Identities(
     _In_ UINT Block)
@@ -798,20 +808,35 @@ HcPhaseSplitter::Identities(
         {
             HC_IR_INST& Inst = Ir.Insts[Node.Inst];
 
-            if ((Inst.Op == HcIrAdd || Inst.Op == HcIrMul) && Inst.Width == 1 && !Inst.Saturate && Inst.Result[0] != HC_NONE &&
-                !(Inst.Flags & HC_INST_PRECISE))
+            BOOL Float = Inst.Op == HcIrAdd || Inst.Op == HcIrMul;
+            BOOL Integer = Inst.Op == HcIrIAdd || Inst.Op == HcIrIMul || Inst.Op == HcIrOr || Inst.Op == HcIrXor;
+
+            if ((Float || Integer) && Inst.ArgCount == 2 && !Inst.Saturate && !(Inst.Flags & HC_INST_PRECISE))
             {
+                UINT Neutral = Inst.Op == HcIrMul ? 0x3F800000u : Inst.Op == HcIrIMul ? 1u : 0u;
+
                 for (UINT Side = 0; Side < 2; Side++)
                 {
-                    UINT Arg = Ir.Resolve(Inst.Args[Side]);
-                    BOOL Identity = Ir.IsConst(Arg) &&
-                                    (Inst.Op == HcIrAdd ? (Ir.ConstBits(Arg) & 0x7FFFFFFFu) == 0 : Ir.ConstBits(Arg) == 0x3F800000u);
+                    BOOL Identity = TRUE;
 
-                    if (Identity)
+                    for (UINT Lane = 0; Lane < Inst.Width; Lane++)
                     {
-                        Ir.Replaced[Inst.Result[0]] = Ir.Resolve(Inst.Args[1 - Side]);
-                        break;
+                        UINT Arg = Ir.Resolve(Inst.Args[Side * Inst.Width + Lane]);
+
+                        if (!Ir.IsConst(Arg) || !(Inst.Op == HcIrAdd ? (Ir.ConstBits(Arg) & 0x7FFFFFFFu) == 0
+                                                                     : Ir.ConstBits(Arg) == Neutral))
+                        {
+                            Identity = FALSE;
+                        }
                     }
+                    if (!Identity)
+                        continue;
+                    for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+                    {
+                        if (Inst.Result[Lane] != HC_NONE)
+                            Ir.Replaced[Inst.Result[Lane]] = Ir.Resolve(Inst.Args[(1 - Side) * Inst.Width + Lane]);
+                    }
+                    break;
                 }
             }
         }

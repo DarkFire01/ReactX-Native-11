@@ -744,12 +744,16 @@ HcLowerer::Simplify(
         case HcIrIAdd:
         case HcIrOr:
         case HcIrXor:
+            if (NoCse)
+                break;
             if (Is(1, 0))
                 *Result = Args[0];
             else if (Is(0, 0))
                 *Result = Args[1];
             break;
         case HcIrIMul:
+            if (NoCse)
+                break;
             if (Is(1, 1))
                 *Result = Args[0];
             else if (Is(0, 1))
@@ -7292,6 +7296,8 @@ HcLowerer::LowerPatchFunction(
         }
         ToPatch = FALSE;
 
+        BOOL Partial = FALSE;
+
         for (size_t Slot = First; Slot < OutputSlots.size() && Slot - First < Result.size(); Slot++)
         {
             HC_IR_OUTPUT Write;
@@ -7301,6 +7307,20 @@ HcLowerer::LowerPatchFunction(
             Write.Value = Ir.Resolve(Result[Slot - First]);
             if (Write.Value != UndefinedValue)
                 Ir.PatchWrites.push_back(Write);
+            else
+                Partial = TRUE;
+        }
+
+        /* Patch constants nothing wrote get the same warning as the control point outputs */
+        if (Partial)
+        {
+            HC_LOCATION Where = Function->NameLocation;
+
+            Where.Column = Where.EndColumn;
+            Where.EndLine = Function->Semantic.Text.empty() ? Function->CloseLocation.EndLine : Function->Semantic.Location.EndLine;
+            Where.EndColumn =
+                Function->Semantic.Text.empty() ? Function->CloseLocation.EndColumn : Function->Semantic.Location.EndColumn;
+            Diag.Warning(&Where, 3578, "Output value '%s' is not completely initialized", Function->Name.c_str());
         }
     }
 }
