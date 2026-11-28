@@ -135,6 +135,8 @@ struct HC_FX_OUT_ASSIGN
     std::string IndexName;
     UINT ConstantIndex = 0;
     HC_FX_SHADER Shader;
+    /* Expression blob that computes an index */
+    std::vector<BYTE> Expression;
 };
 
 typedef std::vector<HC_FX_OUT_ASSIGN> HC_FX_OUT_BLOCK;
@@ -156,6 +158,8 @@ struct HC_FX_VAR
     std::vector<HC_FX_SHADER> Shaders;
     /* Initializers the declaration gave */
     UINT Initialized = 0;
+    /* Declaration order, for the forward reference check of assignments */
+    UINT Order = 0;
 };
 
 struct HC_FX_CBUFFER
@@ -217,8 +221,12 @@ private:
     /* effectassign.cpp */
     BOOL CompileBlock(_In_ const HC_FX_BLOCK& Block, _In_ HC_FX_BLOCK_KIND Kind, _Out_ HC_FX_OUT_BLOCK& Out);
     BOOL CompileAssign(_In_ const HC_FX_ASSIGN& Assign, _In_ HC_FX_BLOCK_KIND Kind, _Inout_ HC_FX_OUT_BLOCK& Out);
-    BOOL CompileValue(_In_ const HC_FX_STATE* State, _In_ const HC_FX_VALUE* Value, _In_ const HC_LOCATION& Location,
+    BOOL CompileValue(_In_ const HC_FX_STATE* State, _In_ const HC_FX_VALUE* Value, _In_ HC_FX_BLOCK_KIND Kind,
                       _Out_ HC_FX_OUT_ASSIGN& Out);
+    BOOL CompileObjectValue(_In_ const HC_FX_STATE* State, _In_ const HC_FX_VALUE* Value, _Out_ HC_FX_OUT_ASSIGN& Out);
+    const HC_FX_VAR* FindVariable(_In_ const std::string& Name);
+    BOOL UsesVariable(_In_ const HC_FX_VALUE* Value);
+    BOOL IndexExpression(_In_ const HC_FX_VALUE* Value, _Out_ std::vector<BYTE>& Blob);
     BOOL Evaluate(_In_ const HC_FX_STATE* State, _In_ const HC_FX_VALUE* Value,
                   _Out_ std::vector<std::pair<UINT, UINT>>& Constants);
     BOOL Error(_In_ const HC_LOCATION& Location, _In_z_ _Printf_format_string_ PCSTR Format, ...);
@@ -242,6 +250,8 @@ private:
     UINT Tag;
     BOOL Child;
     BOOL Failed = FALSE;
+    /* Variables declared before this order are visible to the assignments being compiled */
+    UINT VisibleOrder = MAXUINT;
 
     std::deque<HC_FX_TYPE> Types;
     std::vector<HC_FX_CBUFFER> Buffers;

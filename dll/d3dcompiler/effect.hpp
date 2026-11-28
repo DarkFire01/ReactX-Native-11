@@ -42,8 +42,9 @@ struct HC_FX_VALUE
     std::vector<HC_EXPR*> CallArgs;
     std::vector<std::vector<HC_SCALAR>> ArgValues;
     std::vector<BOOL> ArgConstant;
-    /* Strings */
+    /* Strings, and the .member or .swizzle after a name */
     std::string Text;
+    std::string Swizzle;
     /* Unary and binary operators by spelling */
     std::string Op;
 };

@@ -254,6 +254,7 @@ HcFxBuilder::AddBuffer(
         UINT Offset = Variable->Offset;
 
         Var.Name = Variable->Name;
+        Var.Order = Variable->Order;
         Var.Semantic = Variable->Semantic.Text;
         Var.Type = ConvertType(Variable->Type, Variable->Location, &Offset, FALSE);
         if (Var.Type == nullptr)
@@ -353,6 +354,7 @@ HcFxBuilder::AddObject(
     const HC_FX_SOURCE* Source = Program.Effect.get();
 
     Var.Name = Variable->Name;
+    Var.Order = Variable->Order;
     Var.Semantic = Variable->Semantic.Text;
     Var.Type = ConvertType(Variable->Type, Variable->Location, &Offset, FALSE);
     if (Var.Type == nullptr)
@@ -458,6 +460,7 @@ HcFxBuilder::AddEffectObject(
         return TRUE;
 
     Var.Name = Decl.Name;
+    Var.Order = Decl.Order;
     Var.Semantic = Decl.Semantic.Text;
     Var.Bind = MAXUINT;
     Var.Shared = (Decl.Storage & HC_STORE_SHARED) != 0 && Child;
@@ -679,6 +682,7 @@ HcFxBuilder::AddGroup(
             continue;
 
         Tech.Name = Technique.Name;
+        VisibleOrder = Technique.Order;
         ConvertAnnotations(&Technique.Annotations, Tech.Annotations);
         for (const HC_FX_PASS& Pass : Technique.Passes)
         {
@@ -694,6 +698,7 @@ HcFxBuilder::AddGroup(
         }
         Out.Techniques.push_back(Tech);
     }
+    VisibleOrder = MAXUINT;
 
     /* Groups only exist in fx_5_0; earlier targets keep the techniques in one list */
     if (Fx5 || Groups.empty())

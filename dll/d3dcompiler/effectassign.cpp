@@ -296,53 +296,106 @@ HcFxIsShaderState(
     return State->Lhs >= HcFxLhsVertexShader && State->Lhs <= HcFxLhsComputeShader;
 }
 
+/* Object kinds a state that holds an object accepts */
+static BOOL
+HcFxObjectFits(
+    _In_ const HC_FX_STATE* State,
+    _In_ UINT Kind)
+{
+    switch (State->Lhs)
+    {
+        case HcFxLhsRasterizer:
+            return Kind == HC_FX_RASTERIZER;
+        case HcFxLhsDepthStencil:
+            return Kind == HC_FX_DEPTH_STENCIL;
+        case HcFxLhsBlend:
+            return Kind == HC_FX_BLEND;
+        case HcFxLhsRenderTargetView:
+            return Kind == HC_FX_RENDER_TARGET_VIEW;
+        case HcFxLhsDepthStencilView:
+            return Kind == HC_FX_DEPTH_STENCIL_VIEW;
+        case HcFxLhsVertexShader:
+            return Kind == HC_FX_VERTEX_SHADER || Kind == HC_FX_VERTEX_SHADER_5;
+        case HcFxLhsPixelShader:
+            return Kind == HC_FX_PIXEL_SHADER || Kind == HC_FX_PIXEL_SHADER_5;
+        case HcFxLhsGeometryShader:
+            return Kind == HC_FX_GEOMETRY_SHADER || Kind == HC_FX_GEOMETRY_SHADER_SO || Kind == HC_FX_GEOMETRY_SHADER_5;
+        case HcFxLhsHullShader:
+            return Kind == HC_FX_HULL_SHADER;
+        case HcFxLhsDomainShader:
+            return Kind == HC_FX_DOMAIN_SHADER;
+        case HcFxLhsComputeShader:
+            return Kind == HC_FX_COMPUTE_SHADER;
+        case HcFxLhsResource:
+            return (Kind >= HC_FX_TEXTURE && Kind <= HC_FX_TEXTURE_CUBE) || Kind == HC_FX_BUFFER ||
+                   Kind == HC_FX_TEXTURE_CUBE_ARRAY || Kind >= HC_FX_RW_TEXTURE_1D;
+        default:
+            return FALSE;
+    }
+}
+
+/* A variable declared before the technique or object being compiled */
+const HC_FX_VAR*
+HcFxBuilder::FindVariable(
+    _In_ const std::string& Name)
+{
+    for (const HC_FX_CBUFFER& Buffer : Buffers)
+    {
+        for (const HC_FX_VAR& Var : Buffer.Variables)
+        {
+            if (Var.Name == Name && Var.Order < VisibleOrder)
+                return &Var;
+        }
+    }
+    for (const HC_FX_VAR& Var : Objects)
+    {
+        if (Var.Name == Name && Var.Order < VisibleOrder)
+            return &Var;
+    }
+    for (const HC_FX_VAR& Var : SharedObjects)
+    {
+        if (Var.Name == Name && Var.Order < VisibleOrder)
+            return &Var;
+    }
+    return nullptr;
+}
+
+/* Does the value name a variable anywhere inside it */
 BOOL
-HcFxBuilder::CompileValue(
+HcFxBuilder::UsesVariable(
+    _In_ const HC_FX_VALUE* Value)
+{
+    if ((Value->Kind == HcFxValueName || Value->Kind == HcFxValueIndex) && FindVariable(Value->Name) != nullptr)
+        return TRUE;
+    for (const HC_FX_VALUE* Arg : Value->Args)
+    {
+        if (UsesVariable(Arg))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL
+HcFxBuilder::CompileObjectValue(
     _In_ const HC_FX_STATE* State,
     _In_ const HC_FX_VALUE* Value,
-    _In_ const HC_LOCATION& Location,
     _Out_ HC_FX_OUT_ASSIGN& Out)
 {
-    UNREFERENCED_PARAMETER(Location);
+    const HC_FX_VAR* Var;
+    const HC_FX_VALUE* Inner;
+    const HC_FX_VAR* IndexVar;
+    std::vector<std::pair<UINT, UINT>> Index;
 
-    Out.Rhs = HC_FX_RHS_CONSTANT;
-
-    if (State->Lhs != HcFxLhsNumber)
+    if (HcFxIsShaderState(State) && (Value->Kind == HcFxValueCompile || Value->Kind == HcFxValueStreamOut))
     {
-        if (Value->Kind == HcFxValueName && Value->Name != "NULL")
-        {
-            Out.Rhs = HC_FX_RHS_VARIABLE;
-            Out.Name = Value->Name;
-            return TRUE;
-        }
+        if (!CompileShaderValue(Value, 0, Out.Shader))
+            return FALSE;
+        Out.Rhs = Out.Shader.Streams != 0 ? HC_FX_RHS_INLINE_SHADER_5 : HC_FX_RHS_INLINE_SHADER;
+        return TRUE;
+    }
 
-        if (Value->Kind == HcFxValueIndex)
-        {
-            std::vector<std::pair<UINT, UINT>> Index;
-            const HC_FX_VALUE* Inner = Value->Args[0];
-
-            Out.Name = Value->Name;
-            if (Inner->Kind == HcFxValueName)
-            {
-                Out.Rhs = HC_FX_RHS_VARIABLE_INDEX;
-                Out.IndexName = Inner->Name;
-                return TRUE;
-            }
-            if (!Evaluate(State, Inner, Index) || Index.size() != 1)
-                return FALSE;
-            Out.Rhs = HC_FX_RHS_CONSTANT_INDEX;
-            Out.ConstantIndex = HcFxConvertConstant(Index[0], HC_FX_CONSTANT_UINT).second;
-            return TRUE;
-        }
-
-        if (HcFxIsShaderState(State) && (Value->Kind == HcFxValueCompile || Value->Kind == HcFxValueStreamOut))
-        {
-            if (!CompileShaderValue(Value, 0, Out.Shader))
-                return FALSE;
-            Out.Rhs = Out.Shader.Streams != 0 ? HC_FX_RHS_INLINE_SHADER_5 : HC_FX_RHS_INLINE_SHADER;
-            return TRUE;
-        }
-
+    if ((Value->Kind != HcFxValueName && Value->Kind != HcFxValueIndex) || Value->Name == "NULL")
+    {
         if (!Evaluate(State, Value, Out.Constants))
             return FALSE;
         if (Out.Constants.size() != 1 || Out.Constants[0].second != 0)
@@ -351,25 +404,100 @@ HcFxBuilder::CompileValue(
         return TRUE;
     }
 
+    Var = FindVariable(Value->Name);
+    if (Var == nullptr)
+    {
+        HC_LOCATION Where = Value->Location;
+
+        if (Value->Kind == HcFxValueIndex)
+            Where.EndColumn = Where.Column + (UINT)Value->Name.size() - 1;
+        return Error(Where, "Unrecognized token %s", Value->Name.c_str());
+    }
+    if (Var->Type->Class != HC_FX_CLASS_OBJECT || !HcFxObjectFits(State, Var->Type->Desc))
+        return Error(Value->Location, "Assignment %s: Left-hand side type does not match right-hand side type", State->Name);
+
+    Out.Name = Value->Name;
+    if (Value->Kind == HcFxValueName)
+    {
+        if (Var->Type->Elements != 0)
+            return Error(Value->Location, "Assignment %s: Non-array right-hand type expected", State->Name);
+        Out.Rhs = HC_FX_RHS_VARIABLE;
+        return TRUE;
+    }
+
+    /* A uint scalar names the index directly, anything else needs an expression */
+    Inner = Value->Args[0];
+    IndexVar = Inner->Kind == HcFxValueName ? FindVariable(Inner->Name) : nullptr;
+    if (IndexVar != nullptr && IndexVar->Type->Class == HC_FX_CLASS_NUMERIC && IndexVar->Type->Desc == 0x919)
+    {
+        Out.Rhs = HC_FX_RHS_VARIABLE_INDEX;
+        Out.IndexName = Inner->Name;
+        return TRUE;
+    }
+    if (UsesVariable(Inner))
+    {
+        Out.Rhs = HC_FX_RHS_EXPRESSION_INDEX;
+        return IndexExpression(Inner, Out.Expression);
+    }
+
+    if (!Evaluate(State, Inner, Index) || Index.size() != 1)
+        return FALSE;
+    Out.Rhs = HC_FX_RHS_CONSTANT_INDEX;
+    Out.ConstantIndex = HcFxConvertConstant(Index[0], HC_FX_CONSTANT_UINT).second;
+    if (Var->Type->Elements == 0 || Out.ConstantIndex >= Var->Type->Elements)
+    {
+        return Error(Value->Location, "Invalid assignment index (%u). Maximum allowed is %u.", Out.ConstantIndex,
+                     Var->Type->Elements != 0 ? Var->Type->Elements - 1 : 0);
+    }
+    return TRUE;
+}
+
+BOOL
+HcFxBuilder::CompileValue(
+    _In_ const HC_FX_STATE* State,
+    _In_ const HC_FX_VALUE* Value,
+    _In_ HC_FX_BLOCK_KIND Kind,
+    _Out_ HC_FX_OUT_ASSIGN& Out)
+{
+    static const CHAR PerformanceMode[] =
+        "Assignment %s: Only literal right-hand side values are allowed in state blocks in Effects performance mode";
+
+    Out.Rhs = HC_FX_RHS_CONSTANT;
+    if (State->Lhs != HcFxLhsNumber)
+        return CompileObjectValue(State, Value, Out);
+
     if (Value->Kind == HcFxValueName)
     {
         UINT Number;
 
         if (!HcFxFindEnum(State, Value->Name, &Number) && Value->Name != "NULL")
         {
-            for (const HC_FX_CBUFFER& Buffer : Buffers)
+            const HC_FX_VAR* Var = FindVariable(Value->Name);
+
+            if (Var == nullptr)
             {
-                for (const HC_FX_VAR& Var : Buffer.Variables)
-                {
-                    if (Var.Name == Value->Name)
-                    {
-                        Out.Rhs = HC_FX_RHS_VARIABLE;
-                        Out.Name = Value->Name;
-                        return TRUE;
-                    }
-                }
+                if (Kind == HcFxBlockPass)
+                    return Error(Value->Location, "Unrecognized token %s", Value->Name.c_str());
+                return Error(Value->Location, "Unrecognized RHS value in assignment: '%s'", Value->Name.c_str());
             }
+            if (Kind != HcFxBlockPass)
+                return Error(Value->Location, PerformanceMode, State->Name);
+            if (Var->Type->Class != HC_FX_CLASS_NUMERIC)
+            {
+                return Error(Value->Location, "Assignment %s: Left-hand side type does not match right-hand side type",
+                             State->Name);
+            }
+            Out.Rhs = HC_FX_RHS_VARIABLE;
+            Out.Name = Value->Name;
+            return TRUE;
         }
+    }
+
+    if (UsesVariable(Value))
+    {
+        if (Kind != HcFxBlockPass)
+            return Error(Value->Location, PerformanceMode, State->Name);
+        return Error(Value->Location, "Effect expressions in state assignments are not supported yet");
     }
 
     if (!Evaluate(State, Value, Out.Constants))
@@ -408,7 +536,7 @@ HcFxBuilder::CompileAssign(
                 if (Function.Args[Index] >= Assign.Args.size())
                     return Error(Assign.Location, "%s: wrong number of arguments", Assign.Function.c_str());
                 Item.State = State->Id;
-                if (!CompileValue(State, Assign.Args[Function.Args[Index]], Assign.Location, Item))
+                if (!CompileValue(State, Assign.Args[Function.Args[Index]], Kind, Item))
                     return FALSE;
                 Out.push_back(Item);
             }
@@ -459,7 +587,7 @@ HcFxBuilder::CompileAssign(
 
         Item.State = State->Id;
         Item.Index = Index;
-        if (!CompileValue(State, Assign.Value, Assign.Location, Item))
+        if (!CompileValue(State, Assign.Value, Kind, Item))
             return FALSE;
         Out.push_back(Item);
     }

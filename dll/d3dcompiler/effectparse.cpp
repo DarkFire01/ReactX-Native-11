@@ -280,6 +280,14 @@ HcFxParsePrimary(
         Value->Args.push_back(Index);
     }
 
+    /* Member or swizzle of a variable, kept as written */
+    while (P.IsPunct(".") && P.Peek(1).Kind == HcTokenIdentifier)
+    {
+        P.Advance();
+        Value->Swizzle += "." + P.Peek().Text;
+        P.Advance();
+    }
+
     Value->Location = P.SpanFrom(Start);
     return Value;
 }

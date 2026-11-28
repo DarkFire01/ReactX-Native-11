@@ -315,6 +315,16 @@ HcFxWriter::Assign(
             break;
         }
 
+        case HC_FX_RHS_EXPRESSION_INDEX:
+        {
+            UINT Pair[2];
+
+            Pair[1] = Block(Assign.Expression);
+            Pair[0] = Name(Assign.Name);
+            Offset = Data(Pair, sizeof(Pair));
+            break;
+        }
+
         case HC_FX_RHS_INLINE_SHADER_5:
             Offset = Shader5(&Assign.Shader, TRUE);
             break;

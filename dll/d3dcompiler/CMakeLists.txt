@@ -20,6 +20,7 @@ nt_add_usermode_dll(d3dcompiler_47
         dxbcgen.cpp
         effect.cpp
         effectassign.cpp
+        effectexpr.cpp
         effectlink.cpp
         effectparse.cpp
         effectstate.cpp
