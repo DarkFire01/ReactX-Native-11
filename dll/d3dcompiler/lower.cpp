@@ -220,6 +220,8 @@ private:
     /* The patch function keeps every computation it spells out, and float x + 0 and x * 1, as phases are
        split before those merge or fold */
     BOOL NoCse = FALSE;
+    /* The local the patch function returns; reading it back reads what the patch constants hold */
+    HC_VARIABLE* PatchReturn = nullptr;
     std::unordered_map<HC_VARIABLE*, UINT> ResourceMap;
     BOOL Failed = FALSE;
     std::vector<std::pair<UINT, UINT>> OutputSlots;
@@ -2591,6 +2593,28 @@ HcLowerer::ExprNode(
             if (Variable->Buffer != nullptr)
             {
                 UniformAccess(Node, Values);
+                return Values;
+            }
+
+            if (Variable == PatchReturn)
+            {
+                for (UINT Value : Storage(Variable))
+                {
+                    HC_VALUE_KIND Kind = Ir.Values[Ir.Resolve(Value)].Kind;
+                    HC_IR_INST Read;
+
+                    if (Kind != HcValueInst && Kind != HcValuePhi)
+                    {
+                        Values.push_back(Value);
+                        continue;
+                    }
+                    Read.Op = HcIrMov;
+                    Read.ArgCount = 1;
+                    Read.ArgWidth[0] = 1;
+                    Read.Args.push_back(Value);
+                    Read.Flags = HC_INST_OUTPUT_READ;
+                    Values.push_back(Ir.Insts[Emit(Read)].Result[0]);
+                }
                 return Values;
             }
 
@@ -7269,6 +7293,37 @@ HcLowerer::LowerPatchFunction(
     PushCse();
     NoCse = !(Model.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION);
 
+    /* The local every return statement hands back */
+    {
+        std::function<VOID(HC_STMT*)> Find;
+        BOOL Single = TRUE;
+
+        Find = [&](HC_STMT* Stmt) {
+            if (Stmt == nullptr)
+                return;
+            if (Stmt->Kind == HcStmtReturn)
+            {
+                if (Stmt->Expr == nullptr || Stmt->Expr->Kind != HcExprVariable || Stmt->Expr->Variable->Kind != HcVarLocal ||
+                    (PatchReturn != nullptr && PatchReturn != Stmt->Expr->Variable))
+                {
+                    Single = FALSE;
+                }
+                else
+                {
+                    PatchReturn = Stmt->Expr->Variable;
+                }
+            }
+            Find(Stmt->Init);
+            Find(Stmt->Body);
+            Find(Stmt->Else);
+            for (HC_STMT* Child : Stmt->List)
+                Find(Child);
+        };
+        Find(Function->Body);
+        if (!Single || !NoCse)
+            PatchReturn = nullptr;
+    }
+
     Keys.push_back(0);
     Frame.Function = Function;
     Frame.ReturnedKey = &Keys.back();
@@ -7307,6 +7362,16 @@ HcLowerer::LowerPatchFunction(
         return;
 
     Result = State.Env[Frame.ValueKey];
+    PatchReturn = nullptr;
+
+    /* What is returned is the stored value, not a read of it */
+    for (UINT& Value : Result)
+    {
+        UINT Resolved = Ir.Resolve(Value);
+
+        if (Ir.Values[Resolved].Kind == HcValueInst && (Ir.Insts[Ir.Values[Resolved].Inst].Flags & HC_INST_OUTPUT_READ))
+            Value = Ir.Resolve(Ir.Insts[Ir.Values[Resolved].Inst].Args[0]);
+    }
     {
         HC_VALUES Ignored;
         UINT Index = Function->Semantic.Index;

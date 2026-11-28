@@ -167,6 +167,8 @@ enum HC_IR_OP
 #define HC_INST_PRECISE 0x0004
 /* Reads of memory other invocations may write: never merged with another read */
 #define HC_INST_VOLATILE 0x0008
+/* A hull shader patch function reading back the struct it returns, kept apart until its phases are split */
+#define HC_INST_OUTPUT_READ 0x0010
 
 enum HC_VALUE_KIND
 {

@@ -64,6 +64,8 @@ private:
     UINT Rank(_In_ UINT Value);
     VOID Reorder(_In_ UINT Block);
     VOID Identities(_In_ UINT Block);
+    BOOL ReadsOutputs(_In_ UINT Value);
+    VOID StripReads(VOID);
 
     HcIr& Ir;
     std::vector<HC_PHASE_OUTPUT> Outputs;
@@ -71,6 +73,8 @@ private:
     std::map<UINT, UINT> PhiNode;
     std::map<UINT, std::vector<UINT>> LoopConditions;
     std::vector<UINT> Parent;
+    /* Values by the first output writing them, whether or not that output owns them */
+    std::map<UINT, UINT> Written;
 
     /* Cloning state: value, instruction and node maps of the copy being made */
     std::map<UINT, UINT> ValueMap;
@@ -159,6 +163,23 @@ HcPhaseSplitter::Cone(
 
         const HC_IR_VALUE& Info = Ir.Values[Value];
 
+        /* The returned struct read back is a read of the output holding that value */
+        if (Info.Kind == HcValueInst && (Ir.Insts[Info.Inst].Flags & HC_INST_OUTPUT_READ))
+        {
+            UINT Source = Ir.Resolve(Ir.Insts[Info.Inst].Args[0]);
+            auto Holder = Written.find(Source);
+
+            if (Holder != Written.end() && Holder->second != Output)
+            {
+                Reads.insert(Holder->second);
+                if (!Outputs[Holder->second].Join)
+                    return;
+                Through = TRUE;
+            }
+            Visit(Source, Through);
+            return;
+        }
+
         if (Info.Kind == HcValueInst)
         {
             const HC_IR_INST& Inst = Ir.Insts[Info.Inst];
@@ -215,6 +236,76 @@ HcPhaseSplitter::Cone(
     };
 
     Visit(Outputs[Output].Value, FALSE);
+}
+
+/* Does a computation read an output, owned or through the returned struct */
+BOOL
+HcPhaseSplitter::ReadsOutputs(
+    _In_ UINT Value)
+{
+    std::set<UINT> Seen;
+    std::function<BOOL(UINT, BOOL)> Visit;
+
+    Visit = [&](UINT Current, BOOL Top) -> BOOL {
+        Current = Ir.Resolve(Current);
+        if (Current == HC_NONE || !Seen.insert(Current).second)
+            return FALSE;
+        if (!Top && Owner.count(Current))
+            return TRUE;
+
+        const HC_IR_VALUE& Info = Ir.Values[Current];
+
+        if (Info.Index != HC_NONE && Visit(Info.Index, FALSE))
+            return TRUE;
+        if (Info.Kind == HcValueInst)
+        {
+            if (Ir.Insts[Info.Inst].Flags & HC_INST_OUTPUT_READ)
+                return TRUE;
+            for (UINT Arg : std::vector<UINT>(Ir.Insts[Info.Inst].Args))
+            {
+                if (Visit(Arg, FALSE))
+                    return TRUE;
+            }
+        }
+        else if (Info.Kind == HcValuePhi && PhiNode.count(Current))
+        {
+            const HC_IR_NODE& Node = Ir.Nodes[PhiNode[Current]];
+
+            for (const HC_IR_PHI& Phi : Node.Phis)
+            {
+                for (UINT Input : Phi.Inputs)
+                {
+                    if (Ir.Resolve(Phi.Result) == Current && Visit(Input, FALSE))
+                        return TRUE;
+                }
+            }
+            for (const HC_IR_PHI& Phi : Node.ExitPhis)
+            {
+                for (UINT Input : Phi.Inputs)
+                {
+                    if (Ir.Resolve(Phi.Result) == Current && Visit(Input, FALSE))
+                        return TRUE;
+                }
+            }
+        }
+        return FALSE;
+    };
+
+    return Visit(Value, TRUE);
+}
+
+/* Reads of the returned struct are the values themselves once phases exist */
+VOID
+HcPhaseSplitter::StripReads(VOID)
+{
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead || !(Inst.Flags & HC_INST_OUTPUT_READ))
+            continue;
+        if (Inst.Result[0] != HC_NONE)
+            Ir.Replaced[Inst.Result[0]] = Ir.Resolve(Inst.Args[0]);
+        Inst.Dead = TRUE;
+    }
 }
 
 UINT
@@ -918,7 +1009,10 @@ HcPhaseSplitter::Run(VOID)
     UINT LastInstanced = HC_NONE;
 
     if (Ir.PatchEntry == HC_NONE || Ir.PatchWrites.empty() || !Scan(Ir.PatchEntry, HC_NONE))
+    {
+        StripReads();
         return;
+    }
 
     /* Outputs in register order, each value owned by the first output that writes it */
     for (UINT Index = 0; Index < Ir.PatchWrites.size(); Index++)
@@ -937,11 +1031,23 @@ HcPhaseSplitter::Run(VOID)
             return A.Element < B.Element;
         return A.Component < B.Component;
     });
+    /* A value becomes the output's own register only when it reads no output itself; earlier values decide first */
+    std::vector<UINT> ByValue;
+
     for (UINT Index = 0; Index < Outputs.size(); Index++)
     {
         HC_VALUE_KIND Kind = Ir.Values[Outputs[Index].Value].Kind;
 
-        if ((Kind == HcValueInst || Kind == HcValuePhi) && !Owner.count(Outputs[Index].Value))
+        if ((Kind == HcValueInst || Kind == HcValuePhi) && !Written.count(Outputs[Index].Value))
+        {
+            Written[Outputs[Index].Value] = Index;
+            ByValue.push_back(Index);
+        }
+    }
+    std::stable_sort(ByValue.begin(), ByValue.end(), [&](UINT Left, UINT Right) { return Outputs[Left].Value < Outputs[Right].Value; });
+    for (UINT Index : ByValue)
+    {
+        if (!ReadsOutputs(Outputs[Index].Value))
             Owner[Outputs[Index].Value] = Index;
     }
 
@@ -1113,6 +1219,28 @@ HcPhaseSplitter::Run(VOID)
                 Ir.Values[Value].Space = HC_SPACE_PATCH;
                 Ir.Values[Value].Float = Ir.Patch[Write.Element].ComponentType == D3D_REGISTER_COMPONENT_FLOAT32;
                 Override[Entry.first] = Value;
+            }
+
+            /* The returned struct read back from a fork output */
+            for (const HC_IR_INST& Inst : std::vector<HC_IR_INST>(Ir.Insts))
+            {
+                if (Inst.Dead || !(Inst.Flags & HC_INST_OUTPUT_READ) || Inst.Result[0] == HC_NONE)
+                    continue;
+
+                auto Holder = Written.find(Ir.Resolve(Inst.Args[0]));
+                UINT Value;
+
+                if (Holder == Written.end() || Outputs[Holder->second].Join || Outputs[Holder->second].Group == Group)
+                    continue;
+
+                const HC_IR_OUTPUT& Write = Ir.PatchWrites[Outputs[Holder->second].Write];
+
+                Value = Ir.NewValue(HcValueInput);
+                Ir.Values[Value].Element = Write.Element;
+                Ir.Values[Value].Offset = Write.Component;
+                Ir.Values[Value].Space = HC_SPACE_PATCH;
+                Ir.Values[Value].Float = Ir.Patch[Write.Element].ComponentType == D3D_REGISTER_COMPONENT_FLOAT32;
+                Override[Inst.Result[0]] = Value;
             }
         }
         Phase.Block = CloneBlock(Ir.PatchEntry, FALSE);
@@ -1287,7 +1415,10 @@ HcPhaseSplitter::Run(VOID)
                 Sorted.push_back(Columns[Index - 1]);
         }
         if (Sorted.size() > 4 || !Ir.ImmediateConstants.empty())
+        {
+            StripReads();
             return;
+        }
         for (const HC_INSTANCE_COLUMN& Column : Sorted)
             Rows = std::max<UINT>(Rows, (UINT)Column.Rows.size());
         Ir.ImmediateConstants.assign(Rows * 4, 0);
@@ -1300,6 +1431,7 @@ HcPhaseSplitter::Run(VOID)
         }
     }
 
+    StripReads();
     Ir.PatchWrites = Writes;
     Ir.Phases = Phases;
     Ir.Blocks[Ir.PatchEntry].Nodes.clear();
