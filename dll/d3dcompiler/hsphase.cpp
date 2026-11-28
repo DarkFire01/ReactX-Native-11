@@ -1031,8 +1031,44 @@ HcPhaseSplitter::Run(VOID)
             return A.Element < B.Element;
         return A.Component < B.Component;
     });
-    /* A value becomes the output's own register only when it reads no output itself; earlier values decide first */
+    /* A value becomes the output's own register only when it reads no output itself; earlier values decide first.
+       A branch's merged value read more than once stays a temp. */
     std::vector<UINT> ByValue;
+    std::map<UINT, UINT> Uses;
+    std::function<VOID(UINT)> Count;
+
+    Count = [&](UINT Block) {
+        for (UINT NodeId : Ir.Blocks[Block].Nodes)
+        {
+            const HC_IR_NODE& Node = Ir.Nodes[NodeId];
+
+            if (Node.Kind == HcNodeInst && !Ir.Insts[Node.Inst].Dead)
+            {
+                for (UINT Arg : Ir.Insts[Node.Inst].Args)
+                    Uses[Ir.Resolve(Arg)]++;
+            }
+            for (const HC_IR_PHI& Phi : Node.Phis)
+            {
+                for (UINT Input : Phi.Inputs)
+                    Uses[Ir.Resolve(Input)]++;
+            }
+            if (Node.Then != HC_NONE)
+                Count(Node.Then);
+            if (Node.Else != HC_NONE)
+                Count(Node.Else);
+            if (Node.Body != HC_NONE)
+                Count(Node.Body);
+        }
+    };
+    Count(Ir.PatchEntry);
+    for (const HC_PHASE_OUTPUT& Output : Outputs)
+        Uses[Output.Value]++;
+
+    auto Shared = [&](UINT Value) -> BOOL {
+        const HC_IR_VALUE& Info = Ir.Values[Value];
+
+        return Info.Kind == HcValueInst && (Ir.Insts[Info.Inst].Flags & HC_INST_BRANCH_MERGE) && Uses[Value] > 1;
+    };
 
     for (UINT Index = 0; Index < Outputs.size(); Index++)
     {
@@ -1047,8 +1083,15 @@ HcPhaseSplitter::Run(VOID)
     std::stable_sort(ByValue.begin(), ByValue.end(), [&](UINT Left, UINT Right) { return Outputs[Left].Value < Outputs[Right].Value; });
     for (UINT Index : ByValue)
     {
-        if (!ReadsOutputs(Outputs[Index].Value))
+        if (!ReadsOutputs(Outputs[Index].Value) && !Shared(Outputs[Index].Value))
             Owner[Outputs[Index].Value] = Index;
+    }
+
+    /* Outputs copied from a shared branch merge are written by moves, which makes them joins */
+    for (HC_PHASE_OUTPUT& Output : Outputs)
+    {
+        if (Shared(Output.Value))
+            Output.Join = TRUE;
     }
 
     /* Outputs reading what a fork phase wrote are joins; outputs sharing work share a phase */
@@ -1305,7 +1348,13 @@ HcPhaseSplitter::Run(VOID)
 
                         if (Wraps)
                         {
-                            Index = NewOp(HcIrURem, NewOp(HcIrIAdd, Id, Ir.Constant(First.Vertex)), Ir.Constant(Points));
+                            UINT Sum = NewOp(HcIrIAdd, Id, Ir.Constant(First.Vertex));
+
+                            /* A power of two count wraps with a mask */
+                            if ((Points & (Points - 1)) == 0)
+                                Index = NewOp(HcIrAnd, Sum, Ir.Constant(Points - 1));
+                            else
+                                Index = NewOp(HcIrURem, Sum, Ir.Constant(Points));
                             Base = 0;
                         }
                         Leaf = Ir.NewValue(HcValueInput);

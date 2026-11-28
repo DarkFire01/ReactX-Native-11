@@ -1608,7 +1608,12 @@ HcLowerer::Merge(
 
             if (Flat)
             {
-                Values[Index] = Op3(HcIrMovc, Condition, Left, Right);
+                UINT Merged = Op3(HcIrMovc, Condition, Left, Right);
+                const HC_IR_VALUE& Info = Ir.Values[Merged];
+
+                if (NoCse && Info.Kind == HcValueInst && Ir.Insts[Info.Inst].Op == HcIrMovc)
+                    Ir.Insts[Info.Inst].Flags |= HC_INST_BRANCH_MERGE;
+                Values[Index] = Merged;
             }
             else
             {

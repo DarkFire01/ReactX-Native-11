@@ -169,6 +169,8 @@ enum HC_IR_OP
 #define HC_INST_VOLATILE 0x0008
 /* A hull shader patch function reading back the struct it returns, kept apart until its phases are split */
 #define HC_INST_OUTPUT_READ 0x0010
+/* A select a flattened branch of the patch function merges with */
+#define HC_INST_BRANCH_MERGE 0x0020
 
 enum HC_VALUE_KIND
 {

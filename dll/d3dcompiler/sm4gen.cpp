@@ -763,17 +763,16 @@ HcCodegen::SwapSameRegister(VOID)
                 Swap = FALSE;
                 break;
         }
-        /* A literal goes before a read through a relative index or a patch constant */
+        /* A literal goes before a read through a relative index, a patch constant or a per vertex input */
         BOOL Literal = Swap;
         for (UINT Lane = 0; Literal && Lane < Inst.Width; Lane++)
         {
             const HC_IR_VALUE& Left = Ir.Values[Ir.Resolve(Inst.Args[Lane])];
+            BOOL Late = Left.Index != HC_NONE ||
+                        (Left.Kind == HcValueInput && (Left.Space == HC_SPACE_PATCH || Left.Vertex != HC_NONE));
 
-            if (!Ir.IsConst(Inst.Args[Inst.Width + Lane]) ||
-                !(Left.Index != HC_NONE || (Left.Kind == HcValueInput && Left.Space == HC_SPACE_PATCH)))
-            {
+            if (!Ir.IsConst(Inst.Args[Inst.Width + Lane]) || !Late)
                 Literal = FALSE;
-            }
         }
 
         for (UINT Lane = 0; Swap && !Literal && Lane < Inst.Width; Lane++)
