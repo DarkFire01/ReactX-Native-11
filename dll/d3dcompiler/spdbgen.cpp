@@ -49,6 +49,10 @@ struct HC_PDB_PIECE_RANGE
     UINT RegisterType;
     UINT Register;
     UINT Component;
+    /* Byte offset in the register file; special registers count from negative register numbers */
+    UINT Index;
+    /* Geometry shader inputs also name the vertex */
+    UINT Vertex = HC_NONE;
     UINT Offset;
     UINT Start;
     UINT Length;
@@ -114,6 +118,7 @@ private:
     VOID BuildGlobals(VOID);
     VOID BuildFrames(VOID);
     VOID EmitVariable(_Inout_ HcCvBuffer& Symbols, _In_ const std::string& Name, _In_ UINT Type, _In_ UINT Flags,
+                      _In_ BOOL Aggregate,
                       _In_ const std::vector<HC_PDB_PIECE_RANGE>& Pieces);
     VOID EmitSignatureVariables(_Inout_ HcCvBuffer& Symbols);
     VOID BuildLocals(VOID);
@@ -1078,6 +1083,31 @@ HcPdbLeaves(
     }
 }
 
+/* Compute shader thread ids live in registers the debug information numbers below zero */
+static BOOL
+HcPdbSpecialRegister(
+    _In_ const std::string& Semantic,
+    _Out_ UINT* RegisterType,
+    _Out_ UINT* Index)
+{
+    std::string Name = Semantic;
+
+    for (CHAR& Letter : Name)
+        Letter = (CHAR)toupper((UCHAR)Letter);
+
+    *RegisterType = 0;
+    *Index = 0;
+    if (Name == "SV_DISPATCHTHREADID")
+        *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID, *Index = (UINT)-80;
+    else if (Name == "SV_GROUPID")
+        *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID, *Index = (UINT)-112;
+    else if (Name == "SV_GROUPTHREADID")
+        *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP, *Index = (UINT)-96;
+    else if (Name == "SV_GROUPINDEX")
+        *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED, *Index = (UINT)-128;
+    return *RegisterType != 0;
+}
+
 /* A local or parameter record followed by one range record per component location */
 VOID
 HcPdbBuilder::EmitVariable(
@@ -1085,6 +1115,7 @@ HcPdbBuilder::EmitVariable(
     _In_ const std::string& Name,
     _In_ UINT Type,
     _In_ UINT Flags,
+    _In_ BOOL Aggregate,
     _In_ const std::vector<HC_PDB_PIECE_RANGE>& Pieces)
 {
     UINT Start = Symbols.Size();
@@ -1095,7 +1126,7 @@ HcPdbBuilder::EmitVariable(
     Symbols.Ushort(0);
     Symbols.Ushort(HC_CV_S_LOCAL);
     Symbols.Uint(Type);
-    Symbols.Ushort(Flags);
+    Symbols.Ushort(Aggregate ? Flags | 0x8 : Flags);
     Symbols.String(Name);
     Symbols.Data.resize(Symbols.Data.size() + 30, 0);
     Symbols.PadTo4(FALSE);
@@ -1107,14 +1138,16 @@ HcPdbBuilder::EmitVariable(
         Symbols.Ushort(0);
         Symbols.Ushort(HC_CV_S_DEFRANGE_HLSL);
         Symbols.Ushort(Piece.RegisterType);
-        /* One register index; the spilled member bit is always set */
-        Symbols.Ushort(0x5);
+        /* Register index count; members of vectors and structures are marked spilled */
+        Symbols.Ushort((Piece.Vertex != HC_NONE ? 2 : 1) | (Aggregate ? 0x4 : 0));
         Symbols.Ushort(Piece.Offset);
         Symbols.Ushort(4);
         Symbols.Uint(Piece.Start);
         Symbols.Ushort(1);
         Symbols.Ushort(Piece.Length);
-        Symbols.Uint(Piece.Register * 16 + Piece.Component * 4);
+        Symbols.Uint(Piece.Index);
+        if (Piece.Vertex != HC_NONE)
+            Symbols.Uint(Piece.Vertex);
         Symbols.PutUshort(Start, Symbols.Size() - Start - 2);
     }
 }
@@ -1127,16 +1160,18 @@ HcPdbBuilder::EmitSignatureVariables(
     UINT NextInput = 0;
     UINT NextOutput = 0;
     UINT Length = CodeSize - CodeStart;
-    BOOL Usable = Target.Stage == 'v' || Target.Stage == 'p';
+    BOOL Usable = Target.Stage == 'v' || Target.Stage == 'p' || Target.Stage == 'c' || Target.Stage == 'g';
 
-    auto Place = [&](const HC_TYPE* Type, BOOL Output, std::vector<HC_PDB_PIECE_RANGE>& Pieces) {
+    auto Place = [&](const HC_TYPE* Type, BOOL Output, std::vector<HC_PDB_PIECE_RANGE>& Pieces, UINT Vertex,
+                     UINT Base) {
         std::vector<std::vector<UINT>> Leaves;
         const std::vector<HC_IR_ELEMENT>& Elements = Output ? Ir.Outputs : Ir.Inputs;
         UINT& Next = Output ? NextOutput : NextInput;
 
-        HcPdbLeaves(Type, 0, Leaves);
-        for (const std::vector<UINT>& Leaf : Leaves)
+        HcPdbLeaves(Type, Base, Leaves);
+        for (UINT LeafIndex = 0; LeafIndex < Leaves.size(); LeafIndex++)
         {
+            const std::vector<UINT>& Leaf = Leaves[LeafIndex];
             const HC_IR_ELEMENT* Element;
 
             if (Next >= Elements.size())
@@ -1146,8 +1181,6 @@ HcPdbBuilder::EmitSignatureVariables(
             }
 
             Element = &Elements[Next++];
-            if (Element->Register == HC_NONE || Element->Special)
-                continue;
             for (UINT Index = 0; Index < Leaf.size(); Index++)
             {
                 HC_PDB_PIECE_RANGE Piece;
@@ -1155,6 +1188,19 @@ HcPdbBuilder::EmitSignatureVariables(
                 Piece.RegisterType = Output ? D3D10_SB_OPERAND_TYPE_OUTPUT : D3D10_SB_OPERAND_TYPE_INPUT;
                 Piece.Register = Element->Register;
                 Piece.Component = Element->FirstComponent + Index;
+                Piece.Index = Piece.Register * 16 + Piece.Component * 4;
+                Piece.Vertex = Vertex;
+                if (Element->Special)
+                {
+                    if (!HcPdbSpecialRegister(Element->Name, &Piece.RegisterType, &Piece.Index))
+                        break;
+                    Piece.Register = Piece.RegisterType;
+                    Piece.Index += Index * 4;
+                }
+                else if (Element->Register == HC_NONE)
+                {
+                    break;
+                }
                 Piece.Offset = Leaf[Index];
                 Piece.Start = CodeStart;
                 Piece.Length = Length;
@@ -1171,7 +1217,25 @@ HcPdbBuilder::EmitSignatureVariables(
         std::vector<HC_PDB_PIECE_RANGE> Ignored;
 
         if (Entry->ReturnType->Shape != HcShapeVoid)
-            Place(Entry->ReturnType, TRUE, Ignored);
+            Place(Entry->ReturnType, TRUE, Ignored, HC_NONE, 0);
+    }
+
+    /* Geometry shader output streams come first */
+    for (const HC_VARIABLE* Parameter : Entry->Parameters)
+    {
+        std::vector<HC_PDB_PIECE_RANGE> Pieces(1);
+        HC_OBJECT Object = Parameter->Type->Object;
+
+        if (Parameter->Type->Shape != HcShapeObject || Object < HcObjectPointStream || Object > HcObjectTriangleStream)
+            continue;
+        Pieces[0].RegisterType = D3D11_SB_OPERAND_TYPE_STREAM;
+        Pieces[0].Register = 0;
+        Pieces[0].Component = 0;
+        Pieces[0].Index = Parameter->Semantic.Index;
+        Pieces[0].Offset = 0;
+        Pieces[0].Start = CodeStart;
+        Pieces[0].Length = Length;
+        EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x1, FALSE, Pieces);
     }
 
     for (const HC_VARIABLE* Parameter : Entry->Parameters)
@@ -1181,10 +1245,24 @@ HcPdbBuilder::EmitSignatureVariables(
 
         if (Parameter->Type->Shape == HcShapeObject || (Parameter->Storage & HC_STORE_UNIFORM))
             continue;
-        Place(Parameter->Type, Output, Pieces);
+        if (Target.Stage == 'g' && Parameter->Type->Shape == HcShapeArray && (Parameter->Storage & HC_STORE_PRIMITIVE))
+        {
+            UINT First = NextInput;
+
+            /* Every vertex reads the same elements */
+            for (UINT Vertex = 0; Vertex < Parameter->Type->Count && Usable; Vertex++)
+            {
+                NextInput = First;
+                Place(Parameter->Type->Element, FALSE, Pieces, Vertex, Vertex * HcPdbTightSize(Parameter->Type->Element));
+            }
+        }
+        else
+        {
+            Place(Parameter->Type, Output, Pieces, HC_NONE, 0);
+        }
         if (!Usable)
             return;
-        EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x9, Pieces);
+        EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x1, Parameter->Type->Shape != HcShapeScalar, Pieces);
     }
 
     if (Entry->ReturnType->Shape != HcShapeVoid)
@@ -1192,25 +1270,14 @@ HcPdbBuilder::EmitSignatureVariables(
         std::vector<HC_PDB_PIECE_RANGE> Pieces;
 
         NextOutput = 0;
-        Place(Entry->ReturnType, TRUE, Pieces);
+        Place(Entry->ReturnType, TRUE, Pieces, HC_NONE, 0);
 
-        /* The return value lists its signature elements last to first */
-        {
-            std::vector<HC_PDB_PIECE_RANGE> Reversed;
-
-            for (size_t End = Pieces.size(); End > 0;)
-            {
-                size_t Begin = End - 1;
-
-                while (Begin > 0 && Pieces[Begin - 1].Register == Pieces[End - 1].Register)
-                    Begin--;
-                Reversed.insert(Reversed.end(), Pieces.begin() + Begin, Pieces.begin() + End);
-                End = Begin;
-            }
-            Pieces.swap(Reversed);
-        }
+        /* The return value lists its output registers last to first */
+        std::stable_sort(Pieces.begin(), Pieces.end(), [](const HC_PDB_PIECE_RANGE& Left, const HC_PDB_PIECE_RANGE& Right) {
+            return Left.Register > Right.Register;
+        });
         EmitVariable(Symbols, "<" + Entry->Name + " return value>", Modified(TypeOf(Entry->ReturnType), HC_CV_MOD_CONST),
-                     0x88, Pieces);
+                     0x80, Entry->ReturnType->Shape != HcShapeScalar, Pieces);
     }
 }
 
@@ -1320,6 +1387,7 @@ HcPdbBuilder::BuildLocals(VOID)
             Piece.RegisterType = D3D10_SB_OPERAND_TYPE_TEMP;
             Piece.Register = Out.TempOf[Value].first;
             Piece.Component = Out.TempOf[Value].second;
+            Piece.Index = Piece.Register * 16 + Piece.Component * 4;
             Piece.Offset = HcPdbTightOffset(Type, Component);
             Piece.Start = Defined[Value];
             Piece.Length = LastRead[Value] - Defined[Value];
@@ -1364,12 +1432,14 @@ HcPdbBuilder::EmitLocals(
         {
             BOOL Parameter = Local.Variable->Kind == HcVarParameter;
 
-            EmitVariable(Symbols, Local.Variable->Name, TypeOf(Local.Variable->Type), Parameter ? 0x9 : 0x8, Local.Pieces);
+            EmitVariable(Symbols, Local.Variable->Name, TypeOf(Local.Variable->Type), Parameter ? 0x1 : 0,
+                         Local.Variable->Type->Shape != HcShapeScalar, Local.Pieces);
         }
         else
         {
             EmitVariable(Symbols, "<" + Local.ReturnOf->Name + " return value>",
-                         Modified(TypeOf(Local.ReturnOf->ReturnType), HC_CV_MOD_CONST), 0x88, Local.Pieces);
+                         Modified(TypeOf(Local.ReturnOf->ReturnType), HC_CV_MOD_CONST), 0x80,
+                         Local.ReturnOf->ReturnType->Shape != HcShapeScalar, Local.Pieces);
         }
     }
 }
