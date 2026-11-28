@@ -103,6 +103,7 @@ private:
     /* Environment */
     HC_VALUES& Storage(_In_ HC_VARIABLE* Variable);
     HC_VALUES Zeroes(_In_ const HC_TYPE* Type);
+    HC_VALUES Undefined(_In_ const HC_TYPE* Type);
     VOID Merge(_In_ UINT Node, _In_ UINT Condition, _In_ HC_STATE& Then, _In_ HC_STATE& Else, _In_ BOOL Flat);
 
     /* Expressions */
@@ -191,6 +192,8 @@ private:
     std::map<std::pair<UINT, UINT>, UINT> BufferValues;
     std::map<std::pair<UINT, UINT>, UINT> ElementResources;
     HC_LOCATION CallLocation;
+    UINT UndefinedValue = HC_NONE;
+    BOOL Uninitialized = FALSE;
     /* Elements go to the patch constant signature and inputs come from this space */
     BOOL ToPatch = FALSE;
     UINT ValueSpace = HC_SPACE_INPUT;
@@ -961,6 +964,16 @@ HcLowerer::Zeroes(
     _In_ const HC_TYPE* Type)
 {
     return HC_VALUES(HcComponentCount(Type), Ir.Constant(0));
+}
+
+/* Components nothing wrote; they read as zero but outputs left like this are not written */
+HC_VALUES
+HcLowerer::Undefined(
+    _In_ const HC_TYPE* Type)
+{
+    if (UndefinedValue == HC_NONE)
+        UndefinedValue = Ir.NewValue(HcValueUndef);
+    return HC_VALUES(HcComponentCount(Type), UndefinedValue);
 }
 
 HC_VALUES&
@@ -2003,8 +2016,15 @@ HcLowerer::Expr(
                     return HC_VALUES(Base.begin() + Element * Count, Base.begin() + (Element + 1) * Count);
                 }
 
-                Values.assign(Base.begin(), Base.begin() + Count);
-                for (UINT Element = 1; Element < Limit; Element++)
+                /* Constant arrays read out of range give zero, like the immediate constant buffer */
+                BOOL Constant = Root != nullptr && ((HC_VARIABLE*)Root)->HasConstant;
+                UINT First = Constant ? 0 : 1;
+
+                if (Constant)
+                    Values.assign(Count, Ir.Constant(0));
+                else
+                    Values.assign(Base.begin(), Base.begin() + Count);
+                for (UINT Element = First; Element < Limit; Element++)
                 {
                     UINT Match = Op2(HcIrIEq, Index[0], Ir.Constant(Element));
                     HC_VALUES Candidate(Base.begin() + Element * Count, Base.begin() + (Element + 1) * Count);
@@ -2299,7 +2319,7 @@ HcLowerer::Inline(
         }
         else
         {
-            Inputs.push_back(Zeroes(Parameter->Type));
+            Inputs.push_back(Undefined(Parameter->Type));
         }
     }
 
@@ -3850,7 +3870,7 @@ HcLowerer::Statement(
                 if (Variable->Init != nullptr)
                     State.Env[Variable] = Expr(Variable->Init);
                 else
-                    State.Env[Variable] = Zeroes(Variable->Type);
+                    State.Env[Variable] = Undefined(Variable->Type);
             }
             return;
 
@@ -4249,6 +4269,10 @@ HcLowerer::TryUnroll(
     Loops.pop_back();
     if (!Context.Failed)
     {
+        if (Trips == 1 && !(Stmt->Attributes & HC_ATTR_UNROLL) && Stmt->Kind != HcStmtDo)
+        {
+            Diag.Warning(&Stmt->HeaderLocation, 3557, "loop only executes for %u iteration(s), forcing loop to unroll", Trips);
+        }
         State.Reachable = TRUE;
         return TRUE;
     }
@@ -5251,7 +5275,7 @@ HcLowerer::Run(
         }
         else
         {
-            State.Env[Parameter] = Zeroes(Parameter->Type);
+            State.Env[Parameter] = Undefined(Parameter->Type);
         }
     }
 
@@ -5294,7 +5318,10 @@ HcLowerer::Run(
             Write.Element = OutputSlots[Slot].first;
             Write.Component = OutputSlots[Slot].second;
             Write.Value = Ir.Resolve(Result[Slot - First]);
-            Ir.Writes.push_back(Write);
+            if (Write.Value == UndefinedValue)
+                Uninitialized = TRUE;
+            else
+                Ir.Writes.push_back(Write);
         }
     }
 
@@ -5324,8 +5351,22 @@ HcLowerer::Run(
             Write.Element = OutputSlots[Slot].first;
             Write.Component = OutputSlots[Slot].second;
             Write.Value = Ir.Resolve(Values[Slot - First]);
-            Ir.Writes.push_back(Write);
+            if (Write.Value == UndefinedValue)
+                Uninitialized = TRUE;
+            else
+                Ir.Writes.push_back(Write);
         }
+    }
+
+    /* Output components nothing wrote stay unwritten */
+    if (Uninitialized)
+    {
+        HC_LOCATION Where = Entry->NameLocation;
+
+        Where.Column = Where.EndColumn;
+        Where.EndLine = Entry->Semantic.Text.empty() ? Entry->CloseLocation.EndLine : Entry->Semantic.Location.EndLine;
+        Where.EndColumn = Entry->Semantic.Text.empty() ? Entry->CloseLocation.EndColumn : Entry->Semantic.Location.EndColumn;
+        Diag.Warning(&Where, 3578, "Output value '%s' is not completely initialized", Entry->Name.c_str());
     }
 
     if (Model.Stage == 'h' && !Failed)
@@ -5527,7 +5568,8 @@ HcLowerer::LowerPatchFunction(
             Write.Element = OutputSlots[Slot].first;
             Write.Component = OutputSlots[Slot].second;
             Write.Value = Ir.Resolve(Result[Slot - First]);
-            Ir.PatchWrites.push_back(Write);
+            if (Write.Value != UndefinedValue)
+                Ir.PatchWrites.push_back(Write);
         }
     }
 }

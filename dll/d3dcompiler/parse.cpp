@@ -1897,6 +1897,7 @@ HcParser::ParseStatement(VOID)
         }
         if (!ExpectPunct(")"))
             return nullptr;
+        Statement->HeaderLocation = SpanFrom(Start);
 
         LoopDepth++;
         Statement->Body = ParseStatement();
@@ -1919,6 +1920,7 @@ HcParser::ParseStatement(VOID)
         if (Statement->Condition == nullptr || !ExpectPunct(")"))
             return nullptr;
         Statement->Condition = ToCondition(Statement->Condition);
+        Statement->HeaderLocation = SpanFrom(Start);
         LoopDepth++;
         Statement->Body = ParseStatement();
         LoopDepth--;

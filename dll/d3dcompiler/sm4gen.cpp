@@ -3235,8 +3235,12 @@ HcCodegen::EmitDeclarations(VOID)
     auto EmitOutputs = [&]() {
         /* Outputs */
         std::vector<HC_IR_ELEMENT*> Outputs;
+        /* Outputs nothing writes are not declared */
         for (HC_IR_ELEMENT& Element : *OutList)
-            Outputs.push_back(&Element);
+        {
+            if (Element.UsedMask != 0)
+                Outputs.push_back(&Element);
+        }
         std::stable_sort(Outputs.begin(), Outputs.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
             if (Left->Register != Right->Register)
                 return Left->Register < Right->Register;

@@ -349,6 +349,8 @@ struct HC_STMT
 {
     HC_STMT_KIND Kind = HcStmtEmpty;
     HC_LOCATION Location;
+    /* Loops: from the keyword to the parenthesis that closes the header */
+    HC_LOCATION HeaderLocation;
     UINT Attributes = 0;
     UINT UnrollCount = 0;
     HC_EXPR* Expr = nullptr;
