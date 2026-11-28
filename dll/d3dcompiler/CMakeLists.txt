@@ -16,6 +16,7 @@ nt_add_usermode_dll(d3dcompiler_47
         lexer.cpp
         parts.cpp
         preproc.cpp
+        preprocess.cpp
         rdef.cpp
         reflect.cpp
         sm4decode.cpp

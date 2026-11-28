@@ -81,21 +81,6 @@ D3DCompileFromFile(
 extern "C"
 HRESULT
 WINAPI
-D3DPreprocess(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_opt_ LPCSTR pSourceName,
-    _In_opt_ const D3D_SHADER_MACRO* pDefines,
-    _In_opt_ ID3DInclude* pInclude,
-    _Out_ ID3DBlob** ppCodeText,
-    _Out_opt_ ID3DBlob** ppErrorMsgs)
-{
-    return HcClearOutputs(ppCodeText, ppErrorMsgs);
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DAssemble(
     _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
     _In_ SIZE_T SrcDataSize,
