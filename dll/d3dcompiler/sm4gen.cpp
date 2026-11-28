@@ -1730,7 +1730,7 @@ HcCodegen::LinearizeNodes(
             {
                 /* The bodies are laid out one after the other so registers live across the call stay put */
                 UINT Index = Node.Condition != HC_NONE ? Ir.Resolve(Node.Condition) : HC_NONE;
-                UINT First = Ir.Interfaces[Node.Inst].Sites[Node.Edge];
+                UINT FirstSite = Ir.Interfaces[Node.Inst].Sites[Node.Edge];
                 UINT CallId = NodeId;
 
                 if (Index != HC_NONE && Ir.Values[Index].Kind != HcValueInst && Ir.Values[Index].Kind != HcValuePhi)
@@ -1757,7 +1757,7 @@ HcCodegen::LinearizeNodes(
                     HC_VINST Mark;
 
                     Mark.Kind = HcVBody;
-                    Mark.Inst = First + Class;
+                    Mark.Inst = FirstSite + Class;
                     Code.push_back(Mark);
                     Linearize(Ir.Nodes[CallId].Bodies[Class]);
                     EmitPhiMoves(Ir.Nodes[CallId].Phis, Class);
