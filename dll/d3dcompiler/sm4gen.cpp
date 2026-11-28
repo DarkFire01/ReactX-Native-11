@@ -279,6 +279,14 @@ HcOpcodeOf(
             return D3D11_SB_OPCODE_FIRSTBIT_LO;
         case HcIrBfRev:
             return D3D11_SB_OPCODE_BFREV;
+        case HcIrBfi:
+            return D3D11_SB_OPCODE_BFI;
+        case HcIrUbfe:
+            return D3D11_SB_OPCODE_UBFE;
+        case HcIrIbfe:
+            return D3D11_SB_OPCODE_IBFE;
+        case HcIrMsad:
+            return D3D11_1_SB_OPCODE_MSAD;
         case HcIrMovc:
             return D3D10_SB_OPCODE_MOVC;
         default:
@@ -2419,6 +2427,7 @@ HcCodegen::EmitOp(
         case HcIrSampleC:
         case HcIrSampleCLz:
         case HcIrGather4:
+        case HcIrGather4C:
         case HcIrLod:
         {
             static const UINT Opcodes[] = {
@@ -2431,6 +2440,8 @@ HcCodegen::EmitOp(
                 return;
             if (Inst.Op == HcIrGather4)
                 Code2 = D3D10_1_SB_OPCODE_GATHER4;
+            else if (Inst.Op == HcIrGather4C)
+                Code2 = D3D11_SB_OPCODE_GATHER4_C;
             else if (Inst.Op == HcIrLod)
                 Code2 = D3D10_1_SB_OPCODE_LOD;
             else
@@ -2441,14 +2452,12 @@ HcCodegen::EmitOp(
             DestRegister(DestLoc, Mask);
             Address(0);
             ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
-            if (Inst.Op == HcIrGather4)
+            if (Inst.Op == HcIrGather4 || Inst.Op == HcIrGather4C)
             {
-                static const UCHAR Red[4] = { 0, 0, 0, 0 };
-
                 Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_SAMPLER, D3D10_SB_OPERAND_INDEX_1D) |
                                       ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                                       ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
-                                      ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Red[0]));
+                                      ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Inst.Aux & 3));
                 Instruction.push_back(ResourceSlot(Sampler));
             }
             else
@@ -2930,8 +2939,21 @@ HcCodegen::EmitGlobalDeclarations(VOID)
 
     if (Sm5)
     {
+        UINT Flags = D3D10_SB_GLOBAL_FLAG_REFACTORING_ALLOWED;
+
+        if (EntryPoint->Attributes.EarlyDepthStencil)
+            Flags |= D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL;
+        for (const HC_IR_INST& Inst : Ir.Insts)
+        {
+            if (!Inst.Dead && Inst.Op == HcIrMsad)
+            {
+                Flags |= D3D11_1_SB_GLOBAL_FLAG_ENABLE_SHADER_EXTENSIONS;
+                Out.Requires |= D3D_SHADER_REQUIRES_11_1_SHADER_EXTENSIONS;
+            }
+        }
+
         Begin(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS);
-        Instruction.back() |= ENCODE_D3D10_SB_GLOBAL_FLAGS(D3D10_SB_GLOBAL_FLAG_REFACTORING_ALLOWED);
+        Instruction.back() |= ENCODE_D3D10_SB_GLOBAL_FLAGS(Flags);
         End();
     }
 

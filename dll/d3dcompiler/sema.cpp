@@ -1049,7 +1049,8 @@ HcParser::MakeCall(
         if (Found)
             return Expr;
 
-        Diag.Error(&Location, 3004, "undeclared identifier '%s'", Name.c_str());
+        if (Undeclared++ == 0)
+            Diag.Error(&Location, 3004, "undeclared identifier '%s'", Name.c_str());
         return MakeError(Location);
     }
 

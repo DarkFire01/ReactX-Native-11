@@ -1721,8 +1721,16 @@ HcParser::ParseBlock(VOID)
         if (Statement == nullptr)
             break;
         Block->List.push_back(Statement);
+        if (Undeclared != 0)
+        {
+            Fatal = TRUE;
+            break;
+        }
     }
     PopScope();
+
+    if (Fatal)
+        return nullptr;
 
     if (!ExpectPunct("}"))
         return nullptr;
@@ -2568,7 +2576,8 @@ HcParser::ParsePrimary(VOID)
     {
         HC_EXPR* Missing;
 
-        Diag.Error(&Token.Location, 3004, "undeclared identifier '%s'", Token.Text.c_str());
+        if (Undeclared++ == 0)
+            Diag.Error(&Token.Location, 3004, "undeclared identifier '%s'", Token.Text.c_str());
         Missing = MakeError(Token.Location);
         Missing->Undeclared = TRUE;
         return Missing;

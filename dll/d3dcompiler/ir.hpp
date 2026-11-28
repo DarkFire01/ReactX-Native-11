@@ -82,6 +82,10 @@ enum HC_IR_OP
     HcIrFirstBitShi,
     HcIrFirstBitLo,
     HcIrBfRev,
+    HcIrBfi,
+    HcIrUbfe,
+    HcIrIbfe,
+    HcIrMsad,
     HcIrMovc,
     HcIrLaneOpLast = HcIrMovc,
     /* Reductions: one result from vector operands */

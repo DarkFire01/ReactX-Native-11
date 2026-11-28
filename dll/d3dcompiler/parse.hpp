@@ -152,6 +152,8 @@ public:
     HC_TOKEN EndToken;
     HC_LOCATION LastEnd;
     BOOL Fatal = FALSE;
+    /* Undeclared identifiers end the compile once their statement is done, like the reference */
+    UINT Undeclared = 0;
     BOOL EndSeen = FALSE;
     UINT PackMatrix = HC_PACK_MATRIX_DEFAULT;
     BOOL LocalSeen = FALSE;

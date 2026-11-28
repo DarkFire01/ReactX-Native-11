@@ -619,6 +619,8 @@ HcMadFactors(
 
     if (Source->Dead || (Source->Flags & HC_INST_PRECISE))
         return FALSE;
+    if (Source->Op != (Integer ? HcIrIMul : HcIrMul) && Source->Op != (Integer ? HcIrIAdd : HcIrAdd))
+        return FALSE;
 
     UINT First = Ir.Resolve(Source->Args[Lane]);
     UINT Second = Ir.Resolve(Source->Args[Source->Width + Lane]);

@@ -39,6 +39,7 @@ enum HC_SIG
     HcSigLit,
     HcSigDst,
     HcSigColor,
+    HcSigMsad,
     HcSigBarrier,
     HcSigInterlocked,
     HcSigInterlockedCompare,
@@ -111,6 +112,7 @@ static const HC_INTRINSIC_ENTRY HcIntrinsics[] = {
     { "max", HcIntrinsicMax, HcSigNumericBinary, 2, 2 },
     { "min", HcIntrinsicMin, HcSigNumericBinary, 2, 2 },
     { "modf", HcIntrinsicModf, HcSigModf, 2, 2 },
+    { "msad4", HcIntrinsicMsad4, HcSigMsad, 3, 3 },
     { "mul", HcIntrinsicMul, HcSigMul, 2, 2 },
     { "normalize", HcIntrinsicNormalize, HcSigNormalize, 1, 1 },
     { "pow", HcIntrinsicPow, HcSigFloatBinary, 2, 2 },
@@ -593,6 +595,13 @@ HcParser::MakeIntrinsic(
         case HcSigColor:
             Expr = HcNewIntrinsic(*this, Entry->Id, Program.Vector(HcBaseInt, 4), Location);
             Expr->Args.push_back(Convert(Args[0], Program.Vector(HcBaseFloat, 4), HcConvertImplicit, Location, Text));
+            return Expr;
+
+        case HcSigMsad:
+            Expr = HcNewIntrinsic(*this, Entry->Id, Program.Vector(HcBaseUint, 4), Location);
+            Expr->Args.push_back(Convert(Args[0], Program.Vector(HcBaseUint, 1), HcConvertImplicit, Location, Text));
+            Expr->Args.push_back(Convert(Args[1], Program.Vector(HcBaseUint, 2), HcConvertImplicit, Location, Text));
+            Expr->Args.push_back(Convert(Args[2], Program.Vector(HcBaseUint, 4), HcConvertImplicit, Location, Text));
             return Expr;
 
         case HcSigBarrier:

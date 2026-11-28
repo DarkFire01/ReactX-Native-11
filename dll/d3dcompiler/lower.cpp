@@ -818,8 +818,8 @@ HcLowerer::OrderedLaneOp(
 
         for (UINT Lane = 0; Lane < Count; Lane++)
         {
-            UINT Args[3];
-            UINT Bits[3];
+            UINT Args[4];
+            UINT Bits[4];
             BOOL Constant = TRUE;
             UINT Folded;
 
@@ -3019,6 +3019,32 @@ HcLowerer::Intrinsic(
             return Args[0];
         case HcIntrinsicCountBits:
             return Lanes(HcIrCountBits, Args[0]);
+        case HcIntrinsicMsad4:
+        {
+            /* Source bytes shifted by 0 to 3 places: (lo >> 8n) | (hi << (32 - 8n)) through bfi */
+            UINT Low = Args[1][0];
+            UINT High = Args[1][1];
+            HC_VALUES Shifted;
+
+            Shifted.push_back(Low);
+            for (UINT Step = 1; Step < 4; Step++)
+            {
+                HC_VALUES Down = Lanes(HcIrUShr, HC_VALUES{ Low }, HC_VALUES{ Ir.Constant(8 * Step) });
+                HC_VALUES Width{ Ir.Constant(8 * Step) };
+                HC_VALUES Offset{ Ir.Constant(32 - 8 * Step) };
+                std::vector<const HC_VALUES*> Operands;
+                HC_VALUES Insert{ High };
+
+                Operands = { &Width, &Offset, &Insert, &Down };
+                Shifted.push_back(LaneOp(HcIrBfi, Operands)[0]);
+            }
+            {
+                HC_VALUES Reference{ Args[0][0] };
+                std::vector<const HC_VALUES*> Operands = { &Reference, &Shifted, &Args[2] };
+
+                return LaneOp(HcIrMsad, Operands);
+            }
+        }
         case HcIntrinsicFirstBitHigh:
         {
             /* The instruction counts from the top bit; HLSL counts from bit 0 and returns -1 for none */
@@ -3257,12 +3283,14 @@ HcLowerer::Method(
         }
     };
 
+    UINT FinishAux = 0;
     auto Finish = [&](HC_IR_OP Op, UINT Width) -> HC_VALUES {
         HC_IR_INST Inst;
         UINT Inst2;
         HC_VALUES Out;
 
         Inst.Op = Op;
+        Inst.Aux = FinishAux;
         Inst.Width = Width;
         Inst.Resource = Resource;
         Inst.Sampler = Sampler;
@@ -3323,8 +3351,22 @@ HcLowerer::Method(
             return Results;
         case HcMethodGather:
         case HcMethodGatherRed:
+        case HcMethodGatherGreen:
+        case HcMethodGatherBlue:
+        case HcMethodGatherAlpha:
+            /* The channel gather reads ends up as the sampler operand's component */
+            FinishAux = Node->Intrinsic == HcMethodGather ? 0 : Node->Intrinsic - HcMethodGatherRed;
             TakeOffset(1);
             Results = Finish(HcIrGather4, 4);
+            return Results;
+        case HcMethodGatherCmp:
+        case HcMethodGatherCmpRed:
+        case HcMethodGatherCmpGreen:
+        case HcMethodGatherCmpBlue:
+        case HcMethodGatherCmpAlpha:
+            FinishAux = Node->Intrinsic == HcMethodGatherCmp ? 0 : Node->Intrinsic - HcMethodGatherCmpRed;
+            TakeOffset(2);
+            Results = Finish(HcIrGather4C, 4);
             return Results;
         case HcMethodCalculateLevelOfDetail:
         case HcMethodCalculateLevelOfDetailUnclamped:
@@ -3520,10 +3562,11 @@ HcLowerer::Method(
                 return HC_VALUES();
             }
 
+            /* resinfo returns uints when the first output is an integer; CSE keys on that */
             Args.clear();
             Args.push_back(HC_VALUES{ Mip });
+            FinishAux = Outputs.empty() || HcIsFloatBase(Outputs[0]->Type->Base) ? 0 : 1;
             Info4 = Finish(HcIrResInfo, 4);
-            Ir.Insts.back().Aux = 0;
             for (size_t Index = 0; Index < Outputs.size(); Index++)
             {
                 /* Width, height, depth or slices, then the mip count in .w */
@@ -3534,10 +3577,6 @@ HcLowerer::Method(
                 if (Index + 1 == Outputs.size() && Index >= Dimensions)
                     Lane = 3;
                 Value.push_back(Info4[Lane]);
-                if (HcIsFloatBase(Outputs[Index]->Type->Base))
-                    Ir.Insts[Ir.Values[Info4[0]].Inst].Aux = 0;
-                else
-                    Ir.Insts[Ir.Values[Info4[0]].Inst].Aux = 1;
                 Store(Outputs[Index], Value);
             }
             return HC_VALUES();

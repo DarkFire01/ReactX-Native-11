@@ -561,6 +561,7 @@ enum HC_INTRINSIC
     HcIntrinsicExp2,
     HcIntrinsicF16ToF32,
     HcIntrinsicF32ToF16,
+    HcIntrinsicMsad4,
     HcIntrinsicFaceForward,
     HcIntrinsicFirstBitHigh,
     HcIntrinsicFirstBitLow,
