@@ -305,6 +305,8 @@ struct HC_EXPR
     /* Constants, one entry per flattened component */
     std::vector<HC_SCALAR> Value;
     BOOL LValue = FALSE;
+    /* An identifier that did not resolve, which leaves a return without a value */
+    BOOL Undeclared = FALSE;
 };
 
 enum HC_STMT_KIND
@@ -386,6 +388,8 @@ struct HC_FUNCTION
     HC_STMT* Body = nullptr;
     HC_LOCATION Location;
     HC_LOCATION NameLocation;
+    /* Where the parameter list closes, messages about the signature end there */
+    HC_LOCATION CloseLocation;
     HC_FUNCTION_ATTRIBUTES Attributes;
     HC_FUNCTION* Definition = nullptr;
     BOOL Defined = FALSE;

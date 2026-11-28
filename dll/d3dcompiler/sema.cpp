@@ -61,6 +61,15 @@ HcParser::MakeError(
     return Expr;
 }
 
+/* Errors after which the expression has no value at all, like the reference reports them */
+static HC_EXPR*
+HcMissing(
+    _In_ HC_EXPR* Expr)
+{
+    Expr->Undeclared = TRUE;
+    return Expr;
+}
+
 HC_EXPR*
 HcParser::MakeConstant(
     _In_ const HC_TYPE* Type,
@@ -455,7 +464,7 @@ HcParser::MakeBinary(
         if (HcIsFloatBase(Common->Base))
         {
             Diag.Error(&Location, 3082, "int or unsigned int type required");
-            return MakeError(Location);
+            return HcMissing(MakeError(Location));
         }
         if (Common->Base == HcBaseBool)
         {
@@ -508,9 +517,14 @@ HcParser::CheckLValue(
     {
         HC_VARIABLE* Variable = Root->Variable;
 
-        if ((Variable->Storage & HC_STORE_CONST) || (Variable->Storage & HC_STORE_UNIFORM) ||
-            (Variable->Kind == HcVarGlobal && !(Variable->Storage & (HC_STORE_STATIC | HC_STORE_GROUPSHARED)) &&
-             Variable->Type->Shape != HcShapeObject))
+        if (Variable->Kind == HcVarGlobal && !(Variable->Storage & (HC_STORE_STATIC | HC_STORE_GROUPSHARED | HC_STORE_CONST)) &&
+            Variable->Type->Shape != HcShapeObject)
+        {
+            Diag.Error(&Location, 3025, "global variables are implicitly constant, enable compatibility mode to allow modification");
+            return FALSE;
+        }
+
+        if ((Variable->Storage & HC_STORE_CONST) || (Variable->Storage & HC_STORE_UNIFORM))
         {
             Diag.Error(&Location, 3025, "l-value specifies const object");
             return FALSE;
@@ -578,7 +592,7 @@ HcParser::MakeUnary(
             if (HcIsFloatBase(Type->Base))
             {
                 Diag.Error(&Location, 3082, "int or unsigned int type required");
-                return MakeError(Location);
+                return HcMissing(MakeError(Location));
             }
             if (Type->Base == HcBaseBool)
             {
@@ -671,7 +685,7 @@ HcParser::MakeCast(
     {
         Diag.Error(&Location, 3017, "cannot convert from '%s' to '%s'", HcConstName(Value).c_str(),
                    HcTypeName(Type).c_str());
-        return MakeError(Location);
+        return HcMissing(MakeError(Location));
     }
 
     HC_EXPR* Cast = Program.NewExpr(HcExprCast, Location);
@@ -810,7 +824,7 @@ HcParser::MakeMember(
         }
 
         Diag.Error(&Location, 3018, "invalid subscript '%s'", Name.c_str());
-        return MakeError(Location);
+        return HcMissing(MakeError(Location));
     }
 
     if (Type->Shape == HcShapeScalar || Type->Shape == HcShapeVector)
@@ -823,7 +837,7 @@ HcParser::MakeMember(
         if (Name.empty() || Name.size() > 4)
         {
             Diag.Error(&Location, 3018, "invalid subscript '%s'", Name.c_str());
-            return MakeError(Location);
+            return HcMissing(MakeError(Location));
         }
 
         for (size_t Index = 0; Index < Name.size(); Index++)
@@ -834,7 +848,7 @@ HcParser::MakeMember(
             if (Component < 0 || (UINT)Component >= Columns || (Index > 0 && ThisColor != Color))
             {
                 Diag.Error(&Location, 3018, "invalid subscript '%s'", Name.c_str());
-                return MakeError(Location);
+                return HcMissing(MakeError(Location));
             }
 
             Color = ThisColor;
@@ -901,7 +915,7 @@ HcParser::MakeMember(
         if (Position != Name.size() || Expr->ComponentCount == 0)
         {
             Diag.Error(&Location, 3018, "invalid subscript '%s'", Name.c_str());
-            return MakeError(Location);
+            return HcMissing(MakeError(Location));
         }
 
         Expr->Type = Expr->ComponentCount == 1 ? Program.Scalar(Type->Base)
@@ -1029,7 +1043,7 @@ HcParser::MakeCall(
         if (Found)
             return Expr;
 
-        Diag.Error(&NameLocation, 3004, "undeclared identifier '%s'", Name.c_str());
+        Diag.Error(&Location, 3004, "undeclared identifier '%s'", Name.c_str());
         return MakeError(Location);
     }
 

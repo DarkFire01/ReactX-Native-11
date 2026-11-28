@@ -1511,6 +1511,7 @@ HcParser::ParseFunction(
         return;
     }
 
+    Function->CloseLocation = LastEnd;
     ParseSemanticsAndRegisters(&Function->Semantic, &Ignored);
 
     for (const HC_ATTRIBUTE& Attribute : Attributes)
@@ -1619,6 +1620,7 @@ HcParser::ParseFunction(
             }
             Previous->NameLocation = NameLocation;
             Previous->Location = Function->Location;
+            Previous->CloseLocation = Function->CloseLocation;
         }
 
         CurrentFunction = Target;
@@ -2070,7 +2072,12 @@ HcParser::ParseStatement(VOID)
         {
             const HC_TYPE* Return = CurrentFunction->ReturnType;
 
-            if (Statement->Expr != nullptr && Return->Shape == HcShapeVoid)
+            /* A value that failed to type check leaves the function without one */
+            if (Statement->Expr != nullptr && Statement->Expr->Undeclared && Return->Shape != HcShapeVoid)
+            {
+                Diag.Error(&Statement->Location, 3080, "'%s': function must return a value", CurrentFunction->Name.c_str());
+            }
+            else if (Statement->Expr != nullptr && Return->Shape == HcShapeVoid)
             {
                 if (Statement->Expr->Type->Shape != HcShapeVoid)
                     Diag.Error(&Statement->Location, 3079, "'%s': void functions cannot return a value",
@@ -2557,8 +2564,12 @@ HcParser::ParsePrimary(VOID)
     Symbol = Lookup(Token.Text);
     if (Symbol == nullptr || Symbol->Variable == nullptr)
     {
+        HC_EXPR* Missing;
+
         Diag.Error(&Token.Location, 3004, "undeclared identifier '%s'", Token.Text.c_str());
-        return MakeError(Token.Location);
+        Missing = MakeError(Token.Location);
+        Missing->Undeclared = TRUE;
+        return Missing;
     }
 
     return MakeVariable(Symbol->Variable, Token.Location);

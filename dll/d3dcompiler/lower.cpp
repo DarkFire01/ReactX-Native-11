@@ -189,6 +189,8 @@ private:
     std::vector<HC_FUNCTION*> CallStack;
     std::set<std::pair<UINT, UINT>> PowWarnings;
     std::map<std::pair<UINT, UINT>, UINT> BufferValues;
+    std::map<std::pair<UINT, UINT>, UINT> ElementResources;
+    HC_LOCATION CallLocation;
     /* Elements go to the patch constant signature and inputs come from this space */
     BOOL ToPatch = FALSE;
     UINT ValueSpace = HC_SPACE_INPUT;
@@ -1266,6 +1268,28 @@ HcLowerer::ResourceIndex(
 
     if (Element != nullptr)
         *Element = Ir.Values[Value].Offset;
+
+    /* Elements picked with a constant index are bindings of their own */
+    if (Ir.Values[Value].Element != 0 && Ir.Values[Value].Bits < Ir.Resources.size() &&
+        Ir.Resources[Ir.Values[Value].Bits].Count > 1)
+    {
+        UINT Whole = Ir.Values[Value].Bits;
+        UINT Item = Ir.Values[Value].Offset;
+        auto Found = ElementResources.find(std::make_pair(Whole, Item));
+        HC_IR_RESOURCE Copy;
+
+        if (Found != ElementResources.end())
+            return Found->second;
+
+        Copy = Ir.Resources[Whole];
+        Copy.Count = 1;
+        Copy.ArrayElement = Item;
+        Copy.Name = Copy.Name + HcFormat("[%u]", Item);
+        Copy.Used = FALSE;
+        Ir.Resources.push_back(Copy);
+        ElementResources[std::make_pair(Whole, Item)] = (UINT)Ir.Resources.size() - 1;
+        return (UINT)Ir.Resources.size() - 1;
+    }
     return Ir.Values[Value].Bits;
 }
 
@@ -1931,6 +1955,7 @@ HcLowerer::Expr(
 
                 Ir.Values[Value].Bits = Ir.Values[Ir.Resolve(Handle[0])].Bits;
                 Ir.Values[Value].Offset = Ir.IsConst(Index[0]) ? Ir.ConstBits(Index[0]) : 0;
+                Ir.Values[Value].Element = Ir.IsConst(Index[0]) ? 1 : 0;
                 return HC_VALUES{ Value };
             }
 
@@ -2207,6 +2232,7 @@ HC_VALUES
 HcLowerer::Call(
     _In_ HC_EXPR* Node)
 {
+    CallLocation = Node->Location;
     return Inline(Node->Function, Node->Args);
 }
 
@@ -2223,7 +2249,7 @@ HcLowerer::Inline(
 
     if (Function->Body == nullptr)
     {
-        Diag.Error(&Function->NameLocation, 3501, "'%s': function is declared but not defined", Function->Name.c_str());
+        Diag.Error(&CallLocation, 3510, "function '%s' missing implementation", Function->Name.c_str());
         Failed = TRUE;
         return Zeroes(Function->ReturnType);
     }
@@ -2232,7 +2258,13 @@ HcLowerer::Inline(
     {
         if (Active == Function)
         {
-            Diag.Error(&Function->NameLocation, 3500, "'%s': recursive functions are not allowed", Function->Name.c_str());
+            HC_LOCATION Where = Function->NameLocation;
+
+            Where.EndLine = Function->CloseLocation.EndLine;
+            Where.EndColumn = Function->CloseLocation.EndColumn;
+            Diag.Error(&Where, 3500, "'%s': recursive functions not allowed in %cs_%u_%u", Function->Name.c_str(), Model.Stage,
+                       Model.Major, Model.Minor);
+            Ir.Failure = E_NOTIMPL;
             Failed = TRUE;
             return Zeroes(Function->ReturnType);
         }
@@ -4215,6 +4247,13 @@ HcLowerer::TryUnroll(
         else
             ++Entry;
     }
+    for (auto Entry = ElementResources.begin(); Entry != ElementResources.end();)
+    {
+        if (Entry->second >= ResourceMark)
+            Entry = ElementResources.erase(Entry);
+        else
+            ++Entry;
+    }
     for (auto Entry = Ir.ConstantMap.begin(); Entry != Ir.ConstantMap.end();)
     {
         if (Entry->second >= ValueMark)
@@ -5217,6 +5256,10 @@ HcLowerer::Run(
         {
             HC_LOCATION Where = Entry->NameLocation;
 
+            /* The reference reports this from the end of the name to the closing parenthesis */
+            Where.Column = Where.EndColumn;
+            Where.EndLine = Entry->CloseLocation.EndLine;
+            Where.EndColumn = Entry->CloseLocation.EndColumn;
             Diag.Error(&Where, 3503, "'%s': function return value missing semantics", Entry->Name.c_str());
             return FALSE;
         }

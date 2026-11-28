@@ -286,6 +286,8 @@ struct HC_IR_RESOURCE
     BOOL GloballyCoherent = FALSE;
     /* Thread group shared memory, declared as g# instead of a binding */
     BOOL Shared = FALSE;
+    /* One element of a resource array that was indexed with a constant */
+    UINT ArrayElement = HC_NONE;
     HC_OBJECT Object = HcObjectNone;
     const HC_TYPE* Inner = nullptr;
 };
@@ -362,6 +364,8 @@ public:
     UINT MaxVertices = 0;
 
     std::unordered_map<UINT, UINT> ConstantMap;
+    /* What a failed compile returns; recursion reports E_NOTIMPL like the reference */
+    HRESULT Failure = E_FAIL;
 };
 
 /* Stage and model being compiled */

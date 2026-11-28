@@ -221,7 +221,7 @@ HcCompileShader(
         }
 
         if (!Ok && SUCCEEDED(hr))
-            hr = E_FAIL;
+            hr = Ir.Failure;
     }
 
     /* Warnings turned into errors fail the call only after the shader was built */

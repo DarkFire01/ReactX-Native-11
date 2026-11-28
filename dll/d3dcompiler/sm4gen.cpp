@@ -711,7 +711,7 @@ HcCodegen::AssignSlots(VOID)
     {
         if (!Resource.Used || !Resource.Variable->Binding.HasRegister || Resource.Shared)
             continue;
-        Resource.Slot = Resource.Variable->Binding.Index;
+        Resource.Slot = Resource.Variable->Binding.Index + (Resource.ArrayElement != HC_NONE ? Resource.ArrayElement : 0);
         for (UINT Index = 0; Index < Resource.Count; Index++)
             Taken[KindOf(Resource)].insert(Resource.Slot + Index);
     }
