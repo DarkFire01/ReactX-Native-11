@@ -94,7 +94,7 @@ private:
     HcBlob(VOID) = default;
     ~HcBlob(VOID);
 
-    ULONG RefCount = 1;
+    LONG RefCount = 1;
     BYTE* Data = nullptr;
     SIZE_T Size = 0;
 };

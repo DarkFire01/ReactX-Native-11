@@ -55,13 +55,13 @@ HcBlob::QueryInterface(
 STDMETHODIMP_(ULONG)
 HcBlob::AddRef(VOID)
 {
-    return ++RefCount;
+    return InterlockedIncrement(&RefCount);
 }
 
 STDMETHODIMP_(ULONG)
 HcBlob::Release(VOID)
 {
-    ULONG Remaining = --RefCount;
+    ULONG Remaining = InterlockedDecrement(&RefCount);
 
     if (Remaining == 0)
         delete this;
