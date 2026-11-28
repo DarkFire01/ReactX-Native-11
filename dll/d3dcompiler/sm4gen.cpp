@@ -79,6 +79,8 @@ public:
 
 private:
     VOID FoldModifiers(VOID);
+    VOID NegatedMads(VOID);
+    VOID WidenOutputs(VOID);
     VOID AssignSlots(VOID);
     VOID PackSignature(_Inout_ std::vector<HC_IR_ELEMENT>& Elements, _In_ BOOL PerRegister, _In_ BOOL Targets);
     VOID Linearize(_In_ UINT Block);
@@ -598,6 +600,224 @@ HcCodegen::FoldModifiers(VOID)
             Kept.push_back(Node);
         }
         Block.Nodes = Kept;
+    }
+}
+
+/* x - a * b becomes mad with a negated factor once negation is a source modifier */
+VOID
+HcCodegen::NegatedMads(VOID)
+{
+    std::vector<UINT> Count(Ir.Values.size(), 0);
+
+    for (const HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead)
+            continue;
+        for (UINT Arg : Inst.Args)
+            Count[Arg]++;
+    }
+    for (const HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            Count[Node.Condition]++;
+        for (const HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+        for (const HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+    }
+    for (const HC_IR_OUTPUT& Write : Ir.Writes)
+        Count[Write.Value]++;
+    for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+        Count[Write.Value]++;
+
+    for (HC_IR_INST& Add : Ir.Insts)
+    {
+        UINT Width = Add.Width;
+
+        if (Add.Dead || Add.Op != HcIrAdd || Add.Saturate || (Add.Flags & HC_INST_PRECISE))
+            continue;
+
+        for (UINT Side = 0; Side < 2; Side++)
+        {
+            BOOL Fits = TRUE;
+
+            for (UINT Lane = 0; Lane < Width && Fits; Lane++)
+            {
+                UINT Value = Add.Args[Side * Width + Lane];
+                const HC_IR_VALUE& Info = Ir.Values[Value];
+
+                if (Add.Mods[Side * Width + Lane] != HC_MOD_NEG || Info.Kind != HcValueInst || Count[Value] != 1)
+                    Fits = FALSE;
+                else if (Ir.Insts[Info.Inst].Op != HcIrMul || Ir.Insts[Info.Inst].Dead || Ir.Insts[Info.Inst].Saturate)
+                    Fits = FALSE;
+            }
+
+            if (!Fits)
+                continue;
+
+            std::vector<UINT> Args(Width * 3);
+            std::vector<UCHAR> Mods(Width * 3, 0);
+
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                const HC_IR_VALUE& Info = Ir.Values[Add.Args[Side * Width + Lane]];
+                const HC_IR_INST& Mul = Ir.Insts[Info.Inst];
+
+                Args[Lane] = Mul.Args[Info.Lane];
+                Mods[Lane] = (UCHAR)(Mul.Mods[Info.Lane] ^ HC_MOD_NEG);
+                Args[Width + Lane] = Mul.Args[Mul.Width + Info.Lane];
+                Mods[Width + Lane] = Mul.Mods[Mul.Width + Info.Lane];
+                Args[2 * Width + Lane] = Add.Args[(1 - Side) * Width + Lane];
+                Mods[2 * Width + Lane] = Add.Mods[(1 - Side) * Width + Lane];
+                if (Mul.Mods[Info.Lane] & HC_MOD_ABS)
+                    Fits = FALSE;
+            }
+
+            if (!Fits)
+                continue;
+
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                const HC_IR_VALUE& Info = Ir.Values[Add.Args[Side * Width + Lane]];
+                HC_IR_INST& Mul = Ir.Insts[Info.Inst];
+                BOOL Used = FALSE;
+
+                /* The product dies once nothing else reads any of its lanes */
+                for (UINT Other = 0; Other < Mul.Width; Other++)
+                {
+                    if (Mul.Result[Other] != HC_NONE && Mul.Result[Other] != Add.Args[Side * Width + Lane] &&
+                        Count[Mul.Result[Other]] != 0)
+                    {
+                        Used = TRUE;
+                    }
+                }
+                Count[Add.Args[Side * Width + Lane]] = 0;
+                if (!Used)
+                    Mul.Dead = TRUE;
+            }
+
+            Add.Op = HcIrMad;
+            Add.Args = Args;
+            Add.Mods = Mods;
+            Add.ArgCount = 3;
+            Add.ArgWidth[0] = Add.ArgWidth[1] = Add.ArgWidth[2] = (UCHAR)Width;
+            break;
+        }
+    }
+
+    for (HC_IR_BLOCK& Block : Ir.Blocks)
+    {
+        std::vector<UINT> Kept;
+
+        for (UINT Node : Block.Nodes)
+        {
+            if (Ir.Nodes[Node].Kind == HcNodeInst && Ir.Insts[Ir.Nodes[Node].Inst].Dead)
+                continue;
+            Kept.push_back(Node);
+        }
+        Block.Nodes = Kept;
+    }
+}
+
+/* A scalar written to several components of one output register is computed that wide in place */
+VOID
+HcCodegen::WidenOutputs(VOID)
+{
+    std::map<UINT, std::vector<UINT>> ByValue;
+    std::vector<UINT> Count(Ir.Values.size(), 0);
+
+    for (const HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead)
+            continue;
+        for (UINT Arg : Inst.Args)
+            Count[Arg]++;
+    }
+    for (const HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            Count[Node.Condition]++;
+        for (const HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+        for (const HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+    }
+    for (UINT Index = 0; Index < Ir.Writes.size(); Index++)
+    {
+        Count[Ir.Writes[Index].Value]++;
+        ByValue[Ir.Writes[Index].Value].push_back(Index);
+    }
+
+    for (auto& Entry : ByValue)
+    {
+        UINT Value = Entry.first;
+        std::vector<UINT>& Writes = Entry.second;
+        const HC_IR_VALUE& Info = Ir.Values[Value];
+        BOOL Same = TRUE;
+
+        if (Writes.size() < 2 || Writes.size() > 4 || Count[Value] != Writes.size() || Info.Kind != HcValueInst)
+            continue;
+
+        HC_IR_INST& Inst = Ir.Insts[Info.Inst];
+
+        if (Inst.Dead || !HcIsLaneOp(Inst.Op) || Inst.Width != 1 || (Inst.Flags & HC_INST_SIDE_EFFECT) ||
+            Inst.Op == HcIrSin || Inst.Op == HcIrCos || Inst.Op == HcIrUDiv || Inst.Op == HcIrURem || Inst.Op == HcIrIMul)
+        {
+            continue;
+        }
+
+        for (UINT Write : Writes)
+        {
+            if (Ir.Outputs[Ir.Writes[Write].Element].Register != Ir.Outputs[Ir.Writes[Writes[0]].Element].Register ||
+                Ir.Writes[Write].Element != Ir.Writes[Writes[0]].Element)
+            {
+                Same = FALSE;
+            }
+        }
+        if (!Same)
+            continue;
+
+        std::vector<UINT> Args;
+        std::vector<UCHAR> Mods;
+        UINT Width = (UINT)Writes.size();
+
+        for (UINT Operand = 0; Operand < Inst.ArgCount; Operand++)
+        {
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                Args.push_back(Inst.Args[Operand]);
+                Mods.push_back(Inst.Mods.size() > Operand ? Inst.Mods[Operand] : 0);
+            }
+            Inst.ArgWidth[Operand] = (UCHAR)Width;
+        }
+        Inst.Args = Args;
+        Inst.Mods = Mods;
+        Inst.Width = Width;
+
+        UINT Producer = Info.Inst;
+
+        /* New values may move the value table, so only ids are kept from here */
+        for (UINT Lane = 1; Lane < Width; Lane++)
+        {
+            UINT Copy = Ir.NewValue(HcValueInst);
+
+            Ir.Values[Copy].Inst = Producer;
+            Ir.Values[Copy].Lane = Lane;
+            Ir.Insts[Producer].Result[Lane] = Copy;
+            Ir.Writes[Writes[Lane]].Value = Copy;
+        }
     }
 }
 
@@ -3392,7 +3612,11 @@ HcCodegen::Run(VOID)
 
     FoldModifiers();
     if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
+    {
+        NegatedMads();
         HcVectorize(Ir);
+        WidenOutputs();
+    }
     AssignSlots();
 
     /* Signatures */
