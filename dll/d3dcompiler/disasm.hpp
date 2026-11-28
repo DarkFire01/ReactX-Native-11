@@ -112,9 +112,28 @@ struct HC_SIGNATURE_ELEMENT
     UINT MinPrecision;
 };
 
+/* One entry of a library function signature; entry zero is the return value */
+struct HC_FUNCTION_PARAMETER
+{
+    const char* Name;
+    const char* Semantic;
+    UINT Type;
+    UINT Class;
+    UINT Rows;
+    UINT Columns;
+    UINT Flags;
+    UINT FirstInRegister;
+    UINT FirstInComponent;
+    UINT FirstOutRegister;
+    UINT FirstOutComponent;
+};
+
 /* What the listing header needs to know about a shader */
 struct HC_SHADER_SUMMARY
 {
+    BOOL IsFunction;
+    BOOL HasReturn;
+    std::vector<HC_FUNCTION_PARAMETER> Parameters;
     UINT Version;
     const char* Creator;
     UINT64 RequiresFlags;
@@ -135,6 +154,13 @@ struct HC_SHADER_SUMMARY
 HRESULT
 HcSummarizeShader(
     _In_ const HcContainer& Container,
+    _Out_ HC_SHADER_SUMMARY* Summary);
+
+/* Same for one function of a library; End bounds every reference, like D3DReflectLibrary does */
+HRESULT
+HcSummarizeFunction(
+    _In_ const HcContainer& Function,
+    _In_ const BYTE* End,
     _Out_ HC_SHADER_SUMMARY* Summary);
 
 /* Per call state of a disassembly */

@@ -43,7 +43,8 @@ HcDisassembleShader(
     _In_opt_z_ const char* Comments,
     _In_ SIZE_T StartOffset,
     _In_ SIZE_T InstructionLimit,
-    _Out_opt_ SIZE_T* FinishOffset)
+    _Out_opt_ SIZE_T* FinishOffset,
+    _In_opt_ const HC_SHADER_SUMMARY* Function)
 {
     HC_DISASM_JOB* Job;
     BOOL RegionRequested = StartOffset != 0 || InstructionLimit != 0xFFFFFFFF || FinishOffset != nullptr;
@@ -89,7 +90,15 @@ HcDisassembleShader(
 
         Job->IsContainer = TRUE;
         Job->DebugHash = Job->Container.GetHashRoutine() == HcHashDebugData;
-        Job->HaveSummary = SUCCEEDED(HcSummarizeShader(Job->Container, &Job->Summary));
+        if (Function != nullptr)
+        {
+            Job->Summary = *Function;
+            Job->HaveSummary = TRUE;
+        }
+        else
+        {
+            Job->HaveSummary = SUCCEEDED(HcSummarizeShader(Job->Container, &Job->Summary));
+        }
 
         if (Job->Container.Lookup(HC_TAG_SHEX, &Code, &CodeSize) || Job->Container.Lookup(HC_TAG_SHDR, &Code, &CodeSize))
         {
@@ -114,6 +123,164 @@ HcDisassembleShader(
 Exit:
     delete Job;
     return hr;
+}
+
+/* A library function as listed by the LIBH chunk */
+struct HC_LIBRARY_FUNCTION
+{
+    const char* Name;
+    const BYTE* Blob;
+    UINT Size;
+};
+
+static BOOL
+HcHasLibraryHeader(
+    _In_reads_bytes_(Size) const BYTE* Data,
+    _In_ SIZE_T Size)
+{
+    UINT Count = HcReadUint(Data + 28);
+
+    for (UINT Index = 0; Index < Count; Index++)
+    {
+        if (HcReadUint(Data + HcReadUint(Data + 32 + 4 * Index)) == HC_TAG_LIBH)
+            return TRUE;
+    }
+
+    UNREFERENCED_PARAMETER(Size);
+    return FALSE;
+}
+
+/* Finds a NUL inside [Text, End); FALSE when the string runs off the end */
+static BOOL
+HcTerminatedBefore(
+    _In_ const BYTE* Text,
+    _In_ const BYTE* End)
+{
+    for (const BYTE* Scan = Text; Scan < End; Scan++)
+    {
+        if (*Scan == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* Pairs the LIBH function table with the LIBF chunks, in order */
+static HRESULT
+HcReadLibrary(
+    _In_ const HcContainer& Library,
+    _Out_ const char** Creator,
+    _Out_ UINT* Flags,
+    _Out_ std::vector<HC_LIBRARY_FUNCTION>* Functions)
+{
+    const BYTE* Header;
+    const BYTE* End;
+    const BYTE* Table;
+    UINT Size;
+    UINT Count;
+    UINT Matched = 0;
+
+    Functions->clear();
+    if (!Library.Lookup(HC_TAG_LIBH, &Header, &Size) || Size < 20)
+        return E_FAIL;
+
+    End = Header + Size;
+    Count = HcReadUint(Header + 12);
+    Table = Header + HcReadUint(Header + 16);
+    if (Table > End || Table + 8ull * Count > End || Table + 8ull * Count < Table)
+        return E_FAIL;
+    if (!HcTerminatedBefore(Header + HcReadUint(Header + 4), End))
+        return E_FAIL;
+
+    Functions->resize(Count);
+    for (UINT Chunk = 0; Chunk < Library.GetChunkCount(); Chunk++)
+    {
+        if (Library.GetTag(Chunk) != HC_TAG_LIBF)
+            continue;
+
+        if (Matched < Count)
+        {
+            const BYTE* Name = Header + HcReadUint(Table + 8 * Matched + 4);
+
+            if (!HcTerminatedBefore(Name, End))
+                return E_FAIL;
+
+            (*Functions)[Matched].Name = reinterpret_cast<const char*>(Name);
+            (*Functions)[Matched].Blob = Library.GetData(Chunk);
+            (*Functions)[Matched].Size = Library.GetSize(Chunk);
+        }
+        Matched++;
+    }
+
+    if (Matched != Count)
+        return E_FAIL;
+
+    *Creator = HcReadUint(Header + 4) != 0 ? reinterpret_cast<const char*>(Header + HcReadUint(Header + 4)) : "Unknown creator";
+    *Flags = HcReadUint(Header + 8);
+    return S_OK;
+}
+
+static HRESULT
+HcDisassembleLibrary(
+    _Inout_ HcDisasmText* Out,
+    _In_reads_bytes_(Size) const BYTE* Data,
+    _In_ SIZE_T Size,
+    _In_opt_z_ const char* Comments,
+    _In_ SIZE_T StartOffset,
+    _In_ SIZE_T InstructionLimit,
+    _Out_opt_ SIZE_T* FinishOffset)
+{
+    std::vector<HC_LIBRARY_FUNCTION> Functions;
+    std::vector<HC_SHADER_SUMMARY> Summaries;
+    HcContainer Library;
+    const char* Creator;
+    UINT Flags;
+    HRESULT hr;
+
+    hr = Library.Open(Data, Size, FALSE);
+    if (FAILED(hr))
+        return hr;
+    if (!Library.IsContainer() || Size < 32)
+        return HC_E_INVALIDCALL;
+
+    hr = HcReadLibrary(Library, &Creator, &Flags, &Functions);
+    if (FAILED(hr))
+        return hr;
+
+    /* Every function has to reflect before anything is printed */
+    Summaries.resize(Functions.size());
+    for (UINT Index = 0; Index < Functions.size(); Index++)
+    {
+        HcContainer Function;
+
+        if (!HcCheckContainerLayout(Functions[Index].Blob, Functions[Index].Size))
+            return E_INVALIDARG;
+
+        Function.Open(Functions[Index].Blob, Functions[Index].Size, FALSE);
+        if (!Function.IsContainer())
+            return E_INVALIDARG;
+
+        hr = HcSummarizeFunction(Function, Data + Size, &Summaries[Index]);
+        if (FAILED(hr))
+            return E_INVALIDARG;
+    }
+
+    Out->SetColor(HcColorComment);
+    Out->Printf("//\n// Library:  flags %x, %u functions:\n", Flags, (UINT)Functions.size());
+    for (UINT Index = 0; Index < Functions.size(); Index++)
+        Out->Printf("// %3u  %s\n", Index, Functions[Index].Name);
+    Out->Printf("//\n// Created by:  %s\n//\n", Creator);
+    Out->UnsetColor();
+
+    for (UINT Index = 0; Index < Functions.size(); Index++)
+    {
+        hr = HcDisassembleShader(Out, Functions[Index].Blob, Functions[Index].Size, Comments, StartOffset, InstructionLimit,
+                                 FinishOffset, &Summaries[Index]);
+        if (FAILED(hr))
+            return hr;
+    }
+
+    return S_OK;
 }
 
 static HRESULT
@@ -152,7 +319,10 @@ HcDisassemble(
         Out.Printf("<body bgcolor=\"#000000\">");
     }
 
-    hr = HcDisassembleShader(&Out, static_cast<const BYTE*>(Data), Size, Comments, StartOffset, InstructionLimit, FinishOffset);
+    if (HcCheckContainerLayout(static_cast<const BYTE*>(Data), Size) && HcHasLibraryHeader(static_cast<const BYTE*>(Data), Size))
+        hr = HcDisassembleLibrary(&Out, static_cast<const BYTE*>(Data), Size, Comments, StartOffset, InstructionLimit, FinishOffset);
+    else
+        hr = HcDisassembleShader(&Out, static_cast<const BYTE*>(Data), Size, Comments, StartOffset, InstructionLimit, FinishOffset, nullptr);
 
     if (FAILED(hr))
         return hr;

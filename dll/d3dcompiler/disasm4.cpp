@@ -1949,6 +1949,116 @@ HcPrintSignature(
     Out->Printf("//\n");
 }
 
+/* Register, count and components of one direction of a function parameter */
+static VOID
+HcPrintParameterSlot(
+    _Inout_ HcDisasmText* Out,
+    _In_ BOOL Present,
+    _In_z_ const char* Format,
+    _In_ UINT Register,
+    _In_ UINT Count,
+    _In_ UINT Components,
+    _In_ UINT FirstComponent,
+    _In_ INT Width)
+{
+    static const char Letters[] = "xyzw";
+    char Buffer[64];
+    INT Length = 0;
+
+    if (Present)
+    {
+        Length = sprintf_s(Buffer, 63, Format, Register, Count);
+        if (Length < 40)
+        {
+            for (UINT Lane = 0; Lane < Components; Lane++)
+                Length += sprintf_s(Buffer + Length, 63 - Length, "%c", Letters[(Lane + FirstComponent) & 3]);
+        }
+        Out->Printf("%s", Buffer);
+    }
+
+    if (Length < Width)
+        Out->Printf("%*s", Width - Length, " ");
+}
+
+static HRESULT
+HcPrintFunctionSignature(
+    _Inout_ HcDisasmText* Out,
+    _In_ const HC_SHADER_SUMMARY* Summary)
+{
+    UINT Count = (UINT)Summary->Parameters.size() - 1;
+
+    Out->Printf("//\n");
+    Out->Printf("// Function parameter signature (return: %s, parameters: %u):\n", Summary->HasReturn ? "yes" : "no", Count);
+    Out->Printf("//\n");
+    Out->Printf("// Name                 SemanticName         In 1st,Num,Mask Out 1st,Num,Mask Type                           \n");
+    Out->Printf("// -------------------- -------------------- --------------- ---------------- ------------------------------ \n");
+
+    for (const HC_FUNCTION_PARAMETER& Parameter : Summary->Parameters)
+    {
+        BOOL In = (Parameter.Flags & D3D_PF_IN) != 0;
+        BOOL Output = (Parameter.Flags & D3D_PF_OUT) != 0;
+        UINT Registers = Parameter.Rows;
+        UINT Components = Parameter.Columns;
+
+        if (Parameter.Class == D3D_SVC_MATRIX_COLUMNS)
+        {
+            Registers = Parameter.Columns;
+            Components = Parameter.Rows;
+        }
+
+        Out->Printf("//");
+        Out->Printf(" %-20s", Parameter.Name);
+        Out->Printf(" %-20s", Parameter.Semantic != nullptr ? Parameter.Semantic : "");
+        HcPrintParameterSlot(Out, In, "  v%-4u %-3u ", Parameter.FirstInRegister, Registers, Components, Parameter.FirstInComponent, 16);
+        HcPrintParameterSlot(Out, Output, "   o%-4u %-3u ", Parameter.FirstOutRegister, Registers, Components, Parameter.FirstOutComponent, 17);
+
+        if (In && Output)
+            Out->Printf(" inout");
+        else if (In)
+            Out->Printf(" in");
+        else if (Output)
+            Out->Printf(" out");
+
+        if (Parameter.Class == D3D_SVC_MATRIX_ROWS)
+            Out->Printf(" row_major");
+
+        switch (Parameter.Type)
+        {
+            case D3D_SVT_VOID: Out->Printf(" void"); break;
+            case D3D_SVT_BOOL: Out->Printf(" bool"); break;
+            case D3D_SVT_INT: Out->Printf(" int"); break;
+            case D3D_SVT_FLOAT: Out->Printf(" float"); break;
+            case D3D_SVT_UINT: Out->Printf(" uint"); break;
+            case D3D_SVT_UINT8: Out->Printf(" min8uint"); break;
+            case D3D_SVT_MIN10FLOAT: Out->Printf(" min10float"); break;
+            case D3D_SVT_MIN16FLOAT: Out->Printf(" min16float"); break;
+            case D3D_SVT_MIN12INT: Out->Printf(" min12int"); break;
+            case D3D_SVT_MIN16INT: Out->Printf(" min16int"); break;
+            case D3D_SVT_MIN16UINT: Out->Printf(" min16uint"); break;
+            default: return E_FAIL;
+        }
+
+        switch (Parameter.Class)
+        {
+            case D3D_SVC_SCALAR:
+                break;
+            case D3D_SVC_VECTOR:
+                Out->Printf("%u", Parameter.Columns);
+                break;
+            case D3D_SVC_MATRIX_ROWS:
+            case D3D_SVC_MATRIX_COLUMNS:
+                Out->Printf("%ux%u", Parameter.Rows, Parameter.Columns);
+                break;
+            default:
+                return E_FAIL;
+        }
+        Out->Printf("\n");
+    }
+
+    Out->Printf("//\n");
+    return S_OK;
+}
+
 static VOID
 HcPrintTessellation(
     _Inout_ HcDisasmText* Out,
@@ -2190,12 +2300,22 @@ HcDisassembleSm4(
             Out->Printf("//\n");
         }
 
-        if (Job->Container.Find(HC_TAG_PCSG) != MAXUINT || Job->Container.Find(HC_TAG_PSG1) != MAXUINT)
+        if (Summary->IsFunction)
+        {
+            if (Job->Container.Find(HC_TAG_LFS0) != MAXUINT)
+            {
+                hr = HcPrintFunctionSignature(Out, Summary);
+                if (FAILED(hr))
+                    return hr;
+            }
+        }
+        else if (Job->Container.Find(HC_TAG_PCSG) != MAXUINT || Job->Container.Find(HC_TAG_PSG1) != MAXUINT)
             HcPrintSignature(Out, "Patch Constant", Summary->PatchConstants, (Summary->Version >> 16) == D3D11_SB_DOMAIN_SHADER);
-        if (Job->Container.Find(HC_TAG_ISGN) != MAXUINT || Job->Container.Find(HC_TAG_ISG1) != MAXUINT)
+        if (!Summary->IsFunction && (Job->Container.Find(HC_TAG_ISGN) != MAXUINT || Job->Container.Find(HC_TAG_ISG1) != MAXUINT))
             HcPrintSignature(Out, "Input", Summary->Inputs, TRUE);
-        if (Job->Container.Find(HC_TAG_OSGN) != MAXUINT || Job->Container.Find(HC_TAG_OSG5) != MAXUINT ||
-            Job->Container.Find(HC_TAG_OSG1) != MAXUINT)
+        if (!Summary->IsFunction &&
+            (Job->Container.Find(HC_TAG_OSGN) != MAXUINT || Job->Container.Find(HC_TAG_OSG5) != MAXUINT ||
+             Job->Container.Find(HC_TAG_OSG1) != MAXUINT))
         {
             HcPrintSignature(Out, "Output", Summary->Outputs, FALSE);
         }
@@ -2209,7 +2329,8 @@ HcDisassembleSm4(
             Out->Printf("//\n");
         }
 
-        HcPrintTessellation(Out, Summary);
+        if (!Summary->IsFunction)
+            HcPrintTessellation(Out, Summary);
     }
     Out->UnsetColor();
 

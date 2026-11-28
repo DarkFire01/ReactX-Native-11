@@ -488,6 +488,147 @@ HcScanDeclarations(
     return S_OK;
 }
 
+static HRESULT
+HcCheckLegacyChunk(
+    _In_reads_bytes_(Size) const BYTE* Data,
+    _In_ UINT Size)
+{
+    if (Size < 36 || HcReadUint(Data + 8) < 4)
+        return E_FAIL;
+    if ((UINT64)HcReadUint(Data + 12) + 4 > Size)
+        return E_FAIL;
+
+    return S_OK;
+}
+
+static HRESULT
+HcReadFunctionSignature(
+    _In_ const BYTE* Chunk,
+    _In_ const BYTE* End,
+    _Inout_ HC_SHADER_SUMMARY* Summary)
+{
+    const BYTE* Table;
+    UINT Count;
+
+    if (Chunk + 8 > End)
+        return E_FAIL;
+
+    Count = HcReadUint(Chunk);
+    if (Count == 0)
+        return E_FAIL;
+
+    Table = Chunk + HcReadUint(Chunk + 4);
+    if (Table > End || !HcRangeInside(Table, 48ull * Count, End))
+        return E_FAIL;
+
+    Summary->Parameters.resize(Count);
+    for (UINT Index = 0; Index < Count; Index++)
+    {
+        const BYTE* Entry = Table + 48 * Index;
+        HC_FUNCTION_PARAMETER* Parameter = &Summary->Parameters[Index];
+        UINT NameOffset = HcReadUint(Entry);
+        UINT SemanticOffset = HcReadUint(Entry + 4);
+
+        Parameter->Name = nullptr;
+        Parameter->Semantic = nullptr;
+        if (NameOffset != 0 && !HcReadString(Chunk, NameOffset, End, &Parameter->Name))
+            return E_FAIL;
+        if (SemanticOffset != 0 && !HcReadString(Chunk, SemanticOffset, End, &Parameter->Semantic))
+            return E_FAIL;
+
+        Parameter->Type = HcReadUint(Entry + 8);
+        Parameter->Class = HcReadUint(Entry + 12);
+
+        /* Column major matrices store their shape transposed */
+        if (Parameter->Class == D3D_SVC_MATRIX_COLUMNS)
+        {
+            Parameter->Rows = HcReadUint(Entry + 20);
+            Parameter->Columns = HcReadUint(Entry + 16);
+        }
+        else
+        {
+            Parameter->Rows = HcReadUint(Entry + 16);
+            Parameter->Columns = HcReadUint(Entry + 20);
+        }
+
+        Parameter->Flags = HcReadUint(Entry + 28);
+        Parameter->FirstInRegister = HcReadUint(Entry + 32);
+        Parameter->FirstInComponent = HcReadUint(Entry + 36);
+        Parameter->FirstOutRegister = HcReadUint(Entry + 40);
+        Parameter->FirstOutComponent = HcReadUint(Entry + 44);
+
+        if (Index == 0 && Parameter->Type != D3D_SVT_VOID)
+            Summary->HasReturn = TRUE;
+    }
+
+    return S_OK;
+}
+
+HRESULT
+HcSummarizeFunction(
+    _In_ const HcContainer& Function,
+    _In_ const BYTE* End,
+    _Out_ HC_SHADER_SUMMARY* Summary)
+{
+    const BYTE* Data;
+    UINT Size;
+    UINT Legacy;
+    HRESULT hr;
+
+    *Summary = HC_SHADER_SUMMARY();
+    Summary->IsFunction = TRUE;
+
+    /* Only the first two level 9 chunks are looked at */
+    Legacy = Function.Find(HC_TAG_AON9);
+    for (UINT Pass = 0; Pass < 2 && Legacy != MAXUINT; Pass++)
+    {
+        hr = HcCheckLegacyChunk(Function.GetData(Legacy), Function.GetSize(Legacy));
+        if (FAILED(hr))
+            return hr;
+        Legacy = Function.Find(HC_TAG_AON9, Legacy + 1);
+    }
+
+    if (!Function.Lookup(HC_TAG_SHEX, &Data, &Size) && !Function.Lookup(HC_TAG_SHDR, &Data, &Size))
+        return E_FAIL;
+    if (Data + 4 > End || Size < 4 || HcReadUshort(Data + 2) != 0xFFF0)
+        return E_FAIL;
+
+    hr = HcScanDeclarations(Data, Size, Summary);
+    if (FAILED(hr))
+        return hr;
+
+    if (Function.Lookup(HC_TAG_SFI0, &Data, &Size))
+    {
+        UINT64 Features = 0;
+
+        if (Size > 8)
+            return E_FAIL;
+
+        memcpy(&Features, Data, Size);
+        Summary->RequiresFlags |= Features & 0x1FD;
+    }
+
+    if (Function.Lookup(HC_TAG_RDEF, &Data, &Size))
+    {
+        hr = HcReadResourceDefinition(Data, Size, End, Summary);
+        if (FAILED(hr))
+            return hr;
+    }
+
+    if (Function.Lookup(HC_TAG_STAT, &Data, &Size))
+    {
+        if (Size != 112 && Size != 116 && Size != 148)
+            return E_FAIL;
+
+        Summary->InstructionCount = HcReadUint(Data);
+    }
+
+    if (!Function.Lookup(HC_TAG_LFS0, &Data, &Size))
+        return E_FAIL;
+
+    return HcReadFunctionSignature(Data, End, Summary);
+}
+
 HRESULT
 HcSummarizeShader(
     _In_ const HcContainer& Container,
@@ -510,10 +651,9 @@ HcSummarizeShader(
 
     if (Container.Lookup(HC_TAG_AON9, &Data, &Size))
     {
-        if (Size < 36 || HcReadUint(Data + 8) < 4)
-            return E_FAIL;
-        if ((UINT64)HcReadUint(Data + 12) + 4 > Size)
-            return E_FAIL;
+        hr = HcCheckLegacyChunk(Data, Size);
+        if (FAILED(hr))
+            return hr;
     }
 
     if (!Container.Lookup(HC_TAG_SHEX, &Data, &Size) && !Container.Lookup(HC_TAG_SHDR, &Data, &Size))
