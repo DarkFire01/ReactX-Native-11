@@ -11,6 +11,9 @@
  * with the same inputs and the outputs are compared. A key starting with ~ is shown for reading only.
  * -v prints every key and a disassembly diff when the shader bytecode differs. -testflags <hex> is
  * XORed into the test compile flags, to see that differences get caught.
+ *
+ * A hull or domain shader entry needs pair=<entry>:<target> naming the other tessellation stage in the
+ * same source; that stage is always built by the reference DLL.
  */
 
 #include <windows.h>
@@ -51,6 +54,8 @@ typedef struct _HK_CASE
     UINT Flags1;
     UINT Flags2;
     std::vector<std::pair<std::string, std::string>> Defines;
+    std::string PairEntry;
+    std::string PairTarget;
 } HK_CASE;
 
 typedef std::vector<std::pair<std::string, std::string>> HK_LINES;
@@ -77,7 +82,10 @@ typedef enum _HK_STAGE
 {
     HkStageVertex,
     HkStagePixel,
-    HkStageCompute
+    HkStageCompute,
+    HkStageGeometry,
+    HkStageHull,
+    HkStageDomain
 } HK_STAGE;
 
 typedef struct _HK_SCALAR
@@ -139,6 +147,17 @@ typedef struct _HK_RUN
     std::vector<HK_OUTPUT> Outputs;
 } HK_RUN;
 
+/* Stream output of the last stage before the rasterizer, with its statistics query */
+typedef struct _HK_CAPTURE
+{
+    ComPtr<ID3D11GeometryShader> Shader;
+    ComPtr<ID3D11Buffer> Stream;
+    ComPtr<ID3D11Query> Query;
+    UINT Stride;
+    UINT Vertices;
+    std::vector<BYTE> Kinds;
+} HK_CAPTURE;
+
 typedef struct _HK_VERDICT
 {
     BOOL Compiled;
@@ -157,6 +176,9 @@ typedef struct _HK_VERDICT
 #define HK_RAW_BYTES 4096
 #define HK_VERTICES 32
 #define HK_INSTANCES 2
+#define HK_PRIMITIVES 16
+#define HK_PATCHES 8
+#define HK_TESS_VERTICES (1 << 16)
 #define HK_UAV_SLOTS D3D11_1_UAV_SLOT_COUNT
 
 static HK_COMPILER HkRef;
@@ -370,7 +392,7 @@ HkHex(
     return static_cast<UINT>(strtoul(Text.c_str(), nullptr, 16));
 }
 
-/* Reads name=, entry=, target=, flags1=, flags2= and define= lines */
+/* Reads name=, entry=, target=, flags1=, flags2=, define= and pair=<entry>:<target> lines */
 static BOOL
 HkParseCase(
     _In_ const std::string& Text,
@@ -420,6 +442,16 @@ HkParseCase(
         else if (Key == "flags2")
         {
             Case->Flags2 = HkHex(Value);
+        }
+        else if (Key == "pair")
+        {
+            size_t Split = Value.find(':');
+
+            if (Split != std::string::npos)
+            {
+                Case->PairEntry = Value.substr(0, Split);
+                Case->PairTarget = Value.substr(Split + 1);
+            }
         }
         else if (Key == "define")
         {
@@ -1764,6 +1796,96 @@ HkIsUav(
            Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
 }
 
+static VOID
+HkSetConstants(
+    _In_ HK_STAGE Stage,
+    _In_ UINT Slot,
+    _In_ UINT Count,
+    _In_reads_(Count) ID3D11Buffer* const* Buffers)
+{
+    switch (Stage)
+    {
+        case HkStageVertex:
+            HkContext->VSSetConstantBuffers(Slot, Count, Buffers);
+            break;
+        case HkStagePixel:
+            HkContext->PSSetConstantBuffers(Slot, Count, Buffers);
+            break;
+        case HkStageGeometry:
+            HkContext->GSSetConstantBuffers(Slot, Count, Buffers);
+            break;
+        case HkStageHull:
+            HkContext->HSSetConstantBuffers(Slot, Count, Buffers);
+            break;
+        case HkStageDomain:
+            HkContext->DSSetConstantBuffers(Slot, Count, Buffers);
+            break;
+        default:
+            HkContext->CSSetConstantBuffers(Slot, Count, Buffers);
+            break;
+    }
+}
+
+static VOID
+HkSetSamplers(
+    _In_ HK_STAGE Stage,
+    _In_ UINT Slot,
+    _In_ UINT Count,
+    _In_reads_(Count) ID3D11SamplerState* const* Samplers)
+{
+    switch (Stage)
+    {
+        case HkStageVertex:
+            HkContext->VSSetSamplers(Slot, Count, Samplers);
+            break;
+        case HkStagePixel:
+            HkContext->PSSetSamplers(Slot, Count, Samplers);
+            break;
+        case HkStageGeometry:
+            HkContext->GSSetSamplers(Slot, Count, Samplers);
+            break;
+        case HkStageHull:
+            HkContext->HSSetSamplers(Slot, Count, Samplers);
+            break;
+        case HkStageDomain:
+            HkContext->DSSetSamplers(Slot, Count, Samplers);
+            break;
+        default:
+            HkContext->CSSetSamplers(Slot, Count, Samplers);
+            break;
+    }
+}
+
+static VOID
+HkSetViews(
+    _In_ HK_STAGE Stage,
+    _In_ UINT Slot,
+    _In_ UINT Count,
+    _In_reads_(Count) ID3D11ShaderResourceView* const* Views)
+{
+    switch (Stage)
+    {
+        case HkStageVertex:
+            HkContext->VSSetShaderResources(Slot, Count, Views);
+            break;
+        case HkStagePixel:
+            HkContext->PSSetShaderResources(Slot, Count, Views);
+            break;
+        case HkStageGeometry:
+            HkContext->GSSetShaderResources(Slot, Count, Views);
+            break;
+        case HkStageHull:
+            HkContext->HSSetShaderResources(Slot, Count, Views);
+            break;
+        case HkStageDomain:
+            HkContext->DSSetShaderResources(Slot, Count, Views);
+            break;
+        default:
+            HkContext->CSSetShaderResources(Slot, Count, Views);
+            break;
+    }
+}
+
 /* Binds the set to the slots this shader's own reflection names, so a slot mismatch changes the output */
 static VOID
 HkBindStage(
@@ -1806,12 +1928,7 @@ HkBindStage(
                 Buffers.push_back(Bound->Constants[Element].Get());
             if (Buffers.empty() || Bind.BindPoint + Buffers.size() > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
                 continue;
-            if (Stage == HkStageVertex)
-                HkContext->VSSetConstantBuffers(Bind.BindPoint, static_cast<UINT>(Buffers.size()), Buffers.data());
-            else if (Stage == HkStagePixel)
-                HkContext->PSSetConstantBuffers(Bind.BindPoint, static_cast<UINT>(Buffers.size()), Buffers.data());
-            else
-                HkContext->CSSetConstantBuffers(Bind.BindPoint, static_cast<UINT>(Buffers.size()), Buffers.data());
+            HkSetConstants(Stage, Bind.BindPoint, static_cast<UINT>(Buffers.size()), Buffers.data());
         }
         else if (Bind.Type == D3D_SIT_SAMPLER)
         {
@@ -1821,12 +1938,7 @@ HkBindStage(
                 Samplers.push_back(Bound->Samplers[Element].Get());
             if (Samplers.empty() || Bind.BindPoint + Samplers.size() > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
                 continue;
-            if (Stage == HkStageVertex)
-                HkContext->VSSetSamplers(Bind.BindPoint, static_cast<UINT>(Samplers.size()), Samplers.data());
-            else if (Stage == HkStagePixel)
-                HkContext->PSSetSamplers(Bind.BindPoint, static_cast<UINT>(Samplers.size()), Samplers.data());
-            else
-                HkContext->CSSetSamplers(Bind.BindPoint, static_cast<UINT>(Samplers.size()), Samplers.data());
+            HkSetSamplers(Stage, Bind.BindPoint, static_cast<UINT>(Samplers.size()), Samplers.data());
         }
         else if (HkIsUav(Bind.Type))
         {
@@ -1864,12 +1976,7 @@ HkBindStage(
                 Views.push_back(Bound->Views[Element].Get());
             if (Views.empty() || Bind.BindPoint + Views.size() > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
                 continue;
-            if (Stage == HkStageVertex)
-                HkContext->VSSetShaderResources(Bind.BindPoint, static_cast<UINT>(Views.size()), Views.data());
-            else if (Stage == HkStagePixel)
-                HkContext->PSSetShaderResources(Bind.BindPoint, static_cast<UINT>(Views.size()), Views.data());
-            else
-                HkContext->CSSetShaderResources(Bind.BindPoint, static_cast<UINT>(Views.size()), Views.data());
+            HkSetViews(Stage, Bind.BindPoint, static_cast<UINT>(Views.size()), Views.data());
         }
     }
 }
@@ -2235,19 +2342,18 @@ HkModifiers(
 }
 
 /*
- * Writes a vertex shader whose outputs land in the registers and components the pixel shader reads.
- * Gaps are filled with padding outputs and the pixel shader's interpolation modifiers are repeated,
- * so the packing cannot shift anything.
+ * Writes a vertex shader whose outputs land in the registers and components the next stage reads.
+ * Gaps are filled with padding outputs and pixel shader interpolation modifiers are repeated, so the
+ * packing cannot shift anything.
  */
 static BOOL
 HkFeederSource(
-    _In_ ID3D11ShaderReflection* Pixel,
-    _In_ ID3DBlob* PixelCode,
+    _In_ ID3D11ShaderReflection* Consumer,
+    _In_ ID3DBlob* ConsumerCode,
     _Out_ std::string* Source,
     _Out_ std::string* Failure)
 {
     std::vector<HK_MODE> Modes;
-
     D3D11_SHADER_DESC Desc;
     std::vector<D3D11_SIGNATURE_PARAMETER_DESC> Params;
     INT Owner[32][4];
@@ -2259,10 +2365,10 @@ HkFeederSource(
     BOOL HavePosition = FALSE;
 
     memset(Owner, 0xFF, sizeof(Owner));
-    HkInputModes(PixelCode, &Modes);
-    if (FAILED(Pixel->GetDesc(&Desc)))
+    HkInputModes(ConsumerCode, &Modes);
+    if (FAILED(Consumer->GetDesc(&Desc)))
     {
-        *Failure = "no pixel shader desc";
+        *Failure = "no consumer desc";
         return FALSE;
     }
 
@@ -2270,7 +2376,7 @@ HkFeederSource(
     {
         D3D11_SIGNATURE_PARAMETER_DESC Param;
 
-        if (FAILED(Pixel->GetInputParameterDesc(Index, &Param)))
+        if (FAILED(Consumer->GetInputParameterDesc(Index, &Param)))
             continue;
         if (HkFeederSkips(Param.SystemValueType) || Param.Mask == 0)
             continue;
@@ -2392,11 +2498,11 @@ HkFeederSource(
     return TRUE;
 }
 
-/* Builds the feeder with the reference compiler and checks its outputs line up with the pixel shader */
+/* Builds the feeder with the reference compiler and checks its outputs line up with the next stage */
 static BOOL
 HkBuildFeeder(
-    _In_ ID3D11ShaderReflection* Pixel,
-    _In_ ID3DBlob* PixelCode,
+    _In_ ID3D11ShaderReflection* Consumer,
+    _In_ ID3DBlob* ConsumerCode,
     _Out_ ComPtr<ID3DBlob>* Feeder,
     _Out_ std::string* Failure)
 {
@@ -2407,7 +2513,7 @@ HkBuildFeeder(
     std::string Source;
     HRESULT hr;
 
-    if (!HkFeederSource(Pixel, PixelCode, &Source, Failure))
+    if (!HkFeederSource(Consumer, ConsumerCode, &Source, Failure))
         return FALSE;
 
     hr = HkRef.Compile(Source.data(), Source.size(), "hlslcheck_feeder", nullptr, nullptr, "main",
@@ -2420,7 +2526,7 @@ HkBuildFeeder(
     }
 
     hr = HkReflect(Feeder->Get(), &Reflection);
-    if (FAILED(hr) || FAILED(Reflection->GetDesc(&FeederDesc)) || FAILED(Pixel->GetDesc(&Desc)))
+    if (FAILED(hr) || FAILED(Reflection->GetDesc(&FeederDesc)) || FAILED(Consumer->GetDesc(&Desc)))
     {
         *Failure = "feeder vertex shader has no reflection";
         return FALSE;
@@ -2431,7 +2537,7 @@ HkBuildFeeder(
         D3D11_SIGNATURE_PARAMETER_DESC Param;
         BOOL Found = FALSE;
 
-        if (FAILED(Pixel->GetInputParameterDesc(Index, &Param)))
+        if (FAILED(Consumer->GetInputParameterDesc(Index, &Param)))
             continue;
         if (HkFeederSkips(Param.SystemValueType) || Param.Mask == 0)
             continue;
@@ -2447,7 +2553,7 @@ HkBuildFeeder(
             if (Out.Register != Param.Register || Out.Mask != Param.Mask)
             {
                 *Failure = HkFormat("feeder output %s%u is register %u mask %X, "
-                                    "the pixel shader reads register %u mask %X",
+                                    "the next stage reads register %u mask %X",
                                     Param.SemanticName,
                                     Param.SemanticIndex,
                                     Out.Register,
@@ -2670,6 +2776,148 @@ HkRunPixel(
     HkReadUavs(Set, Run);
 }
 
+/* A stream output shader for Code with one entry per stream 0 output of the reference signature */
+static BOOL
+HkCreateCapture(
+    _In_ ID3DBlob* Code,
+    _In_ ID3D11ShaderReflection* Ref,
+    _In_ UINT Vertices,
+    _Out_ HK_CAPTURE* Capture,
+    _Out_ std::string* Failure)
+{
+    std::vector<D3D11_SO_DECLARATION_ENTRY> Entries;
+    std::vector<std::string> Names;
+    std::vector<BYTE> Zero;
+    D3D11_BUFFER_DESC BufferDesc = {};
+    D3D11_SUBRESOURCE_DATA Initial = {};
+    D3D11_QUERY_DESC QueryDesc = {};
+    D3D11_SHADER_DESC Desc;
+    HRESULT hr;
+
+    Capture->Stride = 0;
+    Capture->Vertices = Vertices;
+    Capture->Kinds.clear();
+    Ref->GetDesc(&Desc);
+    Names.reserve(Desc.OutputParameters);
+    for (UINT Index = 0; Index < Desc.OutputParameters; Index++)
+    {
+        D3D11_SIGNATURE_PARAMETER_DESC Param;
+        D3D11_SO_DECLARATION_ENTRY Entry = {};
+
+        if (FAILED(Ref->GetOutputParameterDesc(Index, &Param)) || Param.Mask == 0 || Param.Stream != 0)
+            continue;
+        Names.push_back(Param.SemanticName);
+        Entry.SemanticName = Names.back().c_str();
+        Entry.SemanticIndex = Param.SemanticIndex;
+        Entry.ComponentCount = static_cast<BYTE>(HkBitCount(Param.Mask));
+        Entries.push_back(Entry);
+        Capture->Stride += Entry.ComponentCount * 4;
+        for (UINT Component = 0; Component < Entry.ComponentCount; Component++)
+            Capture->Kinds.push_back(static_cast<BYTE>(HkComponentKind(Param.ComponentType)));
+    }
+    if (Entries.empty())
+    {
+        *Failure = "no outputs to capture";
+        return FALSE;
+    }
+
+    hr = HkDevice->CreateGeometryShaderWithStreamOutput(Code->GetBufferPointer(),
+                                                        Code->GetBufferSize(),
+                                                        Entries.data(),
+                                                        static_cast<UINT>(Entries.size()),
+                                                        &Capture->Stride,
+                                                        1,
+                                                        HkLevel >= D3D_FEATURE_LEVEL_11_0 ? D3D11_SO_NO_RASTERIZED_STREAM : 0,
+                                                        nullptr,
+                                                        &Capture->Shader);
+    if (FAILED(hr))
+    {
+        *Failure = "CreateGeometryShaderWithStreamOutput " + HkHr(hr);
+        return FALSE;
+    }
+
+    /* Zeroed, so what lies past the written vertices is the same in both runs */
+    Zero.assign(static_cast<size_t>(Capture->Stride) * Vertices, 0);
+    Initial.pSysMem = Zero.data();
+    BufferDesc.ByteWidth = Capture->Stride * Vertices;
+    BufferDesc.Usage = D3D11_USAGE_DEFAULT;
+    BufferDesc.BindFlags = D3D11_BIND_STREAM_OUTPUT;
+    hr = HkDevice->CreateBuffer(&BufferDesc, &Initial, &Capture->Stream);
+    if (FAILED(hr))
+    {
+        *Failure = "stream output buffer " + HkHr(hr);
+        return FALSE;
+    }
+
+    /* Without the query only the buffer is compared */
+    QueryDesc.Query = HkLevel >= D3D_FEATURE_LEVEL_11_0 ? D3D11_QUERY_SO_STATISTICS_STREAM0 : D3D11_QUERY_SO_STATISTICS;
+    HkDevice->CreateQuery(&QueryDesc, &Capture->Query);
+    return TRUE;
+}
+
+static VOID
+HkBeginCapture(
+    _In_ HK_CAPTURE* Capture)
+{
+    UINT Offset = 0;
+
+    HkContext->SOSetTargets(1, Capture->Stream.GetAddressOf(), &Offset);
+    HkContext->GSSetShader(Capture->Shader.Get(), nullptr, 0);
+    if (Capture->Query)
+        HkContext->Begin(Capture->Query.Get());
+}
+
+/* Ends the draw and reads the captured vertices and primitive counts into the run */
+static VOID
+HkEndCapture(
+    _In_ HK_CAPTURE* Capture,
+    _Inout_ HK_RUN* Run)
+{
+    D3D11_QUERY_DATA_SO_STATISTICS Statistics = {};
+    HK_OUTPUT Output;
+    HRESULT hr = S_FALSE;
+
+    if (Capture->Query)
+        HkContext->End(Capture->Query.Get());
+    HkContext->ClearState();
+
+    Output.Name = "so";
+    Output.ElementWords = Capture->Stride / 4;
+    Output.Width = Capture->Vertices;
+    Output.Height = 1;
+    Output.Kinds = Capture->Kinds;
+    if (!HkReadBuffer(Capture->Stream.Get(), 4, &Output.Words))
+    {
+        Run->Failure = "readback of the stream output failed";
+        return;
+    }
+    Run->Outputs.push_back(Output);
+
+    if (Capture->Query == nullptr)
+        return;
+    for (UINT Attempt = 0; Attempt < 1000000 && hr == S_FALSE; Attempt++)
+    {
+        hr = HkContext->GetData(Capture->Query.Get(), &Statistics, sizeof(Statistics), 0);
+        if (hr == S_FALSE)
+            SwitchToThread();
+    }
+    if (hr != S_OK)
+    {
+        Run->Failure = "stream output statistics " + HkHr(hr);
+        return;
+    }
+
+    Output = HK_OUTPUT();
+    Output.Name = "so.primitives";
+    Output.ElementWords = 2;
+    Output.Width = 1;
+    Output.Height = 1;
+    Output.Words.push_back(static_cast<UINT>(Statistics.NumPrimitivesWritten));
+    Output.Words.push_back(static_cast<UINT>(Statistics.PrimitivesStorageNeeded));
+    Output.Kinds.assign(2, static_cast<BYTE>(HkUint));
+    Run->Outputs.push_back(Output);
+}
+
 /* Feeds points built from the input signature and captures every output with stream output */
 static VOID
 HkRunVertex(
@@ -2685,12 +2933,9 @@ HkRunVertex(
         { DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32A32_SINT },
     };
     ComPtr<ID3D11VertexShader> Shader;
-    ComPtr<ID3D11GeometryShader> Capture;
     ComPtr<ID3D11InputLayout> Layout;
     ComPtr<ID3D11Buffer> Vertices;
-    ComPtr<ID3D11Buffer> Stream;
     std::vector<D3D11_INPUT_ELEMENT_DESC> Elements;
-    std::vector<D3D11_SO_DECLARATION_ENTRY> Entries;
     std::vector<std::string> Names;
     std::vector<BYTE> Kinds;
     std::vector<UINT> Data;
@@ -2698,9 +2943,8 @@ HkRunVertex(
     ID3D11UnorderedAccessView* Uavs[HK_UAV_SLOTS] = {};
     UINT Counts[HK_UAV_SLOTS] = {};
     D3D11_SHADER_DESC Desc;
-    UINT Stride = 0;
+    HK_CAPTURE Capture;
     UINT VertexStride;
-    HK_OUTPUT Output;
     HRESULT hr;
 
     Run->CreateResult = HkDevice->CreateVertexShader(Code->GetBufferPointer(), Code->GetBufferSize(), nullptr, &Shader);
@@ -2710,7 +2954,7 @@ HkRunVertex(
         return;
 
     Ref->GetDesc(&Desc);
-    Names.reserve(Desc.InputParameters + Desc.OutputParameters);
+    Names.reserve(Desc.InputParameters);
     for (UINT Index = 0; Index < Desc.InputParameters; Index++)
     {
         D3D11_SIGNATURE_PARAMETER_DESC Param;
@@ -2779,82 +3023,188 @@ HkRunVertex(
         }
     }
 
-    Output.Kinds.clear();
-    for (UINT Index = 0; Index < Desc.OutputParameters; Index++)
-    {
-        D3D11_SIGNATURE_PARAMETER_DESC Param;
-        D3D11_SO_DECLARATION_ENTRY Entry = {};
-
-        if (FAILED(Ref->GetOutputParameterDesc(Index, &Param)) || Param.Mask == 0 || Param.Stream != 0)
-            continue;
-        Names.push_back(Param.SemanticName);
-        Entry.SemanticName = Names.back().c_str();
-        Entry.SemanticIndex = Param.SemanticIndex;
-        Entry.StartComponent = 0;
-        Entry.ComponentCount = static_cast<BYTE>(HkBitCount(Param.Mask));
-        Entries.push_back(Entry);
-        Stride += Entry.ComponentCount * 4;
-        for (UINT Component = 0; Component < Entry.ComponentCount; Component++)
-            Output.Kinds.push_back(static_cast<BYTE>(HkComponentKind(Param.ComponentType)));
-    }
-    if (Entries.empty())
-    {
-        Run->Failure = "no outputs to capture";
+    if (!HkCreateCapture(Code, Ref, HK_VERTICES * HK_INSTANCES, &Capture, &Run->Failure))
         return;
-    }
 
-    hr = HkDevice->CreateGeometryShaderWithStreamOutput(Code->GetBufferPointer(), Code->GetBufferSize(), Entries.data(),
-                                                        static_cast<UINT>(Entries.size()), &Stride, 1,
-                                                        HkLevel >= D3D_FEATURE_LEVEL_11_0 ? D3D11_SO_NO_RASTERIZED_STREAM : 0,
-                                                        nullptr, &Capture);
+    HkSetCommonState(FALSE);
+    HkBindStage(HkStageVertex, Own, Set, Uavs, Counts);
+    HkContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    HkContext->IASetInputLayout(Layout.Get());
+    if (Vertices)
+    {
+        ID3D11Buffer* Buffer = Vertices.Get();
+        UINT Zero = 0;
+
+        HkContext->IASetVertexBuffers(0, 1, &Buffer, &VertexStride, &Zero);
+    }
+    HkContext->VSSetShader(Shader.Get(), nullptr, 0);
+    HkBeginCapture(&Capture);
+    HkContext->DrawInstanced(HK_VERTICES, HK_INSTANCES, 0, 0);
+    HkEndCapture(&Capture, Run);
+}
+
+static BOOL
+HkGeometryTopology(
+    _In_ D3D_PRIMITIVE Primitive,
+    _Out_ D3D11_PRIMITIVE_TOPOLOGY* Topology,
+    _Out_ UINT* PerPrimitive)
+{
+    switch (Primitive)
+    {
+        case D3D_PRIMITIVE_POINT:
+            *Topology = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+            *PerPrimitive = 1;
+            return TRUE;
+        case D3D_PRIMITIVE_LINE:
+            *Topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+            *PerPrimitive = 2;
+            return TRUE;
+        case D3D_PRIMITIVE_TRIANGLE:
+            *Topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            *PerPrimitive = 3;
+            return TRUE;
+        case D3D_PRIMITIVE_LINE_ADJ:
+            *Topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ;
+            *PerPrimitive = 4;
+            return TRUE;
+        case D3D_PRIMITIVE_TRIANGLE_ADJ:
+            *Topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
+            *PerPrimitive = 6;
+            return TRUE;
+        default:
+            *Topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+            *PerPrimitive = 0;
+            return FALSE;
+    }
+}
+
+/* Draws feeder vertices as the primitive the geometry shader takes and captures what it emits */
+static VOID
+HkRunGeometry(
+    _In_ ID3DBlob* Code,
+    _In_ ID3D11ShaderReflection* Own,
+    _In_ ID3D11ShaderReflection* Ref,
+    _In_ ID3DBlob* Feeder,
+    _Out_ HK_RUN* Run)
+{
+    ComPtr<ID3D11GeometryShader> Shader;
+    ComPtr<ID3D11VertexShader> Vertex;
+    std::vector<HK_BOUND> Set;
+    ID3D11UnorderedAccessView* Uavs[HK_UAV_SLOTS] = {};
+    UINT Counts[HK_UAV_SLOTS] = {};
+    D3D11_PRIMITIVE_TOPOLOGY Topology;
+    D3D11_SHADER_DESC Desc;
+    HK_CAPTURE Capture;
+    UINT PerPrimitive;
+    UINT Emitted;
+    HRESULT hr;
+
+    Run->CreateResult = HkDevice->CreateGeometryShader(Code->GetBufferPointer(), Code->GetBufferSize(), nullptr, &Shader);
+    if (FAILED(Run->CreateResult))
+        return;
+    hr = HkDevice->CreateVertexShader(Feeder->GetBufferPointer(), Feeder->GetBufferSize(), nullptr, &Vertex);
     if (FAILED(hr))
     {
-        Run->Failure = "CreateGeometryShaderWithStreamOutput " + HkHr(hr);
+        Run->Failure = "feeder CreateVertexShader " + HkHr(hr);
+        return;
+    }
+    if (!HkGeometryTopology(Ref->GetGSInputPrimitive(), &Topology, &PerPrimitive))
+    {
+        Run->Failure = HkFormat("input primitive %d is not drawn", Ref->GetGSInputPrimitive());
+        return;
+    }
+    if (!HkCreateBindings(Ref, &Set, &Run->Failure))
+        return;
+
+    /* A strip of n vertices is written out as a list of up to 3n */
+    Ref->GetDesc(&Desc);
+    Emitted = HK_PRIMITIVES * std::max(Desc.cGSInstanceCount, 1u) * std::max(Desc.GSMaxOutputVertexCount, 1u) * 3;
+    if (!HkCreateCapture(Code, Ref, Emitted, &Capture, &Run->Failure))
+        return;
+
+    HkSetCommonState(FALSE);
+    HkBindStage(HkStageGeometry, Own, Set, Uavs, Counts);
+    HkContext->IASetPrimitiveTopology(Topology);
+    HkContext->VSSetShader(Vertex.Get(), nullptr, 0);
+    HkBeginCapture(&Capture);
+    HkContext->Draw(HK_PRIMITIVES * PerPrimitive, 0);
+    HkEndCapture(&Capture, Run);
+}
+
+/* Draws patches through a hull and domain shader pair, one of them under test, and captures the domain output */
+static VOID
+HkRunTessellation(
+    _In_ HK_STAGE Stage,
+    _In_ ID3DBlob* Code,
+    _In_ ID3D11ShaderReflection* Own,
+    _In_ ID3D11ShaderReflection* Ref,
+    _In_ ID3DBlob* PartnerCode,
+    _In_ ID3D11ShaderReflection* Partner,
+    _In_ ID3DBlob* Feeder,
+    _Out_ HK_RUN* Run)
+{
+    ComPtr<ID3D11VertexShader> Vertex;
+    ComPtr<ID3D11HullShader> Hull;
+    ComPtr<ID3D11DomainShader> Domain;
+    std::vector<HK_BOUND> Set;
+    std::vector<HK_BOUND> PartnerSet;
+    ID3D11UnorderedAccessView* Uavs[HK_UAV_SLOTS] = {};
+    UINT Counts[HK_UAV_SLOTS] = {};
+    BOOL TestingHull = Stage == HkStageHull;
+    ID3DBlob* HullCode = TestingHull ? Code : PartnerCode;
+    ID3DBlob* DomainCode = TestingHull ? PartnerCode : Code;
+    ID3D11ShaderReflection* HullRef = TestingHull ? Ref : Partner;
+    ID3D11ShaderReflection* DomainRef = TestingHull ? Partner : Ref;
+    D3D11_SHADER_DESC HullDesc;
+    HK_CAPTURE Capture;
+    HRESULT HullResult;
+    HRESULT DomainResult;
+    HRESULT hr;
+    UINT Points;
+
+    HullResult = HkDevice->CreateHullShader(HullCode->GetBufferPointer(), HullCode->GetBufferSize(), nullptr, &Hull);
+    DomainResult = HkDevice->CreateDomainShader(DomainCode->GetBufferPointer(), DomainCode->GetBufferSize(), nullptr,
+                                                &Domain);
+    Run->CreateResult = TestingHull ? HullResult : DomainResult;
+    if (FAILED(Run->CreateResult))
+        return;
+    if (FAILED(TestingHull ? DomainResult : HullResult))
+    {
+        Run->Failure = "partner shader rejected, " + HkHr(TestingHull ? DomainResult : HullResult);
+        return;
+    }
+    hr = HkDevice->CreateVertexShader(Feeder->GetBufferPointer(), Feeder->GetBufferSize(), nullptr, &Vertex);
+    if (FAILED(hr))
+    {
+        Run->Failure = "feeder CreateVertexShader " + HkHr(hr);
         return;
     }
 
+    HullRef->GetDesc(&HullDesc);
+    if (HullDesc.InputPrimitive < D3D_PRIMITIVE_1_CONTROL_POINT_PATCH ||
+        HullDesc.InputPrimitive > D3D_PRIMITIVE_32_CONTROL_POINT_PATCH)
     {
-        D3D11_BUFFER_DESC BufferDesc = {};
-        UINT Offset = 0;
-
-        BufferDesc.ByteWidth = Stride * HK_VERTICES * HK_INSTANCES;
-        BufferDesc.Usage = D3D11_USAGE_DEFAULT;
-        BufferDesc.BindFlags = D3D11_BIND_STREAM_OUTPUT;
-        hr = HkDevice->CreateBuffer(&BufferDesc, nullptr, &Stream);
-        if (FAILED(hr))
-        {
-            Run->Failure = "stream output buffer " + HkHr(hr);
-            return;
-        }
-
-        HkSetCommonState(FALSE);
-        HkBindStage(HkStageVertex, Own, Set, Uavs, Counts);
-        HkContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-        HkContext->IASetInputLayout(Layout.Get());
-        if (Vertices)
-        {
-            ID3D11Buffer* Buffer = Vertices.Get();
-            UINT Zero = 0;
-
-            HkContext->IASetVertexBuffers(0, 1, &Buffer, &VertexStride, &Zero);
-        }
-        HkContext->SOSetTargets(1, Stream.GetAddressOf(), &Offset);
-        HkContext->VSSetShader(Shader.Get(), nullptr, 0);
-        HkContext->GSSetShader(Capture.Get(), nullptr, 0);
-        HkContext->DrawInstanced(HK_VERTICES, HK_INSTANCES, 0, 0);
-        HkContext->ClearState();
-    }
-
-    Output.Name = "so";
-    Output.ElementWords = Stride / 4;
-    Output.Width = HK_VERTICES * HK_INSTANCES;
-    Output.Height = 1;
-    if (!HkReadBuffer(Stream.Get(), 4, &Output.Words))
-    {
-        Run->Failure = "readback of the stream output failed";
+        Run->Failure = HkFormat("hull input primitive %d is not a patch", HullDesc.InputPrimitive);
         return;
     }
-    Run->Outputs.push_back(Output);
+    Points = HullDesc.InputPrimitive - D3D_PRIMITIVE_1_CONTROL_POINT_PATCH + 1;
+
+    if (!HkCreateBindings(Ref, &Set, &Run->Failure) || !HkCreateBindings(Partner, &PartnerSet, &Run->Failure))
+        return;
+    if (!HkCreateCapture(DomainCode, DomainRef, HK_TESS_VERTICES, &Capture, &Run->Failure))
+        return;
+
+    HkSetCommonState(FALSE);
+    HkBindStage(Stage, Own, Set, Uavs, Counts);
+    HkBindStage(TestingHull ? HkStageDomain : HkStageHull, Partner, PartnerSet, Uavs, Counts);
+    HkContext->IASetPrimitiveTopology(
+        static_cast<D3D11_PRIMITIVE_TOPOLOGY>(D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + Points - 1));
+    HkContext->VSSetShader(Vertex.Get(), nullptr, 0);
+    HkContext->HSSetShader(Hull.Get(), nullptr, 0);
+    HkContext->DSSetShader(Domain.Get(), nullptr, 0);
+    HkBeginCapture(&Capture);
+    HkContext->Draw(HK_PATCHES * Points, 0);
+    HkEndCapture(&Capture, Run);
 }
 
 static VOID
@@ -2993,6 +3343,12 @@ HkCompareOutput(
         std::sort(Distinct.begin(), Distinct.end());
         *Text = HkFormat("match, %Iu words, %Iu distinct", Count,
                          static_cast<SIZE_T>(std::unique(Distinct.begin(), Distinct.end()) - Distinct.begin()));
+        if (Count <= 4)
+        {
+            *Text += ",";
+            for (UINT Word : Ref->Words)
+                *Text += HkFormat(" %u", Word);
+        }
         return TRUE;
     }
 
@@ -3053,6 +3409,9 @@ HkRender(
 {
     ComPtr<ID3D11ShaderReflection> RefReflection;
     ComPtr<ID3D11ShaderReflection> TestReflection;
+    ComPtr<ID3D11ShaderReflection> PartnerReflection;
+    ComPtr<ID3DBlob> PartnerCode;
+    ComPtr<ID3DBlob> PartnerErrors;
     ComPtr<ID3DBlob> Feeder;
     HK_RUN RefRun = {};
     HK_RUN TestRun = {};
@@ -3072,6 +3431,18 @@ HkRender(
     else if (Case->Target.compare(0, 3, "cs_") == 0)
     {
         Stage = HkStageCompute;
+    }
+    else if (Case->Target.compare(0, 3, "gs_") == 0)
+    {
+        Stage = HkStageGeometry;
+    }
+    else if (Case->Target.compare(0, 3, "hs_") == 0)
+    {
+        Stage = HkStageHull;
+    }
+    else if (Case->Target.compare(0, 3, "ds_") == 0)
+    {
+        Stage = HkStageDomain;
     }
     else
     {
@@ -3097,10 +3468,37 @@ HkRender(
         return FALSE;
     }
 
-    if (Stage == HkStagePixel && !HkBuildFeeder(RefReflection.Get(), RefCode, &Feeder, &Reason))
+    /* The other tessellation stage always comes from the reference compiler */
+    if (Stage == HkStageHull || Stage == HkStageDomain)
     {
-        HkAddNote(Notes, "render", "skipped " + Reason, FALSE);
-        return FALSE;
+        HK_CASE Pair = *Case;
+        HRESULT hr;
+
+        if (Case->PairEntry.empty() || Case->PairTarget.empty())
+        {
+            HkAddNote(Notes, "render", "skipped no pair= partner stage", FALSE);
+            return FALSE;
+        }
+        Pair.Entry = Case->PairEntry;
+        Pair.Target = Case->PairTarget;
+        hr = HkCompileCase(&HkRef, &Pair, Case->Flags1, &PartnerCode, &PartnerErrors);
+        if (FAILED(hr) || PartnerCode == nullptr || FAILED(HkReflect(PartnerCode.Get(), &PartnerReflection)))
+        {
+            HkAddNote(Notes, "render", "skipped partner " + Pair.Entry + " did not compile, " + HkHr(hr), FALSE);
+            return FALSE;
+        }
+    }
+
+    if (Stage == HkStagePixel || Stage == HkStageGeometry || Stage == HkStageHull || Stage == HkStageDomain)
+    {
+        ID3D11ShaderReflection* Consumer = Stage == HkStageDomain ? PartnerReflection.Get() : RefReflection.Get();
+        ID3DBlob* ConsumerCode = Stage == HkStageDomain ? PartnerCode.Get() : RefCode;
+
+        if (!HkBuildFeeder(Consumer, ConsumerCode, &Feeder, &Reason))
+        {
+            HkAddNote(Notes, "render", "skipped " + Reason, FALSE);
+            return FALSE;
+        }
     }
 
     for (UINT Pass = 0; Pass < 2; Pass++)
@@ -3114,6 +3512,11 @@ HkRender(
             HkRunPixel(Code, Own, RefReflection.Get(), Feeder.Get(), Run);
         else if (Stage == HkStageVertex)
             HkRunVertex(Code, Own, RefReflection.Get(), Run);
+        else if (Stage == HkStageGeometry)
+            HkRunGeometry(Code, Own, RefReflection.Get(), Feeder.Get(), Run);
+        else if (Stage == HkStageHull || Stage == HkStageDomain)
+            HkRunTessellation(Stage, Code, Own, RefReflection.Get(), PartnerCode.Get(), PartnerReflection.Get(),
+                              Feeder.Get(), Run);
         else
             HkRunCompute(Code, Own, RefReflection.Get(), Run);
         HkContext->ClearState();
