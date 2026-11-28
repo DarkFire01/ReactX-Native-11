@@ -3877,6 +3877,10 @@ HcGraphLinker::Run(
         hr = Fail(HC_LINK_E_TEMPS, HC_LINKER "total number of registers %u exceeds %u.", TempCount + ArrayRegisters,
                   Profile->TempRegisters);
     }
+
+    /* Level 9 targets also need the legacy shader model 2 blob */
+    if (SUCCEEDED(hr) && Linker->Target->Legacy != nullptr)
+        hr = E_NOTIMPL;
     return hr;
 }
 
