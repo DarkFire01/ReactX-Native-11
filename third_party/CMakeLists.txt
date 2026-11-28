@@ -133,11 +133,12 @@ target_include_directories(vkd3dshader
     PRIVATE ${_vkd3d}/reactx
     PRIVATE ${_vkd3d}/include/private
     PRIVATE ${_vkd3d}/libs/vkd3d-shader)
-target_compile_definitions(vkd3dshader PRIVATE
-    LIBVKD3D_SHADER_SOURCE
-    VKD3D_DEBUG_ENV=VKD3D_SHADER_DEBUG
-    _USE_MATH_DEFINES
-    _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(vkd3dshader
+    PUBLIC VKD3D_STATIC_LIBRARY
+    PRIVATE LIBVKD3D_SHADER_SOURCE
+    PRIVATE VKD3D_DEBUG_ENV=VKD3D_SHADER_DEBUG
+    PRIVATE _USE_MATH_DEFINES
+    PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(vkd3dshader PRIVATE
     /std:c17
     /utf-8

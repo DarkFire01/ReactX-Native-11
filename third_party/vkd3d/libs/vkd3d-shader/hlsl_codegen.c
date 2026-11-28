@@ -14963,7 +14963,8 @@ static enum D3D_RESOURCE_RETURN_TYPE sm4_data_type(const struct hlsl_type *type)
 {
     const struct hlsl_type *format = type->e.resource.format;
 
-    if (type->sampler_dim == HLSL_SAMPLER_DIM_STRUCTURED_BUFFER)
+    if (type->sampler_dim == HLSL_SAMPLER_DIM_STRUCTURED_BUFFER
+            || type->sampler_dim == HLSL_SAMPLER_DIM_RAW_BUFFER)
         return D3D_RETURN_TYPE_MIXED;
 
     switch (format->e.numeric.type)
@@ -15001,8 +15002,12 @@ static D3D_SHADER_INPUT_TYPE sm4_resource_type(const struct hlsl_type *type)
         case HLSL_CLASS_SAMPLER:
             return D3D_SIT_SAMPLER;
         case HLSL_CLASS_TEXTURE:
+            if (type->sampler_dim == HLSL_SAMPLER_DIM_RAW_BUFFER)
+                return D3D_SIT_BYTEADDRESS;
             return structured ? D3D_SIT_STRUCTURED : D3D_SIT_TEXTURE;
         case HLSL_CLASS_UAV:
+            if (type->sampler_dim == HLSL_SAMPLER_DIM_RAW_BUFFER)
+                return D3D_SIT_UAV_RWBYTEADDRESS;
             return structured ? D3D_SIT_UAV_RWSTRUCTURED : D3D_SIT_UAV_RWTYPED;
         default:
             break;
@@ -15096,6 +15101,7 @@ static void rdef_write_type(struct rdef_ctx *rdef, struct hlsl_type *type, bool 
 {
     const struct hlsl_type *array_type = hlsl_get_multiarray_element_type(type);
     const char *name = array_type->name ? array_type->name : "<unnamed>";
+    const char *rdef_name;
     struct rdef_type_info *type_info = &rdef->type_info[type->type_id];
     const struct hlsl_profile_info *profile = rdef->hlsl->profile;
     struct vkd3d_bytecode_buffer *buffer = &rdef->buffer;
@@ -15109,8 +15115,13 @@ static void rdef_write_type(struct rdef_ctx *rdef, struct hlsl_type *type, bool 
     if (structured && type_info->packed_bytecode_offset)
         return;
 
+    /* The Windows compiler names a scalar uint "dword" in reflection data. */
+    rdef_name = name;
+    if (array_type->class == HLSL_CLASS_SCALAR && array_type->e.numeric.type == HLSL_TYPE_UINT && !strcmp(name, "uint"))
+        rdef_name = "dword";
+
     if (profile->major_version >= 5)
-        name_offset = put_string(buffer, name);
+        name_offset = put_string(buffer, rdef_name);
 
     if (type->class == HLSL_CLASS_ARRAY)
         array_size = hlsl_get_multiarray_size(type);
@@ -15299,17 +15310,25 @@ static void sm4_generate_rdef(struct hlsl_ctx *ctx, struct vkd3d_shader_code *ou
         if (resource->regset == HLSL_REGSET_TEXTURES || resource->regset == HLSL_REGSET_UAVS)
         {
             bool structured = resource->component_type->sampler_dim == HLSL_SAMPLER_DIM_STRUCTURED_BUFFER;
+            bool raw = resource->component_type->sampler_dim == HLSL_SAMPLER_DIM_RAW_BUFFER;
             unsigned int dimx = resource->component_type->e.resource.format->e.numeric.dimx;
 
             put_u32(buffer, sm4_data_type(resource->component_type));
             put_u32(buffer, sm4_rdef_resource_dimension(resource->component_type));
 
+            /* The sample count is the structure stride for structured buffers, zero for raw ones */
             if (structured)
                 put_u32(buffer, hlsl_type_get_packed_size(resource->component_type->e.resource.format));
+            else if (raw)
+                put_u32(buffer, 0);
+            else if ((resource->component_type->sampler_dim == HLSL_SAMPLER_DIM_2DMS
+                    || resource->component_type->sampler_dim == HLSL_SAMPLER_DIM_2DMSARRAY)
+                    && resource->component_type->sample_count)
+                put_u32(buffer, resource->component_type->sample_count);
             else
-                put_u32(buffer, ~0u); /* FIXME: multisample count */
+                put_u32(buffer, ~0u);
 
-            if (!structured)
+            if (!structured && !raw)
                 flags |= (dimx - 1) << VKD3D_SM4_SIF_TEXTURE_COMPONENTS_SHIFT;
         }
         else
@@ -15430,9 +15449,9 @@ static void sm4_generate_rdef(struct hlsl_ctx *ctx, struct vkd3d_shader_code *ou
 
             if (profile->major_version >= 5)
             {
-                put_u32(buffer, 0); /* texture start */
+                put_u32(buffer, ~0u); /* texture start */
                 put_u32(buffer, 0); /* texture count */
-                put_u32(buffer, 0); /* sampler start */
+                put_u32(buffer, ~0u); /* sampler start */
                 put_u32(buffer, 0); /* sampler count */
             }
         }
