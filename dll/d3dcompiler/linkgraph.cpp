@@ -283,8 +283,7 @@ HcLinkValidSemantic(
     return TRUE;
 }
 
-/* Rules for a semantic; the entry with no name catches everything the table does not list */
-static const HC_LINK_SEMANTIC*
+const HC_LINK_SEMANTIC*
 HcLinkFindSemantic(
     _In_ const HC_LINK_SEMANTIC* const* Table,
     _In_z_ const char* Name)
@@ -488,17 +487,16 @@ HcGraphLinker::CheckPrototypes(VOID)
             const HC_LINK_PROFILE* Legacy = Linker->Target->Legacy;
             UINT Version;
 
+            /* A function has at most a vertex and a pixel flavor, so only the first two blobs count */
             Node.Legacy = nullptr;
-            for (UINT Index = 0; Index < Container.GetChunkCount(); Index++)
+            for (UINT Index = Container.Find(HC_TAG_AON9), Seen = 0; Index != MAXUINT && Seen < 2;
+                 Index = Container.Find(HC_TAG_AON9, Index + 1), Seen++)
             {
                 const BYTE* Chunk = Container.GetData(Index);
-                UINT Program;
 
-                if (Container.GetTag(Index) != HC_TAG_AON9 || Container.GetSize(Index) < 0x24)
-                    continue;
-                Program = HcReadUint(Chunk + 4) >> 16;
-                if ((Program == 0xFFFE && Legacy->ProgramType == D3D10_SB_VERTEX_SHADER) ||
-                    (Program == 0xFFFF && Legacy->ProgramType == D3D10_SB_PIXEL_SHADER))
+                if (Container.GetSize(Index) < 0x24)
+                    break;
+                if (HcLinkLegacyCodeMatches(HcReadUint(Chunk + 4), Legacy->ProgramType == D3D10_SB_PIXEL_SHADER))
                 {
                     Node.Legacy = Chunk;
                     break;
@@ -937,6 +935,10 @@ HcGraphLinker::FinalizeSignature(
             return Linker->Error(HC_LINK_E_CLIP_TARGET, HC_LINKER "clipplanes can only specified for Vertex shaders");
         }
     }
+
+    hr = VerifyLegacySignature(Input);
+    if (FAILED(hr))
+        return hr;
 
     if (Input)
     {
@@ -1966,8 +1968,22 @@ HcGraphLinker::AllocateRegisters(VOID)
                 {
                     const HC_GRAPH_EDGE* Edge = Param.Graph->Incoming[0];
                     HC_LINK_PARAM* Source = SourceOf(Edge);
+                    BOOL Share = Source != nullptr && HcLinkPassingType(Source->Type) == HcLinkPassingType(Param.Type);
 
-                    if (Source != nullptr && HcLinkPassingType(Source->Type) == HcLinkPassingType(Param.Type))
+                    /* Without free swizzles only in order components can be read where they were written */
+                    if ((Profile->Major < 4 || !Profile->Swizzles) && (Profile->Major != 2 || !HcLinkInOrder(Edge->SourceComponents)))
+                        Share = FALSE;
+                    if (Share && Linker->Target->Legacy != nullptr)
+                    {
+                        UCHAR Lanes[4];
+
+                        for (UINT Component = 0; Component < 4; Component++)
+                            Lanes[Component] = Source->Producer[Row].Live[Component] ? (UCHAR)Component : HC_NO_COMPONENT;
+                        if (!Read->Forward || (!Profile->Swizzles && !HcLinkInOrder(Lanes)))
+                            Share = FALSE;
+                    }
+
+                    if (Share)
                     {
                         const HC_LINK_REG& From = Source->Producer[Row];
 
@@ -2117,13 +2133,20 @@ HcGraphLinker::AllocateRegisters(VOID)
                             Coalesce = FALSE;
                     }
 
-                    if (Coalesce && Written->Whole)
+                    if (Coalesce && (Written->Whole || Profile->Major < 4 || !Profile->Swizzles))
                     {
                         for (UINT Component = 0; Component < Param.Columns; Component++)
                         {
                             if (Written->Order[Component] != Target->Consumer[Row].Order[Component])
                                 Coalesce = FALSE;
                         }
+                    }
+
+                    /* Level 9 pixel outputs are only written in place by a plain full copy */
+                    if (Coalesce && (Profile->Major < 4 || !Profile->Swizzles) && Profile->ProgramType == D3D10_SB_PIXEL_SHADER &&
+                        (!HcLinkIsIdentity(Edge->SourceComponents) || !Written->Forward))
+                    {
+                        Coalesce = FALSE;
                     }
 
                     if (Coalesce)
@@ -2267,6 +2290,13 @@ HcGraphLinker::AllocateRegisters(VOID)
         }
 
         FreeRegisters(Position);
+    }
+
+    if (Profile->Major == 2 && Profile->ProgramType == D3D10_SB_PIXEL_SHADER)
+    {
+        hr = AllocateLegacyOutputs(Last);
+        if (FAILED(hr))
+            return hr;
     }
 
     if (Nodes.size() == 2 && Profile->Major >= 4 && !Linker->ClipPlanes.empty() && PositionParam != nullptr &&
@@ -3561,9 +3591,21 @@ HcGraphLinker::Run(
                   Profile->TempRegisters);
     }
 
-    /* Level 9 targets also need the legacy shader model 2 blob */
+    /* Level 9 targets also carry the shader model 2 code, linked again with the level 9 limits */
     if (SUCCEEDED(hr) && Linker->Target->Legacy != nullptr)
-        hr = E_NOTIMPL;
+    {
+        Profile = Linker->Target->Legacy;
+        hr = AnalyzeLegacy();
+        if (SUCCEEDED(hr))
+        {
+            Slots.assign(Profile->TempRegisters, HC_LINK_SLOT());
+            HighestLive = -1;
+            HighestUsed = -1;
+            hr = AllocateRegisters();
+        }
+        if (SUCCEEDED(hr))
+            hr = EmitLegacy(Writer);
+    }
     return hr;
 }
 

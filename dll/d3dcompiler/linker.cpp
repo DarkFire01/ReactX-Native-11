@@ -365,6 +365,7 @@ HcFunctionLinker::Error(
     va_start(Arguments, Format);
     Messages += HcFormat("error X%u: ", Number) + HcFormatV(Format, Arguments) + "\n";
     va_end(Arguments);
+    Reported = TRUE;
     return E_FAIL;
 }
 

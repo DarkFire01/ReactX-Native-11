@@ -22,6 +22,7 @@ nt_add_usermode_dll(d3dcompiler_47
         intrin.cpp
         lexer.cpp
         libreflect.cpp
+        link9.cpp
         linkcode.cpp
         linker.cpp
         linkgraph.cpp

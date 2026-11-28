@@ -54,6 +54,8 @@ struct HC_LINK_REG
     BOOL Reduced = FALSE;
     BOOL Valid = FALSE;
     UINT MinPrecision = 0;
+    /* Level 9: the neighbor may read or write the register in place */
+    BOOL Forward = TRUE;
 
     VOID Refresh(VOID);
     VOID SetLive(_In_ UINT Component);
@@ -136,6 +138,10 @@ struct HC_LINK_NODE
     UINT OutputRows = 0;
     UINT ImmediateBase = 0;
 
+    /* Level 9: shader sampler and constant registers of the function, mapped to the linked ones */
+    std::vector<UINT> LegacySamplers;
+    std::vector<UINT> LegacyConstants[3];
+
     BOOL IsInput(VOID) const { return Graph->Kind == HcNodeInput; }
     BOOL IsOutput(VOID) const { return Graph->Kind == HcNodeOutput; }
 };
@@ -171,6 +177,45 @@ struct HC_LINK_ARRAY
 {
     UINT Size = 0;
     UINT Mask = 0;
+};
+
+/* Level 9 constant tables: float vectors, booleans and integers */
+enum HC_LEGACY_TABLE
+{
+    HcLegacyVectors,
+    HcLegacyBools,
+    HcLegacyInts,
+};
+
+/* What a level 9 constant register holds */
+enum HC_LEGACY_SOURCE
+{
+    HcLegacyBufferVector,
+    HcLegacyBufferBool,
+    HcLegacyBufferInt,
+    HcLegacyLiteralVector,
+    HcLegacyLiteralBool,
+    HcLegacyLiteralInt,
+    HcLegacyPositionOffset,
+};
+
+/*
+ * A level 9 constant register. Buffer backed entries keep the slot and component in Data[0],
+ * the buffer entry in Data[1], the register count in Data[2] and the conversions in Data[3];
+ * literals keep their four values.
+ */
+struct HC_LEGACY_CONSTANT
+{
+    UINT Id;
+    UINT Source;
+    UINT Data[4];
+};
+
+/* A level 9 sampler register: the linked sampler and resource slots it combines */
+struct HC_LEGACY_SAMPLER
+{
+    UINT Sampler;
+    UINT Resource;
 };
 
 /* String and table pool of an RDEF or signature chunk */
@@ -239,6 +284,28 @@ HcLinkHeapSort(
     }
 }
 
+/* Rules for a semantic; the entry with no name catches everything the table does not list */
+const HC_LINK_SEMANTIC*
+HcLinkFindSemantic(
+    _In_ const HC_LINK_SEMANTIC* const* Table,
+    _In_z_ const char* Name);
+
+/* TRUE when Lanes lists components 0 to n in order and nothing after them */
+BOOL
+HcLinkInOrder(
+    _In_reads_(4) const UCHAR* Lanes);
+
+/* TRUE when Lanes is exactly x, y, z, w */
+BOOL
+HcLinkIsIdentity(
+    _In_reads_(4) const UCHAR* Lanes);
+
+/* TRUE when the version token of level 9 code is for the pixel or vertex stage Pixel names */
+BOOL
+HcLinkLegacyCodeMatches(
+    _In_ UINT Version,
+    _In_ BOOL Pixel);
+
 /* All the state one Link of a function linking graph needs */
 class HcGraphLinker
 {
@@ -286,6 +353,32 @@ private:
     HC_LINK_PARAM* SourceOf(_In_ const HC_GRAPH_EDGE* Edge);
     HC_LINK_PARAM* DestinationOf(_In_ const HC_GRAPH_EDGE* Edge);
 
+    /* Level 9 legacy code, link9.cpp */
+    HRESULT VerifyLegacySignature(_In_ BOOL Input);
+    HRESULT AnalyzeLegacy(VOID);
+    HRESULT AnalyzeLegacyCode(_Inout_ HC_LINK_NODE* Node);
+    HRESULT CheckLegacyReads(VOID);
+    HRESULT RecordLegacyBuffer(_In_ UINT Slot, _In_ UINT Entry, _In_ UINT Conversion, _In_ UINT Source, _Out_ UINT* Id);
+    HRESULT RecordLegacyScalar(_In_ UINT Table, _In_ UINT Source, _In_ UINT Slot, _In_ UINT Entry, _In_ UINT Component,
+                               _Out_ UINT* Id);
+    HRESULT RecordLegacyLiteral(_In_ UINT Table, _In_ UINT Source, _In_reads_(4) const UINT* Values, _In_ BOOL Share,
+                                _Out_ UINT* Id);
+    VOID SortLegacyConstants(VOID);
+    UINT CountLegacyRanges(_In_ UINT Table) const;
+    HRESULT AllocateLegacyOutputs(_In_ UINT Last);
+    HRESULT EmitLegacy(_Inout_ HcContainerWriter* Writer);
+    HRESULT EmitLegacyCode(VOID);
+    HRESULT EmitLegacyDefinitions(VOID);
+    VOID EmitLegacyDeclarations(VOID);
+    HRESULT EmitLegacyFunction(_In_ HC_LINK_NODE* Node);
+    HRESULT RemapLegacyOperand(_In_ const HC_LINK_NODE* Node, _In_ UINT Opcode, _In_ UINT Index, _Inout_ UINT* Token);
+    VOID EmitLegacyNodeMovs(_In_ HC_LINK_NODE* Node);
+    VOID EmitLegacyMov(_In_ const HC_LINK_REG& Destination, _In_reads_(4) const UCHAR* DestinationLanes,
+                       _In_ const HC_LINK_REG& Source, _In_reads_(4) const UCHAR* SourceLanes);
+    VOID EmitPositionOffset(_In_ const HC_LINK_REG& Source);
+    VOID EmitLegacyInstruction(_In_ UINT Token, _In_reads_(Count) const UINT* Operands, _In_ UINT Count);
+    VOID CheckLegacyRead(_In_ UINT Source, _In_ UINT Lanes);
+
     HcFunctionLinker* Linker;
     const HC_LINK_PROFILE* Profile = nullptr;
     HcCallGraph* Graph = nullptr;
@@ -315,4 +408,12 @@ private:
     UINT TempCount = 0;
     UINT ArrayRegisters = 0;
     std::vector<UINT> Code;
+
+    /* Level 9 state */
+    std::vector<HC_LEGACY_SAMPLER> LegacySamplers;
+    std::vector<HC_LEGACY_CONSTANT> LegacyConstants[3];
+    std::vector<UINT> LegacyOrder[3];
+    std::vector<UINT> LegacyCode;
+    /* Temp components the level 9 code has written so far */
+    std::vector<UCHAR> LegacyWritten;
 };

@@ -150,6 +150,8 @@ public:
     std::vector<HC_LINK_VIEW> ResourceViews;
     std::vector<HC_LINK_VIEW> UavViews;
     UINT64 FeatureFlags = 0;
+    /* Set by the first error this linker reports and never cleared; level 9 links fail once it is set */
+    BOOL Reported = FALSE;
 
 private:
     ~HcFunctionLinker(VOID);
