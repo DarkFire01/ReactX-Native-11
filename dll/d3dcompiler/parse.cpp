@@ -895,6 +895,8 @@ HcParser::ParseSemanticsAndRegisters(
 {
     while (!Fatal && IsPunct(":"))
     {
+        HC_LOCATION Colon = Here();
+
         Advance();
 
         if (IsWord("register"))
@@ -1008,7 +1010,10 @@ HcParser::ParseSemanticsAndRegisters(
         if (Semantic != nullptr)
         {
             Semantic->Text = Peek().Text;
+            /* Messages about the semantic cover it from the colon on */
             Semantic->Location = Peek().Location;
+            Semantic->Location.Line = Colon.Line;
+            Semantic->Location.Column = Colon.Column;
             HcSplitSemantic(*Semantic);
         }
         Advance();

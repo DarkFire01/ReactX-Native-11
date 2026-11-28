@@ -206,6 +206,10 @@ private:
     std::map<HC_VARIABLE*, UINT> IndexableIds;
     std::map<const void*, UINT> IcbRows;
     HC_LOCATION CallLocation;
+    /* Where the semantic of the element being added was written */
+    HC_LOCATION SemanticWhere;
+    std::string SemanticText;
+    BOOL Mismatched = FALSE;
     UINT UndefinedValue = HC_NONE;
     BOOL Uninitialized = FALSE;
     /* Elements go to the patch constant signature and inputs come from this space */
@@ -4878,6 +4882,23 @@ HcLowerer::MakeElement(
 
         for (CHAR& Letter : Upper)
             Letter = (CHAR)toupper((UCHAR)Letter);
+
+        /* Shader model 2 and 3 name their positions, colors and depth without the SV_ prefix */
+        if (Model.LegacyMajor != 0 && Output && Model.Stage == 'p' && (Upper == "COLOR" || Upper == "DEPTH"))
+            Element.SystemValue = Upper == "COLOR" ? D3D_NAME_TARGET : D3D_NAME_DEPTH;
+        if (Model.LegacyMajor != 0 && Output && Model.Stage == 'v' && Upper == "POSITION")
+            Element.SystemValue = D3D_NAME_POSITION;
+
+        if (Output && Model.Stage == 'p' && Element.SystemValue == D3D_NAME_UNDEFINED)
+        {
+            std::string Profile = Model.Level9 ? HcFormat("ps_4_0_level_9_%u", Model.LegacyMinor)
+                                               : HcFormat("ps_%u_%u", Model.Major, Model.Minor);
+
+            if (!Mismatched)
+                Diag.Error(&SemanticWhere, 4502, "invalid %s output semantic '%s'", Profile.c_str(), SemanticText.c_str());
+            Mismatched = TRUE;
+            Failed = TRUE;
+        }
         if (Upper == "SV_TESSFACTOR")
         {
             if (Ir.Domain == 1)
@@ -5484,6 +5505,12 @@ HcLowerer::AddElements(
     _Inout_ UINT& NextIndex,
     _In_ BOOL Inherit)
 {
+    if (!Semantic.Text.empty())
+    {
+        SemanticWhere = Semantic.Location;
+        SemanticText = Semantic.Text;
+    }
+
     if (Type->Shape == HcShapeStruct)
     {
         for (const HC_FIELD& Field : Type->Struct->Fields)

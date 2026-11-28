@@ -39,6 +39,23 @@ struct HC_L9_REG
     BOOL Absolute = FALSE;
 };
 
+/* An input or output declaration of shader models 2 and 3 */
+struct HC_L9_DCL
+{
+    HC_L9_REG Reg;
+    UINT Usage = 0;
+    UINT UsageIndex = 0;
+    UINT Mask = 0xF;
+};
+
+/* A uniform and the float registers it got */
+struct HC_L9_CONSTANT
+{
+    const HC_VARIABLE* Variable = nullptr;
+    UINT Register = 0;
+    UINT Count = 0;
+};
+
 /* What a temp lane holds after a comparison was turned into arithmetic */
 enum HC_L9_CONDITION
 {
@@ -55,13 +72,15 @@ class HcLegacyTranslator
 {
 public:
     HcLegacyTranslator(
+        _In_ const HcProgram& Program,
         _In_ const HcIr& Ir,
         _In_ const HC_SHADER_CODE& Code,
         _In_ const HC_TARGET& Target,
         _In_ UINT RuntimeSlot,
         _Inout_ HcDiagnostics& Diag)
-        : Ir(Ir), Code(Code), Target(Target), RuntimeSlot(RuntimeSlot), Diag(Diag)
+        : Program2(Program), Ir(Ir), Code(Code), Target(Target), RuntimeSlot(RuntimeSlot), Diag(Diag)
     {
+        Native = Target.LegacyMajor != 0;
     }
 
     BOOL Run(_Out_ std::vector<BYTE>& Chunk);
@@ -69,6 +88,9 @@ public:
 private:
     BOOL Scan(VOID);
     VOID MapRegisters(VOID);
+    BOOL MapNative(VOID);
+    VOID MapUniforms(VOID);
+    VOID ConstantTable(_In_ UINT Version, _Inout_ std::vector<UINT>& Tokens);
     VOID ComputeLiveness(VOID);
     BOOL Translate(_In_ const HC_SM4_INSTRUCTION& Inst);
     BOOL Compare(_In_ const HC_SM4_INSTRUCTION& Inst, _In_ HC_L9_CONDITION Kind, _In_ BOOL Swap);
@@ -94,12 +116,21 @@ private:
     static UINT DestToken(_In_ const HC_L9_REG& Reg, _In_ UINT Mask, _In_ BOOL Saturate);
     static UINT SourceToken(_In_ const HC_L9_REG& Reg);
 
+    const HcProgram& Program2;
     const HcIr& Ir;
     const HC_SHADER_CODE& Code;
     const HC_TARGET& Target;
     UINT RuntimeSlot;
     HcDiagnostics& Diag;
     BOOL Pixel = FALSE;
+    /* Shader model 2 and 3 targets rather than feature level 9 */
+    BOOL Native = FALSE;
+    std::set<std::pair<UINT, UINT>> RegistersRead;
+    std::map<std::pair<UINT, UINT>, const HC_VARIABLE*> Owner;
+    std::map<std::pair<UINT, UINT>, UINT> NativeConstant;
+    std::vector<HC_L9_CONSTANT> Uniforms;
+    std::map<UINT, HC_L9_DCL> NativeInputs;
+    std::map<UINT, HC_L9_DCL> NativeOutputs;
     /* ps_2_x and vs_2_x read any swizzle; ps_2_0 only replicates or the identity */
     BOOL AnySwizzle = FALSE;
 
@@ -303,7 +334,16 @@ HcLegacyTranslator::Source(
             memcpy(Swizzle, Operand.Swizzle, sizeof(Swizzle));
             break;
         case D3D10_SB_OPERAND_TYPE_INPUT:
-            if (Pixel)
+            if (Native)
+            {
+                auto Found = NativeInputs.find((UINT)Operand.Index[0].Value);
+
+                if (Found == NativeInputs.end())
+                    return Unsupported("reading this input");
+                Reg->File = Found->second.Reg.File;
+                Reg->Index = Found->second.Reg.Index;
+            }
+            else if (Pixel)
             {
                 auto Found = InputMap.find((UINT)Operand.Index[0].Value);
 
@@ -327,7 +367,9 @@ HcLegacyTranslator::Source(
             if (Operand.Index[1].Representation != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
                 return Unsupported("relative constant buffer addressing");
             Reg->File = HC_L9_CONST;
-            if (Slot == RuntimeSlot)
+            if (Native)
+                Reg->Index = NativeConstant[std::make_pair(Slot, Register)];
+            else if (Slot == RuntimeSlot)
                 Reg->Index = RuntimeTarget;
             else
                 Reg->Index = RangeTarget[Slot] + Register - Ranges[Slot].first;
@@ -374,7 +416,7 @@ HcLegacyTranslator::Dest(
         {
             UINT Register = (UINT)Operand.Index[0].Value;
 
-            if (Pixel)
+            if (Pixel && OutputTemp.count(Register))
             {
                 Reg->Index = OutputTemp[Register];
                 return TRUE;
@@ -1114,6 +1156,288 @@ HcLegacyTranslator::ComputeLiveness(VOID)
     }
 }
 
+
+/* D3DDECLUSAGE of a semantic name, or HC_NONE */
+static UINT
+HcLegacyUsage(
+    _In_ const std::string& Name)
+{
+    static const struct
+    {
+        PCSTR Name;
+        UINT Usage;
+    } Usages[] = {
+        { "POSITION", D3DDECLUSAGE_POSITION }, { "SV_POSITION", D3DDECLUSAGE_POSITION },
+        { "BLENDWEIGHT", D3DDECLUSAGE_BLENDWEIGHT }, { "BLENDINDICES", D3DDECLUSAGE_BLENDINDICES },
+        { "NORMAL", D3DDECLUSAGE_NORMAL }, { "PSIZE", D3DDECLUSAGE_PSIZE }, { "TEXCOORD", D3DDECLUSAGE_TEXCOORD },
+        { "TANGENT", D3DDECLUSAGE_TANGENT }, { "BINORMAL", D3DDECLUSAGE_BINORMAL },
+        { "TESSFACTOR", D3DDECLUSAGE_TESSFACTOR }, { "POSITIONT", D3DDECLUSAGE_POSITIONT },
+        { "COLOR", D3DDECLUSAGE_COLOR }, { "SV_TARGET", D3DDECLUSAGE_COLOR }, { "FOG", D3DDECLUSAGE_FOG },
+        { "DEPTH", D3DDECLUSAGE_DEPTH }, { "SV_DEPTH", D3DDECLUSAGE_DEPTH },
+    };
+    std::string Upper = Name;
+
+    for (CHAR& Letter : Upper)
+        Letter = (CHAR)toupper((UCHAR)Letter);
+    for (const auto& Entry : Usages)
+    {
+        if (Upper == Entry.Name)
+            return Entry.Usage;
+    }
+    return HC_NONE;
+}
+
+/* Registers and declarations of a shader model 2 or 3 target, from the semantics */
+BOOL
+HcLegacyTranslator::MapNative(VOID)
+{
+    for (const HC_IR_ELEMENT& Element : Ir.Inputs)
+    {
+        UINT Usage = HcLegacyUsage(Element.Name);
+        HC_L9_DCL Dcl;
+
+        if (Usage == HC_NONE)
+            return Unsupported("this input semantic");
+        Dcl.Usage = Usage;
+        Dcl.UsageIndex = Element.Index;
+        Dcl.Mask = Target.Stage == 'v' ? 0xF : ((1u << Element.Components) - 1) << Element.FirstComponent;
+        if (Target.Stage == 'p' && Target.LegacyMajor < 3)
+        {
+            /* ps_2_0 reads texture coordinates from t# and colors from v# */
+            Dcl.Reg.File = Usage == D3DDECLUSAGE_COLOR ? HC_L9_INPUT : HC_L9_TEXTURE;
+            Dcl.Reg.Index = Element.Index;
+            if (Usage != D3DDECLUSAGE_COLOR && Usage != D3DDECLUSAGE_TEXCOORD)
+                return Unsupported("this pixel shader input semantic");
+        }
+        else
+        {
+            Dcl.Reg.File = HC_L9_INPUT;
+            Dcl.Reg.Index = Element.Register;
+        }
+        if (NativeInputs.count(Element.Register))
+            NativeInputs[Element.Register].Mask |= Dcl.Mask;
+        else
+            NativeInputs[Element.Register] = Dcl;
+    }
+
+    for (const HC_IR_ELEMENT& Element : Ir.Outputs)
+    {
+        UINT Usage = HcLegacyUsage(Element.Name);
+        HC_L9_REG Reg;
+
+        if (Usage == HC_NONE)
+            return Unsupported("this output semantic");
+        if (Target.Stage == 'p')
+        {
+            Reg.File = Usage == D3DDECLUSAGE_DEPTH ? 9 : HC_L9_COLOROUT;
+            Reg.Index = Usage == D3DDECLUSAGE_DEPTH ? 0 : Element.Index;
+            OutputMap[Element.Register] = Reg;
+            continue;
+        }
+        if (Target.LegacyMajor >= 3)
+        {
+            HC_L9_DCL Dcl;
+
+            Reg.File = HC_L9_TEXCRDOUT;
+            Reg.Index = Element.Register;
+            Dcl.Reg = Reg;
+            Dcl.Usage = Usage;
+            Dcl.UsageIndex = Element.Index;
+            Dcl.Mask = ((1u << Element.Components) - 1) << Element.FirstComponent;
+            if (NativeOutputs.count(Element.Register))
+                NativeOutputs[Element.Register].Mask |= Dcl.Mask;
+            else
+                NativeOutputs[Element.Register] = Dcl;
+            OutputMap[Element.Register] = Reg;
+            continue;
+        }
+
+        /* vs_2_0 has fixed output registers per semantic */
+        if (Usage == D3DDECLUSAGE_POSITION)
+        {
+            Reg.File = HC_L9_RASTOUT;
+        }
+        else if (Usage == D3DDECLUSAGE_FOG || Usage == D3DDECLUSAGE_PSIZE)
+        {
+            Reg.File = HC_L9_RASTOUT;
+            Reg.Index = Usage == D3DDECLUSAGE_FOG ? 1 : 2;
+        }
+        else if (Usage == D3DDECLUSAGE_COLOR)
+        {
+            Reg.File = 5;
+            Reg.Index = Element.Index;
+        }
+        else if (Usage == D3DDECLUSAGE_TEXCOORD)
+        {
+            Reg.File = HC_L9_TEXCRDOUT;
+            Reg.Index = Element.Index;
+        }
+        else
+        {
+            return Unsupported("this vertex shader output semantic");
+        }
+        OutputMap[Element.Register] = Reg;
+    }
+
+    return TRUE;
+}
+
+/* Uniforms the code reads get float registers, the biggest first, in declaration order otherwise */
+VOID
+HcLegacyTranslator::MapUniforms(VOID)
+{
+    std::vector<std::pair<const HC_VARIABLE*, UINT>> Used;
+    UINT Next = 0;
+
+    for (UINT Index = 0; Index < Code.BufferSlot.size(); Index++)
+    {
+        HC_BUFFER* Buffer = Program2.Buffers[Index];
+
+        if (Code.BufferSlot[Index] == HC_NONE)
+            continue;
+        for (HC_VARIABLE* Variable : Buffer->Variables)
+        {
+            UINT Start = Variable->Offset / 16;
+            UINT Last = HC_NONE;
+
+            for (auto& Read : RegistersRead)
+            {
+                if (Read.first == Code.BufferSlot[Index] && Read.second >= Start &&
+                    Read.second < Start + (Variable->Size + 15) / 16)
+                {
+                    Last = Last == HC_NONE ? Read.second : std::max(Last, Read.second);
+                }
+            }
+            if (Last != HC_NONE)
+                Used.emplace_back(Variable, Last - Start + 1);
+            for (UINT Register = Start; Last != HC_NONE && Register <= Last; Register++)
+                Owner[std::make_pair(Code.BufferSlot[Index], Register)] = Variable;
+        }
+    }
+
+    std::stable_sort(Used.begin(), Used.end(), [](const std::pair<const HC_VARIABLE*, UINT>& Left,
+                                                  const std::pair<const HC_VARIABLE*, UINT>& Right) {
+        return Left.second > Right.second;
+    });
+    for (auto& Entry : Used)
+    {
+        HC_L9_CONSTANT Constant;
+
+        Constant.Variable = Entry.first;
+        Constant.Register = Next;
+        Constant.Count = Entry.second;
+        Uniforms.push_back(Constant);
+        Next += Entry.second;
+    }
+    DefBase = Next;
+
+    for (auto& Read : RegistersRead)
+    {
+        auto Found = Owner.find(Read);
+
+        if (Found == Owner.end())
+            continue;
+        for (const HC_L9_CONSTANT& Constant : Uniforms)
+        {
+            if (Constant.Variable == Found->second)
+                NativeConstant[Read] = Constant.Register + Read.second - Found->second->Offset / 16;
+        }
+    }
+}
+
+/* The constant table comment that describes the uniforms */
+VOID
+HcLegacyTranslator::ConstantTable(
+    _In_ UINT Version,
+    _Inout_ std::vector<UINT>& Tokens)
+{
+    std::vector<BYTE> Table(28, 0);
+    std::vector<const HC_L9_CONSTANT*> Sorted;
+    static const char Creator[] = "Microsoft (R) HLSL Shader Compiler 10.1";
+    char Profile[16];
+    UINT Header[7];
+
+    for (const HC_L9_CONSTANT& Constant : Uniforms)
+        Sorted.push_back(&Constant);
+    std::sort(Sorted.begin(), Sorted.end(), [](const HC_L9_CONSTANT* Left, const HC_L9_CONSTANT* Right) {
+        return Left->Variable->Name < Right->Variable->Name;
+    });
+
+    auto Align = [&]() {
+        while (Table.size() % 4)
+            Table.push_back(0xAB);
+    };
+    auto Put = [&](size_t At, const void* Data, size_t Size) { memcpy(Table.data() + At, Data, Size); };
+
+    Table.resize(28 + 20 * Sorted.size(), 0);
+    for (size_t Index = 0; Index < Sorted.size(); Index++)
+    {
+        const HC_L9_CONSTANT* Constant = Sorted[Index];
+        const HC_TYPE* Type = Constant->Variable->Type;
+        UINT Elements = 1;
+        USHORT Info[4] = { 2, (USHORT)Constant->Register, (USHORT)Constant->Count, 0 };
+        UINT NameAt;
+        UINT TypeAt;
+        USHORT TypeInfo[6];
+        UINT Members = 0;
+
+        if (Type->Shape == HcShapeArray)
+        {
+            Elements = Type->Count;
+            Type = Type->Element;
+        }
+
+        NameAt = (UINT)Table.size();
+        Table.insert(Table.end(), Constant->Variable->Name.begin(), Constant->Variable->Name.end());
+        Table.push_back(0);
+        Align();
+        TypeAt = (UINT)Table.size();
+
+        TypeInfo[0] = (USHORT)(Type->Shape == HcShapeScalar   ? D3D_SVC_SCALAR
+                               : Type->Shape == HcShapeVector ? D3D_SVC_VECTOR
+                               : (Type->Modifiers & HC_TYPE_ROW_MAJOR) ? D3D_SVC_MATRIX_ROWS
+                                                                        : D3D_SVC_MATRIX_COLUMNS);
+        TypeInfo[1] = (USHORT)(Type->Base == HcBaseInt ? D3D_SVT_INT : Type->Base == HcBaseBool ? D3D_SVT_BOOL : D3D_SVT_FLOAT);
+        TypeInfo[2] = (USHORT)Type->Rows;
+        TypeInfo[3] = (USHORT)Type->Columns;
+        TypeInfo[4] = (USHORT)Elements;
+        TypeInfo[5] = 0;
+        Table.resize(Table.size() + 16, 0);
+        Put(TypeAt, TypeInfo, sizeof(TypeInfo));
+        Put(TypeAt + 12, &Members, sizeof(Members));
+
+        UINT Zero = 0;
+        Put(28 + 20 * Index, &NameAt, 4);
+        Put(28 + 20 * Index + 4, Info, sizeof(Info));
+        Put(28 + 20 * Index + 12, &TypeAt, 4);
+        Put(28 + 20 * Index + 16, &Zero, 4);
+    }
+
+    sprintf_s(Profile, "%cs_%u_0", Target.Stage, Target.LegacyMajor);
+    Header[6] = (UINT)Table.size();
+    Table.insert(Table.end(), Profile, Profile + strlen(Profile) + 1);
+    Header[1] = (UINT)Table.size();
+    Table.insert(Table.end(), Creator, Creator + sizeof(Creator));
+    Align();
+
+    Header[0] = 28;
+    Header[2] = Version;
+    Header[3] = (UINT)Sorted.size();
+    Header[4] = Sorted.empty() ? 0 : 28;
+    Header[5] = Target.Flags1 | D3DCOMPILE_NO_PRESHADER;
+    Put(0, Header, sizeof(Header));
+
+    Tokens.push_back(D3DSIO_COMMENT | ((UINT)(Table.size() / 4 + 1) << 16));
+    Tokens.push_back(HC_FOURCC('C', 'T', 'A', 'B'));
+    for (size_t At = 0; At < Table.size(); At += 4)
+    {
+        UINT Word;
+
+        memcpy(&Word, Table.data() + At, 4);
+        Tokens.push_back(Word);
+    }
+}
+
 /* Reads the program and collects what the register mappings need */
 BOOL
 HcLegacyTranslator::Scan(VOID)
@@ -1158,6 +1482,7 @@ HcLegacyTranslator::Scan(VOID)
 
                 if (Slot == RuntimeSlot)
                     continue;
+                RegistersRead.insert(std::make_pair(Slot, Register));
                 auto Found = Ranges.find(Slot);
                 if (Found == Ranges.end())
                     Ranges[Slot] = std::make_pair(Register, Register);
@@ -1190,7 +1515,11 @@ HcLegacyTranslator::MapRegisters(VOID)
     }
     DefBase = Next;
 
-    if (Pixel)
+    if (Native)
+    {
+        MapUniforms();
+    }
+    else if (Pixel)
     {
         UINT Texture = 0;
         std::set<UINT> Registers;
@@ -1236,7 +1565,7 @@ HcLegacyTranslator::MapRegisters(VOID)
 
     /* Pixel outputs live in the lowest temp that is free from their first write on */
     ComputeLiveness();
-    if (!Pixel)
+    if (!Pixel || (Native && Target.LegacyMajor >= 3))
         return;
 
     for (UINT Position = 0; Position < Program.size(); Position++)
@@ -1301,6 +1630,8 @@ HcLegacyTranslator::Run(
 
     if (!Scan())
         return FALSE;
+    if (Native && !MapNative())
+        return FALSE;
     MapRegisters();
 
     AnySwizzle = !Pixel || Target.LegacyMinor >= 3;
@@ -1324,8 +1655,13 @@ HcLegacyTranslator::Run(
         Emit(D3DSIO_MOV, Dst, OutputMask[Output.first], FALSE, &Value, 1);
     }
 
-    Version = (Pixel ? 0xFFFF0000u : 0xFFFE0000u) | 0x200 | (Target.LegacyMinor >= 3 ? 1 : 0);
+    if (Native)
+        Version = (Pixel ? 0xFFFF0000u : 0xFFFE0000u) | (Target.LegacyMajor << 8);
+    else
+        Version = (Pixel ? 0xFFFF0000u : 0xFFFE0000u) | 0x200 | (Target.LegacyMinor >= 3 ? 1 : 0);
     Code2.push_back(Version);
+    if (Native)
+        ConstantTable(Version, Code2);
 
     for (UINT Def = 0; Def < DefValues.size(); Def++)
     {
@@ -1338,7 +1674,24 @@ HcLegacyTranslator::Run(
         Code2.insert(Code2.end(), DefValues[Def].begin(), DefValues[Def].end());
     }
 
-    if (Pixel)
+    if (Native)
+    {
+        for (const auto* List : { &NativeInputs, &NativeOutputs })
+        {
+            for (auto& Entry : *List)
+            {
+                const HC_L9_DCL& Dcl = Entry.second;
+                BOOL Usage = !(Pixel && Target.LegacyMajor < 3);
+
+                if (List == &NativeInputs && !InputsRead.count(Entry.first))
+                    continue;
+                Code2.push_back(D3DSIO_DCL | (2 << D3DSI_INSTLENGTH_SHIFT));
+                Code2.push_back(0x80000000u | (Usage ? Dcl.Usage | (Dcl.UsageIndex << D3DSP_DCL_USAGEINDEX_SHIFT) : 0));
+                Code2.push_back(DestToken(Dcl.Reg, Dcl.Mask, FALSE));
+            }
+        }
+    }
+    else if (Pixel)
     {
         for (auto& Input : InputMap)
         {
@@ -1386,6 +1739,14 @@ HcLegacyTranslator::Run(
 
     Code2.insert(Code2.end(), Body.begin(), Body.end());
     Code2.push_back(D3DSIO_END);
+
+    /* Shader model 2 and 3 targets return the bare token stream */
+    if (Native)
+    {
+        Chunk.resize(Code2.size() * sizeof(UINT));
+        memcpy(Chunk.data(), Code2.data(), Chunk.size());
+        return TRUE;
+    }
 
     /* Header, then the sampler, constant, integer, boolean and runtime tables, then the code */
     std::vector<BYTE> Tables;
@@ -1530,7 +1891,7 @@ HcBuildLevel9(
     if (!HcLowerProgram(Program, Entry, Target, Quiet, Ir) || Quiet.GetRealErrorCount() != 0)
         return FALSE;
 
-    if (Target.Stage == 'v')
+    if (Target.Stage == 'v' && Target.LegacyMajor == 0)
         Runtime = HcAddPositionOffset(Program, Ir, &Stand);
 
     HcOptimize(Ir, Target);
@@ -1544,6 +1905,6 @@ HcBuildLevel9(
     if (!Ok)
         return FALSE;
 
-    HcLegacyTranslator Translator(Ir, Code, Target, RuntimeSlot, Diag);
+    HcLegacyTranslator Translator(Program, Ir, Code, Target, RuntimeSlot, Diag);
     return Translator.Run(Chunk);
 }

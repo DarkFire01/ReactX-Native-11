@@ -80,6 +80,16 @@ HcClassifyTarget(
     if (Text.size() != 6 || Text[1] != 's' || Text[2] != '_' || Text[4] != '_')
         return HcTargetOther;
 
+    /* vs_2_0, ps_2_0, vs_3_0 and ps_3_0 go through the feature level 9 translation */
+    if ((Text[0] == 'v' || Text[0] == 'p') && (Text[3] == '2' || Text[3] == '3') && Text[5] == '0')
+    {
+        Target->Stage = Text[0];
+        Target->Major = 4;
+        Target->Minor = 0;
+        Target->LegacyMajor = Text[3] - '0';
+        return HcTargetShader;
+    }
+
     Target->Stage = Text[0];
     Target->Major = Text[3] - '0';
     Target->Minor = Text[5] - '0';
@@ -226,10 +236,16 @@ HcCompileShader(
             Ok = HcGenerateCode(Program, Ir, Entry, Target, Diag, Code);
         }
 
-        if (Ok && Target.Level9)
+        if (Ok && (Target.Level9 || Target.LegacyMajor != 0))
             Ok = HcBuildLevel9(Program, Entry, Target, Diag, Legacy);
 
-        if (Ok)
+        if (Ok && Target.LegacyMajor != 0)
+        {
+            hr = HcCreateBlobFrom(Legacy.data(), Legacy.size(), &Blob);
+            if (FAILED(hr))
+                Ok = FALSE;
+        }
+        else if (Ok)
         {
             hr = HcBuildContainer(Program, Ir, Code, Target, Legacy, &Blob);
             if (FAILED(hr))
