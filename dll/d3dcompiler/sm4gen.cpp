@@ -2333,14 +2333,50 @@ HcCodegen::EmitOp(
 
         Source(Values, Linear((UINT)Values.size()), ModOf(Which), FALSE);
     };
+    /* Offsets, and on SM5 the resource dimension and return type, go in extended opcode tokens */
     auto TextureOffsets = [&]() {
-        if (Inst.Offsets[0] == 0 && Inst.Offsets[1] == 0 && Inst.Offsets[2] == 0)
+        std::vector<UINT> Extended;
+
+        if (Inst.Offsets[0] != 0 || Inst.Offsets[1] != 0 || Inst.Offsets[2] != 0)
+        {
+            Extended.push_back(ENCODE_D3D10_SB_EXTENDED_OPCODE_TYPE(D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS) |
+                               ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_U, Inst.Offsets[0]) |
+                               ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_V, Inst.Offsets[1]) |
+                               ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_W, Inst.Offsets[2]));
+        }
+
+        if (Sm5 && Resource != nullptr && !Resource->Shared)
+        {
+            static const UINT Dimensions[] = {
+                D3D10_SB_RESOURCE_DIMENSION_UNKNOWN,       D3D10_SB_RESOURCE_DIMENSION_BUFFER,
+                D3D10_SB_RESOURCE_DIMENSION_TEXTURE1D,     D3D10_SB_RESOURCE_DIMENSION_TEXTURE1DARRAY,
+                D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D,     D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DARRAY,
+                D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMS,   D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMSARRAY,
+                D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D,     D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE,
+                D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBEARRAY,
+            };
+            BOOL Structured = Resource->Stride != 0;
+            BOOL Raw = Resource->Type == D3D_SIT_BYTEADDRESS || Resource->Type == D3D_SIT_UAV_RWBYTEADDRESS;
+            UINT Dimension = Structured ? D3D11_SB_RESOURCE_DIMENSION_STRUCTURED_BUFFER
+                             : Raw      ? D3D11_SB_RESOURCE_DIMENSION_RAW_BUFFER
+                                        : Dimensions[Resource->Dimension];
+            UINT Return = Structured || Raw ? D3D10_SB_RETURN_TYPE_MIXED : (UINT)Resource->ReturnType;
+
+            Extended.push_back(ENCODE_D3D10_SB_EXTENDED_OPCODE_TYPE(D3D11_SB_EXTENDED_OPCODE_RESOURCE_DIM) |
+                               ENCODE_D3D11_SB_EXTENDED_RESOURCE_DIMENSION(Dimension) |
+                               ENCODE_D3D11_SB_EXTENDED_RESOURCE_DIMENSION_STRUCTURE_STRIDE(Structured ? Resource->Stride : 0));
+            Extended.push_back(ENCODE_D3D10_SB_EXTENDED_OPCODE_TYPE(D3D11_SB_EXTENDED_OPCODE_RESOURCE_RETURN_TYPE) |
+                               ENCODE_D3D11_SB_EXTENDED_RESOURCE_RETURN_TYPE(Return, 0) |
+                               ENCODE_D3D11_SB_EXTENDED_RESOURCE_RETURN_TYPE(Return, 1) |
+                               ENCODE_D3D11_SB_EXTENDED_RESOURCE_RETURN_TYPE(Return, 2) |
+                               ENCODE_D3D11_SB_EXTENDED_RESOURCE_RETURN_TYPE(Return, 3));
+        }
+
+        if (Extended.empty())
             return;
         Instruction.back() |= ENCODE_D3D10_SB_OPCODE_EXTENDED(1);
-        Instruction.push_back(ENCODE_D3D10_SB_EXTENDED_OPCODE_TYPE(D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS) |
-                              ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_U, Inst.Offsets[0]) |
-                              ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_V, Inst.Offsets[1]) |
-                              ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_W, Inst.Offsets[2]));
+        for (size_t Index = 0; Index < Extended.size(); Index++)
+            Instruction.push_back(Extended[Index] | ENCODE_D3D10_SB_OPCODE_EXTENDED(Index + 1 < Extended.size()));
     };
     auto ResourceSlot = [&](HC_IR_RESOURCE* Info) -> UINT { return Info != nullptr ? Info->Slot : 0; };
     auto UavFile = [&](HC_IR_RESOURCE* Info) -> D3D10_SB_OPERAND_TYPE {
@@ -2445,6 +2481,7 @@ HcCodegen::EmitOp(
             Begin(D3D10_SB_OPCODE_RESINFO);
             Instruction.back() |= ENCODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE(
                 Inst.Aux != 0 ? D3D10_SB_RESINFO_INSTRUCTION_RETURN_UINT : D3D10_SB_RESINFO_INSTRUCTION_RETURN_FLOAT);
+            TextureOffsets();
             DestRegister(DestLoc, Mask);
             SourceScalar(Operand(0)[0]);
             ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
@@ -2455,6 +2492,7 @@ HcCodegen::EmitOp(
             if (Lanes.empty())
                 return;
             Begin(D3D11_SB_OPCODE_BUFINFO);
+            TextureOffsets();
             DestRegister(DestLoc, Mask);
             ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
             End();
@@ -2464,6 +2502,7 @@ HcCodegen::EmitOp(
             if (Lanes.empty())
                 return;
             Begin(D3D11_SB_OPCODE_LD_RAW);
+            TextureOffsets();
             DestRegister(DestLoc, Mask);
             SourceScalar(Operand(0)[0]);
             ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
@@ -2474,6 +2513,7 @@ HcCodegen::EmitOp(
             if (Lanes.empty())
                 return;
             Begin(D3D11_SB_OPCODE_LD_STRUCTURED);
+            TextureOffsets();
             DestRegister(DestLoc, Mask);
             SourceScalar(Operand(0)[0]);
             SourceScalar(Operand(1)[0]);
