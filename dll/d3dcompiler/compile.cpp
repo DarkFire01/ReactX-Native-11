@@ -135,6 +135,33 @@ HcFillDefaults(
     }
 }
 
+/* Shader models 1 to 3 read uniform entry parameters from constants named $Name after the globals */
+static VOID
+HcPlaceUniformParameters(
+    _Inout_ HcProgram& Program,
+    _In_ HC_FUNCTION* Entry)
+{
+    for (HC_VARIABLE* Parameter : Entry->Parameters)
+    {
+        if (!(Parameter->Storage & HC_STORE_UNIFORM) || Parameter->Buffer != nullptr)
+            continue;
+        if (Program.GlobalBuffer == nullptr)
+        {
+            Program.GlobalBuffer = Program.NewBuffer();
+            Program.GlobalBuffer->Name = "$Globals";
+            Program.GlobalBuffer->Order = 0;
+            Program.Buffers.insert(Program.Buffers.begin(), Program.GlobalBuffer);
+        }
+        Parameter->Name = "$" + Parameter->Name;
+        Parameter->Buffer = Program.GlobalBuffer;
+        Parameter->Offset = (Program.GlobalBuffer->Size + 15) & ~15u;
+        Parameter->Size = HcBufferSize(Parameter->Type);
+        Parameter->Order = (UINT)Program.Globals.size() + (UINT)Program.GlobalBuffer->Variables.size();
+        Program.GlobalBuffer->Variables.push_back(Parameter);
+        Program.GlobalBuffer->Size = (Parameter->Offset + Parameter->Size + 15) & ~15u;
+    }
+}
+
 /* Reports a message without a location and hands the blob back like the reference does */
 static HRESULT
 HcFailEarly(
@@ -293,6 +320,8 @@ HcCompileShader(
             }
         }
 
+        if (Ok && Target.LegacyMajor != 0)
+            HcPlaceUniformParameters(Program, Entry);
         if (Ok)
             hr = HcBuildShader(Pp, Program, Entry, Target, Diag, &Blob);
         else

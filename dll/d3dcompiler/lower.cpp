@@ -7587,6 +7587,10 @@ HcLowerer::Run(
                 continue;
             }
 
+            /* Placed in the constants already; reads go through the buffer */
+            if ((Parameter->Storage & HC_STORE_UNIFORM) && Parameter->Buffer != nullptr)
+                continue;
+
             if (Parameter->Storage & HC_STORE_UNIFORM)
             {
                 Diag.Error(&Parameter->Location, 4500, "uniform entry point parameters are not supported yet");

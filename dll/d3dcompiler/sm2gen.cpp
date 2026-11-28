@@ -62,6 +62,8 @@ struct HC_L9_CONSTANT
     UINT Set = 2;
     /* Sampler entries: the D3D_SVT sampler type */
     UINT SamplerType = 0;
+    /* A texture and sampler object pair: Sampler+Texture, named for both */
+    std::string Name;
 };
 
 /* A loop that runs a known number of times: a literal count or an integer uniform's register */
@@ -123,6 +125,7 @@ private:
     VOID MapSamplers(VOID);
     VOID FindCountedLoops(VOID);
     VOID FindBoolIfs(VOID);
+    BOOL CheckSlots(VOID);
     BOOL Condition(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _Out_ HC_L9_CONDITION* Kind);
     BOOL Source(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _In_ BOOL Replicate, _Out_ HC_L9_REG* Reg);
     BOOL Dest(_In_ const HC_SM4_OPERAND& Operand, _Out_ HC_L9_REG* Reg, _Out_ UINT* Mask);
@@ -2410,6 +2413,77 @@ HcReadsLaneAfter(
     return FALSE;
 }
 
+/* Instruction slots against the limits of the 1_x and 2_x models; macros and sincos take several */
+BOOL
+HcLegacyTranslator::CheckSlots(VOID)
+{
+    UINT Arithmetic = 0;
+    UINT Texture = 0;
+    UINT ArithmeticLimit = HC_NONE;
+    UINT TotalLimit = HC_NONE;
+    std::string Profile = HcLegacyProfileName(Target);
+
+    if (Target.LegacyVariant == 'w' || Target.LegacyMajor >= 3)
+        return TRUE;
+    if (Pixel)
+    {
+        ArithmeticLimit = Target.LegacyVariant == '0' ? 64 : HC_NONE;
+        TotalLimit = Target.LegacyVariant == '0' ? 96 : 512;
+    }
+    else
+    {
+        TotalLimit = Target.LegacyMajor == 1 ? 128 : 256;
+    }
+
+    for (size_t At = 0; At < Body.size();)
+    {
+        UINT Token = Body[At];
+        UINT Opcode = Token & D3DSI_OPCODE_MASK;
+
+        At += 1 + ((Token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT);
+        switch (Opcode)
+        {
+            case D3DSIO_TEX:
+            case D3DSIO_TEXLDD:
+            case D3DSIO_TEXLDL:
+            case D3DSIO_TEXKILL:
+                Texture++;
+                break;
+            case D3DSIO_SINCOS:
+                Arithmetic += 8;
+                break;
+            case D3DSIO_FRC:
+                Arithmetic += Target.LegacyMajor == 1 ? 3 : 1;
+                break;
+            case D3DSIO_ELSE:
+            case D3DSIO_ENDIF:
+            case D3DSIO_ENDREP:
+                break;
+            default:
+                Arithmetic++;
+                break;
+        }
+    }
+
+    if (ArithmeticLimit != HC_NONE && Arithmetic > ArithmeticLimit)
+    {
+        Diag.Error(nullptr, 5608,
+                   "Compiled shader code uses too many arithmetic instruction slots (%u). Max. allowed by the target (%s) is %u. "
+                   "Consider increasing optimization level to reduce instruction count.",
+                   Arithmetic, Profile.c_str(), ArithmeticLimit);
+    }
+    if (Arithmetic + Texture > TotalLimit)
+    {
+        HC_LOCATION Start;
+
+        Start.Line = 1;
+        Diag.Error(Pixel ? &Start : nullptr, Pixel ? 5609 : 5615,
+                   "Compiled shader code uses too many instruction slots (%u). Max. allowed by the target (%s) is %u.",
+                   Arithmetic + Texture, Profile.c_str(), TotalLimit);
+    }
+    return (ArithmeticLimit == HC_NONE || Arithmetic <= ArithmeticLimit) && Arithmetic + Texture <= TotalLimit;
+}
+
 /* if (b) on a bool uniform: ne t, cb[r].x, 0 and if_nz t become if b# */
 VOID
 HcLegacyTranslator::FindBoolIfs(VOID)
@@ -3040,6 +3114,7 @@ VOID
 HcLegacyTranslator::MapSamplers(VOID)
 {
     std::map<const HC_VARIABLE*, std::vector<std::pair<UINT, UINT>>> Variables;
+    std::map<const HC_VARIABLE*, const HC_VARIABLE*> Textures;
     std::vector<const HC_VARIABLE*> Order;
     std::set<UINT> Taken;
 
@@ -3052,6 +3127,14 @@ HcLegacyTranslator::MapSamplers(VOID)
             if (!Variables.count(Resource.Variable))
                 Order.push_back(Resource.Variable);
             Variables[Resource.Variable].emplace_back(Pair.second, Resource.ArrayElement != HC_NONE ? Resource.ArrayElement : 0);
+            for (const HC_IR_RESOURCE& Texture : Ir.Resources)
+            {
+                if (Texture.Type == D3D_SIT_TEXTURE && Texture.Used && Texture.Slot == Pair.first && Texture.Variable != nullptr &&
+                    Texture.Variable != Resource.Variable)
+                {
+                    Textures[Resource.Variable] = Texture.Variable;
+                }
+            }
             break;
         }
     }
@@ -3122,6 +3205,13 @@ HcLegacyTranslator::MapSamplers(VOID)
         Constant.Count = Count;
         Constant.Set = 3;
         Constant.SamplerType = Kind;
+
+        /* Shader model 4 style objects pair up as one entry of the texture's type */
+        if (Textures.count(Variable))
+        {
+            Constant.Name = Variable->Name + "+" + Textures[Variable]->Name;
+            Constant.SamplerType = Kind - D3D_SVT_SAMPLER1D + D3D_SVT_TEXTURE1D;
+        }
         Uniforms.push_back(Constant);
     }
 }
@@ -3191,6 +3281,8 @@ HcTableType(
     {
         Info[0] = D3D_SVC_OBJECT;
         Info[1] = (USHORT)SamplerType;
+        if (SamplerType >= D3D_SVT_TEXTURE1D && SamplerType <= D3D_SVT_TEXTURECUBE)
+            Info[3] = 4;
     }
     else if (Type->Shape == HcShapeStruct)
     {
@@ -3258,7 +3350,7 @@ HcLegacyTranslator::ConstantTable(
     for (const HC_L9_CONSTANT& Constant : Uniforms)
         Sorted.push_back(&Constant);
     std::sort(Sorted.begin(), Sorted.end(), [](const HC_L9_CONSTANT* Left, const HC_L9_CONSTANT* Right) {
-        return Left->Variable->Name < Right->Variable->Name;
+        return (Left->Name.empty() ? Left->Variable->Name : Left->Name) < (Right->Name.empty() ? Right->Variable->Name : Right->Name);
     });
 
     Table.resize(28 + 20 * Sorted.size(), 0);
@@ -3272,7 +3364,7 @@ HcLegacyTranslator::ConstantTable(
         /* Bound registers are noted in the reserved field as the register times four plus two */
         if (Variable->Binding.HasRegister)
             Info[3] = (USHORT)(Variable->Binding.Index * 4 + 2);
-        Entry[0] = HcTableString(Table, Variable->Name);
+        Entry[0] = HcTableString(Table, Constant->Name.empty() ? Variable->Name : Constant->Name);
         Entry[3] = HcTableType(Table, Written, Variable->Type, Constant->SamplerType, (Variable->Storage & HC_STORE_CONST) != 0);
         Entry[4] = 0;
 
@@ -3670,6 +3762,8 @@ HcLegacyTranslator::Run(
         }
     }
 
+    if (Native && !CheckSlots())
+        return FALSE;
     Code2.insert(Code2.end(), Body.begin(), Body.end());
     Code2.push_back(D3DSIO_END);
 
