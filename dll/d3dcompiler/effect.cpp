@@ -253,6 +253,14 @@ HcFxBuilder::AddBuffer(
         HC_FX_VAR Var;
         UINT Offset = Variable->Offset;
 
+        if (Variable->Storage & HC_STORE_SHARED)
+        {
+            Diag.Error(&Variable->Location, 0, "Numeric variables ('%s') can't be shared; share the containing cbuffer instead",
+                       Variable->Name.c_str());
+            Failed = TRUE;
+            return;
+        }
+
         Var.Name = Variable->Name;
         Var.Order = Variable->Order;
         Var.Semantic = Variable->Semantic.Text;
@@ -482,6 +490,7 @@ HcFxBuilder::AddEffectObject(
         Var.Shaders.resize(Count);
         for (UINT Index = 0; Index < Decl.Shaders.size() && Index < Count; Index++)
         {
+            DeclLocation = Decl.Location;
             if (!CompileShaderValue(Decl.Shaders[Index], Kind, Var.Shaders[Index]))
                 return FALSE;
             if (Var.Shaders[Index].Streams)
@@ -530,8 +539,6 @@ HcFxBuilder::CompileShaderValue(
     ID3DBlob* Blob = nullptr;
     std::map<const HC_VARIABLE*, std::vector<HC_SCALAR>> Uniforms;
     HRESULT hr;
-
-    UNREFERENCED_PARAMETER(Kind);
 
     Shader = HC_FX_SHADER();
     if (Value->Kind == HcFxValueName && Value->Name == "NULL")
@@ -595,7 +602,48 @@ HcFxBuilder::CompileShaderValue(
 
     if (!HcParseShaderTarget(Compile->Name.c_str(), &Target))
     {
-        Diag.Error(&Compile->Location, 3506, "unrecognized compiler target '%s'", Compile->Name.c_str());
+        Diag.Error(&Compile->Location, 3041, "unsupported compiler target '%s'", Compile->Name.c_str());
+        Failed = TRUE;
+        return FALSE;
+    }
+    /* A shader variable takes only shaders of its own stage, a geometry shader also a vertex shader with stream out */
+    if (Kind != 0)
+    {
+        static const struct
+        {
+            UINT Kind;
+            CHAR Stage;
+            PCSTR Name;
+        } Stages[] = {
+            { HC_FX_VERTEX_SHADER, 'v', "VertexShader" }, { HC_FX_PIXEL_SHADER, 'p', "PixelShader" },
+            { HC_FX_GEOMETRY_SHADER, 'g', "GeometryShader" }, { HC_FX_COMPUTE_SHADER, 'c', "ComputeShader" },
+            { HC_FX_HULL_SHADER, 'h', "HullShader" }, { HC_FX_DOMAIN_SHADER, 'd', "DomainShader" },
+        };
+        PCSTR Wanted = nullptr;
+        PCSTR Given = nullptr;
+
+        for (const auto& Stage : Stages)
+        {
+            if (Stage.Kind == Kind || (Kind == HC_FX_GEOMETRY_SHADER_SO && Stage.Kind == HC_FX_GEOMETRY_SHADER))
+                Wanted = Stage.Name;
+            if (Stage.Stage == Target.Stage)
+                Given = Stage.Name;
+        }
+        if (Wanted != nullptr && Given != nullptr && Wanted != Given && !(Shader.StreamOut && Target.Stage == 'v'))
+        {
+            HC_LOCATION Where = DeclLocation;
+
+            Where.EndLine = Value->Location.EndLine;
+            Where.EndColumn = Value->Location.EndColumn;
+            Diag.Error(&Where, 3017, "cannot implicitly convert from 'const %s' to 'const %s'", Given, Wanted);
+            Failed = TRUE;
+            return FALSE;
+        }
+    }
+
+    if (!Fx5 && Target.Major >= 5)
+    {
+        Diag.Error(&Compile->Location, 0, "Shader model %s is not allowed in D3D10 techniques", Compile->Name.c_str());
         Failed = TRUE;
         return FALSE;
     }
@@ -653,7 +701,8 @@ HcFxBuilder::CompileShaderValue(
     hr = HcBuildShader(Pp, Program, Entry, Target, Diag, &Blob);
     if (FAILED(hr))
     {
-        Result = hr;
+        Diag.Error(&Compile->Location, 0, Kind != 0 ? "There was an error compiling HLSL shader variable"
+                                                    : "There was an error compiling expression");
         Failed = TRUE;
         return FALSE;
     }
@@ -683,6 +732,18 @@ HcFxBuilder::AddGroup(
 
         Tech.Name = Technique.Name;
         VisibleOrder = Technique.Order;
+        for (size_t Index = 0; Index < Technique.Passes.size(); Index++)
+        {
+            for (size_t Earlier = 0; Earlier < Index; Earlier++)
+            {
+                if (!Technique.Passes[Index].Name.empty() && Technique.Passes[Index].Name == Technique.Passes[Earlier].Name)
+                {
+                    Diag.Error(nullptr, 0, "Redefinition of pass \"%s\"", Technique.Passes[Index].Name.c_str());
+                    Failed = TRUE;
+                    return FALSE;
+                }
+            }
+        }
         ConvertAnnotations(&Technique.Annotations, Tech.Annotations);
         for (const HC_FX_PASS& Pass : Technique.Passes)
         {

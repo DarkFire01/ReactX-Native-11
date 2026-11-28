@@ -252,6 +252,8 @@ private:
     BOOL Failed = FALSE;
     /* Variables declared before this order are visible to the assignments being compiled */
     UINT VisibleOrder = MAXUINT;
+    /* Name of the shader variable whose initializer is being compiled */
+    HC_LOCATION DeclLocation;
 
     std::deque<HC_FX_TYPE> Types;
     std::vector<HC_FX_CBUFFER> Buffers;

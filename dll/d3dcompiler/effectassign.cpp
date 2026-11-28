@@ -528,13 +528,22 @@ HcFxBuilder::CompileAssign(
             if (Assign.Function != Function.Name)
                 continue;
 
+            if (Assign.Args.size() != Function.Count)
+            {
+                Diag.Error(&Assign.Location, 3000, "parameter count mismatch (%s)", Assign.Function.c_str());
+                Failed = TRUE;
+                return FALSE;
+            }
+
+            /* Hull, domain and compute shaders came with fx_5_0 */
+            if (!Fx5 && (Function.States[0] == 56 || Function.States[0] == 57 || Function.States[0] == 58))
+                return Error(Assign.Location, "%s is not supported on %s", Assign.Function.c_str(), Fx41 ? "fx_4_1" : "fx_4_0");
+
             for (UINT Index = 0; Index < Function.Count; Index++)
             {
                 HC_FX_OUT_ASSIGN Item;
 
                 State = HcFxStateById(Function.States[Index]);
-                if (Function.Args[Index] >= Assign.Args.size())
-                    return Error(Assign.Location, "%s: wrong number of arguments", Assign.Function.c_str());
                 Item.State = State->Id;
                 if (!CompileValue(State, Assign.Args[Function.Args[Index]], Kind, Item))
                     return FALSE;
