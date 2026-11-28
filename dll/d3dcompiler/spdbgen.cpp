@@ -371,8 +371,7 @@ HcPdbBuilder::TypeOf(
             {
                 UINT FieldType = TypeOf(Field.Type);
                 UINT FieldSize = Packed ? HcBufferSize(Field.Type) : HcPdbTightSize(Field.Type);
-                BOOL Aligned = Field.Type->Shape == HcShapeArray || Field.Type->Shape == HcShapeStruct ||
-                               Field.Type->Shape == HcShapeMatrix;
+                BOOL Aligned = HcBufferStartsRegister(Field.Type);
 
                 if (Packed && (Aligned || (Offset & 15) + FieldSize > 16))
                     Offset = (Offset + 15) & ~15u;

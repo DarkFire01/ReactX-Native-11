@@ -449,6 +449,15 @@ HcIsRowMajor(
     return (Type->Modifiers & HC_TYPE_ROW_MAJOR) != 0;
 }
 
+BOOL
+HcBufferStartsRegister(
+    _In_ const HC_TYPE* Type)
+{
+    if (Type->Shape == HcShapeMatrix)
+        return (HcIsRowMajor(Type) ? Type->Rows : Type->Columns) > 1;
+    return Type->Shape == HcShapeArray || Type->Shape == HcShapeStruct;
+}
+
 /* Bytes between rows (row major) or columns of a matrix in a constant buffer */
 static UINT
 HcMatrixStride(
@@ -467,7 +476,7 @@ HcBufferPlace(
 {
     UINT Size = HcBufferSize(Type);
 
-    if (Type->Shape == HcShapeArray || Type->Shape == HcShapeStruct || Type->Shape == HcShapeMatrix)
+    if (HcBufferStartsRegister(Type))
         return (Offset + 15) & ~15u;
     if (Type->Base == HcBaseDouble)
         Offset = (Offset + 7) & ~7u;

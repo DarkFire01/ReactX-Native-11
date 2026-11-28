@@ -527,6 +527,11 @@ HcBufferPlace(
     _In_ const HC_TYPE* Type,
     _In_ UINT Offset);
 
+/* Does the type start a new register in a constant buffer: arrays, structs and matrices of more than one register */
+BOOL
+HcBufferStartsRegister(
+    _In_ const HC_TYPE* Type);
+
 /* Bytes the type takes in a constant buffer (last register not padded) */
 UINT
 HcBufferSize(
