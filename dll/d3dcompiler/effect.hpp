@@ -52,8 +52,9 @@ struct HC_FX_ANNOTATION
     std::string Name;
     const HC_TYPE* Type = nullptr;
     HC_LOCATION Location;
-    /* Numeric values, already converted to the annotation type */
-    HC_EXPR* Init = nullptr;
+    /* Numeric values converted to the annotation type, one per component */
+    std::vector<HC_SCALAR> Values;
+    BOOL Constant = FALSE;
     std::vector<std::string> Strings;
 };
 
@@ -159,6 +160,91 @@ struct HC_FX_SOURCE
 
     HC_FX_VALUE* NewValue(_In_ HC_FX_VALUE_KIND Kind, _In_ const HC_LOCATION& Location);
 };
+
+/* Where a state may be assigned */
+enum HC_FX_BLOCK_KIND
+{
+    HcFxBlockPass,
+    HcFxBlockRasterizer,
+    HcFxBlockDepthStencil,
+    HcFxBlockBlend,
+    HcFxBlockSampler,
+};
+
+/* What a state holds */
+enum HC_FX_LHS
+{
+    HcFxLhsNumber,
+    HcFxLhsRasterizer,
+    HcFxLhsDepthStencil,
+    HcFxLhsBlend,
+    HcFxLhsRenderTargetView,
+    HcFxLhsDepthStencilView,
+    HcFxLhsResource,
+    HcFxLhsVertexShader,
+    HcFxLhsPixelShader,
+    HcFxLhsGeometryShader,
+    HcFxLhsHullShader,
+    HcFxLhsDomainShader,
+    HcFxLhsComputeShader,
+};
+
+/* Count of states that hold one value per render target, and only from fx_4_1 on */
+#define HC_FX_PER_TARGET MAXUINT
+
+struct HC_FX_ENUM
+{
+    PCSTR Name;
+    UINT Value;
+};
+
+struct HC_FX_STATE
+{
+    PCSTR Name;
+    UINT Id;
+    HC_FX_BLOCK_KIND Block;
+    HC_FX_LHS Lhs;
+    /* Components of the value */
+    UINT Dimension;
+    /* Elements of an indexed state, 0 when the state takes no index */
+    UINT Count;
+    const HC_FX_ENUM* Values;
+};
+
+/* State tables, effectstate.cpp */
+const HC_FX_STATE*
+HcFxFindState(
+    _In_ const std::string& Name);
+
+const HC_FX_STATE*
+HcFxStateById(
+    _In_ UINT Id);
+
+BOOL
+HcFxFindEnum(
+    _In_ const HC_FX_STATE* State,
+    _In_ const std::string& Name,
+    _Out_ UINT* Value);
+
+PCSTR
+HcFxBlockName(
+    _In_ HC_FX_BLOCK_KIND Kind);
+
+/* Lowers one entry point of a parsed program and builds its container, compile.cpp */
+HRESULT
+HcBuildShader(
+    _In_ const HcPreprocessor& Pp,
+    _Inout_ HcProgram& Program,
+    _In_ HC_FUNCTION* Entry,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag,
+    _Outptr_result_maybenull_ ID3DBlob** Blob);
+
+/* Fills Target for a shader profile name the compiler generates code for */
+BOOL
+HcParseShaderTarget(
+    _In_z_ PCSTR Name,
+    _Out_ HC_TARGET* Target);
 
 /* Element type of an array, the type itself otherwise */
 inline const HC_TYPE*

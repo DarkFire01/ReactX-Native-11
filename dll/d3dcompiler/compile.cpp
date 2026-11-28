@@ -144,6 +144,67 @@ HcFailEarly(
     return Result;
 }
 
+HRESULT
+HcBuildShader(
+    _In_ const HcPreprocessor& Pp,
+    _Inout_ HcProgram& Program,
+    _In_ HC_FUNCTION* Entry,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag,
+    _Outptr_result_maybenull_ ID3DBlob** Blob)
+{
+    HcIr Ir;
+    HC_SHADER_CODE Code;
+    std::vector<BYTE> Legacy;
+    BOOL Ok;
+    HRESULT hr = S_OK;
+
+    *Blob = nullptr;
+    HcFillDefaults(Program);
+    Ok = HcLowerProgram(Program, Entry, Target, Diag, Ir) && Diag.GetRealErrorCount() == 0;
+
+    if (Ok)
+    {
+        HcOptimize(Ir, Target);
+        Ok = HcGenerateCode(Program, Ir, Entry, Target, Diag, Code);
+    }
+
+    if (Ok && (Target.Level9 || Target.LegacyMajor != 0))
+        Ok = HcBuildLevel9(Program, Entry, Target, Diag, Legacy);
+
+    if (Ok && Target.LegacyMajor != 0)
+    {
+        hr = HcCreateBlobFrom(Legacy.data(), Legacy.size(), Blob);
+        if (FAILED(hr))
+            Ok = FALSE;
+    }
+    else if (Ok)
+    {
+        hr = HcBuildContainer(Program, Ir, Code, Target, Legacy, Blob);
+        if (SUCCEEDED(hr) && (Target.Flags1 & D3DCOMPILE_DEBUG))
+            hr = HcAddDebugChunks(Pp, Program, Ir, Code, Entry, Target, Blob);
+        if (FAILED(hr))
+            Ok = FALSE;
+    }
+
+    if (!Ok && SUCCEEDED(hr))
+        hr = Ir.Failure;
+    if (FAILED(hr) && *Blob != nullptr)
+    {
+        (*Blob)->Release();
+        *Blob = nullptr;
+    }
+    return hr;
+}
+
+BOOL
+HcParseShaderTarget(
+    _In_z_ PCSTR Name,
+    _Out_ HC_TARGET* Target)
+{
+    return HcClassifyTarget(Name, Target) == HcTargetShader;
+}
+
 static HRESULT
 HcCompileShader(
     _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
@@ -161,9 +222,6 @@ HcCompileShader(
     HC_PREPROCESS_INPUT Input;
     HcProgram Program;
     HC_FUNCTION* Entry = nullptr;
-    HcIr Ir;
-    HC_SHADER_CODE Code;
-    std::vector<BYTE> Legacy;
     ID3DBlob* Blob = nullptr;
     BOOL Ok = FALSE;
     HRESULT hr;
@@ -226,37 +284,9 @@ HcCompileShader(
         }
 
         if (Ok)
-        {
-            HcFillDefaults(Program);
-            Ok = HcLowerProgram(Program, Entry, Target, Diag, Ir) && Diag.GetRealErrorCount() == 0;
-        }
-
-        if (Ok)
-        {
-            HcOptimize(Ir, Target);
-            Ok = HcGenerateCode(Program, Ir, Entry, Target, Diag, Code);
-        }
-
-        if (Ok && (Target.Level9 || Target.LegacyMajor != 0))
-            Ok = HcBuildLevel9(Program, Entry, Target, Diag, Legacy);
-
-        if (Ok && Target.LegacyMajor != 0)
-        {
-            hr = HcCreateBlobFrom(Legacy.data(), Legacy.size(), &Blob);
-            if (FAILED(hr))
-                Ok = FALSE;
-        }
-        else if (Ok)
-        {
-            hr = HcBuildContainer(Program, Ir, Code, Target, Legacy, &Blob);
-            if (SUCCEEDED(hr) && (Target.Flags1 & D3DCOMPILE_DEBUG))
-                hr = HcAddDebugChunks(Pp, Program, Ir, Code, Entry, Target, &Blob);
-            if (FAILED(hr))
-                Ok = FALSE;
-        }
-
-        if (!Ok && SUCCEEDED(hr))
-            hr = Ir.Failure;
+            hr = HcBuildShader(Pp, Program, Entry, Target, Diag, &Blob);
+        else
+            hr = E_FAIL;
     }
 
     /* Warnings turned into errors fail the call only after the shader was built */

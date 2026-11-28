@@ -537,10 +537,12 @@ HcFxParseAnnotations(
         }
         else
         {
-            Annotation.Init = P.ParseInitializer();
-            if (Annotation.Init == nullptr)
+            HC_EXPR* Init = P.ParseInitializer();
+
+            if (Init == nullptr)
                 break;
-            Annotation.Init = P.ConvertInitializer(Annotation.Init, Annotation.Type, P.SpanFrom(Annotation.Location));
+            Init = P.ConvertInitializer(Init, Annotation.Type, P.SpanFrom(Annotation.Location));
+            Annotation.Constant = P.Evaluate(Init, Annotation.Values);
         }
 
         if (!P.ExpectPunct(";"))

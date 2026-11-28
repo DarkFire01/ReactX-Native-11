@@ -19,7 +19,10 @@ nt_add_usermode_dll(d3dcompiler_47
         disasmtrace.cpp
         dxbcgen.cpp
         effect.cpp
+        effectassign.cpp
         effectparse.cpp
+        effectstate.cpp
+        effectwrite.cpp
         graph.cpp
         include.cpp
         intrin.cpp
