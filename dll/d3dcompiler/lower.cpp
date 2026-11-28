@@ -179,6 +179,13 @@ private:
     std::vector<HC_FUNCTION*> CallStack;
     std::set<std::pair<UINT, UINT>> PowWarnings;
     std::map<std::pair<UINT, UINT>, UINT> BufferValues;
+    /* Elements go to the patch constant signature and inputs come from this space */
+    BOOL ToPatch = FALSE;
+    UINT ValueSpace = HC_SPACE_INPUT;
+    HC_VALUES PatchTemplate;
+    std::vector<std::pair<UINT, UINT>> ControlSlots;
+    BOOL PatchParameters(_In_ HC_FUNCTION* Function, _In_ BOOL PatchFunction);
+    VOID LowerPatchFunction(_In_ HC_FUNCTION* Entry);
 };
 
 /* Ir helpers */
@@ -2977,6 +2984,35 @@ HcLowerer::Method(
     BOOL HasOffset = FALSE;
     INT Offsets[3] = {};
 
+    /* Control points of a patch are plain values per point */
+    if (Node->Args[0]->Type->Shape == HcShapeObject &&
+        (Node->Args[0]->Type->Object == HcObjectInputPatch || Node->Args[0]->Type->Object == HcObjectOutputPatch))
+    {
+        HC_VALUES Points = Expr(Node->Args[0]);
+        HC_VALUES Index = Expr(Node->Args[1]);
+        UINT Each = HcComponentCount(Node->Type);
+        UINT Total = Each != 0 ? (UINT)Points.size() / Each : 0;
+        HC_VALUES Picked;
+
+        if (Total == 0)
+            return Zeroes(Node->Type);
+        if (Ir.IsConst(Index[0]))
+        {
+            UINT Point = std::min(Ir.ConstBits(Index[0]), Total - 1);
+
+            return HC_VALUES(Points.begin() + Point * Each, Points.begin() + (Point + 1) * Each);
+        }
+
+        Picked.assign(Points.begin(), Points.begin() + Each);
+        for (UINT Point = 1; Point < Total; Point++)
+        {
+            HC_VALUES Candidate(Points.begin() + Point * Each, Points.begin() + (Point + 1) * Each);
+
+            Picked = Select(HC_VALUES{ Op2(HcIrIEq, Index[0], Ir.Constant(Point)) }, Candidate, Picked);
+        }
+        return Picked;
+    }
+
     /* Stream output of geometry shaders */
     if (Node->Args[0]->Type->Shape == HcShapeObject && Node->Args[0]->Type->Object >= HcObjectPointStream &&
         Node->Args[0]->Type->Object <= HcObjectTriangleStream)
@@ -4433,7 +4469,7 @@ HcLowerer::MakeElement(
     _Inout_ HC_VALUES& Values)
 {
     HC_IR_ELEMENT Element;
-    std::vector<HC_IR_ELEMENT>& List = Output ? Ir.Outputs : Ir.Inputs;
+    std::vector<HC_IR_ELEMENT>& List = ToPatch ? Ir.Patch : Output ? Ir.Outputs : Ir.Inputs;
     UINT Id = (UINT)List.size();
     HC_BASE Base = Type->Base;
 
@@ -4443,6 +4479,27 @@ HcLowerer::MakeElement(
     Element.Components = HcComponentCount(Type);
     Element.Location = Location;
     Element.SystemValue = HcSystemValue(Name);
+    {
+        std::string Upper = Name;
+
+        for (CHAR& Letter : Upper)
+            Letter = (CHAR)toupper((UCHAR)Letter);
+        if (Upper == "SV_TESSFACTOR")
+        {
+            if (Ir.Domain == 1)
+                Element.SystemValue = Index == 0 ? D3D_NAME_FINAL_LINE_DETAIL_TESSFACTOR : D3D_NAME_FINAL_LINE_DENSITY_TESSFACTOR;
+            else
+                Element.SystemValue = Ir.Domain == 3 ? D3D_NAME_FINAL_QUAD_EDGE_TESSFACTOR : D3D_NAME_FINAL_TRI_EDGE_TESSFACTOR;
+        }
+        else if (Upper == "SV_INSIDETESSFACTOR")
+        {
+            Element.SystemValue = Ir.Domain == 3 ? D3D_NAME_FINAL_QUAD_INSIDE_TESSFACTOR : D3D_NAME_FINAL_TRI_INSIDE_TESSFACTOR;
+        }
+        else if (Upper == "SV_PRIMITIVEID" && Model.Stage != 'p')
+        {
+            Element.Special = TRUE;
+        }
+    }
     /* Vertex inputs only know the IDs the input assembler generates */
     if (Model.Stage == 'v' && !Output && Element.SystemValue != D3D_NAME_VERTEX_ID &&
         Element.SystemValue != D3D_NAME_INSTANCE_ID)
@@ -4485,6 +4542,7 @@ HcLowerer::MakeElement(
 
         Ir.Values[Value].Element = Id;
         Ir.Values[Value].Offset = Component;
+        Ir.Values[Value].Space = ToPatch ? HC_SPACE_PATCH : ValueSpace;
         Ir.Values[Value].Float = !HcIsIntBase(Base) && Base != HcBaseBool;
         if (Base == HcBaseBool)
             Value = Op2(HcIrINe, Value, Ir.Constant(0));
@@ -4532,7 +4590,7 @@ HcLowerer::PerVertex(
     if (Info.Kind != HcValueInput)
         return Value;
 
-    if (Vertex == 0)
+    if (Vertex == 0 && Info.Space == ValueSpace)
     {
         Ir.Values[Value].Vertex = 0;
         return Value;
@@ -4541,6 +4599,7 @@ HcLowerer::PerVertex(
     Copy = Ir.NewValue(HcValueInput);
     Ir.Values[Copy] = Ir.Values[Value];
     Ir.Values[Copy].Vertex = Vertex;
+    Ir.Values[Copy].Space = ValueSpace;
     return Copy;
 }
 
@@ -4604,7 +4663,9 @@ HcLowerer::AddElements(
 
     if (Type->Shape == HcShapeArray)
     {
+        std::vector<HC_IR_ELEMENT>& List = ToPatch ? Ir.Patch : Output ? Ir.Outputs : Ir.Inputs;
         UINT Index = Semantic.Index;
+        size_t First = List.size();
 
         for (UINT Element = 0; Element < Type->Count; Element++)
         {
@@ -4613,9 +4674,9 @@ HcLowerer::AddElements(
             Item.Index = Index;
             if (!AddElements(Type->Element, Item, Storage, Output, Location, Values, Index, TRUE))
                 return FALSE;
-            if (Type->Element->Shape != HcShapeStruct)
-                Index++;
         }
+        for (size_t Item = First; Item < List.size(); Item++)
+            List[Item].Array = TRUE;
         NextIndex = Index;
         return TRUE;
     }
@@ -4688,11 +4749,37 @@ HcLowerer::Run(
     Frames.push_back(Frame);
     CallStack.push_back(Entry);
 
+    /* Tessellator state from the attributes */
+    {
+        const HC_FUNCTION_ATTRIBUTES& Attributes = Entry->Attributes;
+
+        Ir.Domain = Attributes.Domain == "isoline" ? 1 : Attributes.Domain == "tri" ? 2 : Attributes.Domain == "quad" ? 3 : 0;
+        Ir.Partitioning = Attributes.Partitioning == "integer"           ? 1
+                          : Attributes.Partitioning == "pow2"            ? 2
+                          : Attributes.Partitioning == "fractional_odd"  ? 3
+                          : Attributes.Partitioning == "fractional_even" ? 4
+                                                                         : 0;
+        Ir.OutputPrimitive = Attributes.OutputTopology == "point"          ? 1
+                             : Attributes.OutputTopology == "line"         ? 2
+                             : Attributes.OutputTopology == "triangle_cw"  ? 3
+                             : Attributes.OutputTopology == "triangle_ccw" ? 4
+                                                                           : 0;
+        Ir.OutputControlPoints = Attributes.OutputControlPoints;
+        Ir.MaxTessFactor = Attributes.MaxTessFactor;
+        Ir.HasMaxTessFactor = Attributes.HasMaxTessFactor;
+    }
+
+    if ((Model.Stage == 'h' || Model.Stage == 'd') && !PatchParameters(Entry, FALSE))
+        return FALSE;
+
     /* Inputs */
     for (HC_VARIABLE* Parameter : Entry->Parameters)
     {
         HC_VALUES Values;
         UINT Index = Parameter->Semantic.Index;
+
+        if (State.Env.count(Parameter) != 0)
+            continue;
 
         if (Parameter->Type->Shape == HcShapeObject)
         {
@@ -4860,7 +4947,208 @@ HcLowerer::Run(
         }
     }
 
+    if (Model.Stage == 'h' && !Failed)
+        LowerPatchFunction(Entry);
+
     return !Failed;
+}
+
+/* Patch parameters of hull and domain shaders: control points, patch constants and their system values */
+BOOL
+HcLowerer::PatchParameters(
+    _In_ HC_FUNCTION* Function,
+    _In_ BOOL PatchFunction)
+{
+    for (HC_VARIABLE* Parameter : Function->Parameters)
+    {
+        const HC_TYPE* Type = Parameter->Type;
+        HC_VALUES Values;
+        UINT Index = Parameter->Semantic.Index;
+
+        if (Type->Shape == HcShapeObject && (Type->Object == HcObjectInputPatch || Type->Object == HcObjectOutputPatch))
+        {
+            UINT Points = Type->Samples;
+            HC_VALUES First;
+
+            if (Type->Object == HcObjectOutputPatch && PatchFunction)
+            {
+                /* The control point phase outputs, read back per point */
+                for (UINT Point = 0; Point < Points; Point++)
+                {
+                    for (auto& Slot : ControlSlots)
+                    {
+                        UINT Value = Ir.NewValue(HcValueInput);
+
+                        Ir.Values[Value].Element = Slot.first;
+                        Ir.Values[Value].Offset = Slot.second;
+                        Ir.Values[Value].Vertex = Point;
+                        Ir.Values[Value].Space = HC_SPACE_CONTROL_OUT;
+                        Values.push_back(Value);
+                    }
+                }
+                State.Env[Parameter] = Values;
+                continue;
+            }
+
+            if (PatchFunction)
+            {
+                /* The same input control points as the control point phase, read through vicp */
+                ValueSpace = HC_SPACE_CONTROL_IN;
+                for (UINT Point = 0; Point < Points; Point++)
+                {
+                    for (UINT Value : PatchTemplate)
+                        Values.push_back(PerVertex(Value, Point));
+                }
+                ValueSpace = HC_SPACE_INPUT;
+                State.Env[Parameter] = Values;
+                continue;
+            }
+
+            ValueSpace = Model.Stage == 'd' ? HC_SPACE_CONTROL_IN : HC_SPACE_INPUT;
+            Ir.InputControlPoints = Points;
+            if (!AddElements(Type->Inner, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location, First, Index,
+                             FALSE))
+            {
+                ValueSpace = HC_SPACE_INPUT;
+                Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
+                           Parameter->Name.c_str());
+                Failed = TRUE;
+                return FALSE;
+            }
+            PatchTemplate = First;
+            for (UINT Point = 0; Point < Points; Point++)
+            {
+                for (UINT Value : First)
+                    Values.push_back(PerVertex(Value, Point));
+            }
+            ValueSpace = HC_SPACE_INPUT;
+            State.Env[Parameter] = Values;
+            continue;
+        }
+
+        /* Domain shader patch constants come in through vpc */
+        if (Model.Stage == 'd' && !PatchFunction)
+        {
+            std::string Upper = Parameter->Semantic.Name;
+
+            for (CHAR& Letter : Upper)
+                Letter = (CHAR)toupper((UCHAR)Letter);
+            if (Upper == "SV_DOMAINLOCATION" || Upper == "SV_PRIMITIVEID")
+                continue;
+
+            ToPatch = TRUE;
+            if (!AddElements(Type, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location, Values, Index, FALSE))
+            {
+                ToPatch = FALSE;
+                Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
+                           Parameter->Name.c_str());
+                Failed = TRUE;
+                return FALSE;
+            }
+            ToPatch = FALSE;
+            State.Env[Parameter] = Values;
+        }
+    }
+
+    return TRUE;
+}
+
+/* The patch constant function of a hull shader becomes its own block */
+VOID
+HcLowerer::LowerPatchFunction(
+    _In_ HC_FUNCTION* Entry)
+{
+    HC_FUNCTION* Function = nullptr;
+    HC_FRAME Frame;
+    HC_VALUES Result;
+
+    for (HC_FUNCTION* Candidate : Program.Functions)
+    {
+        if (Candidate->Name == Entry->Attributes.PatchConstantFunction && Candidate->Defined)
+            Function = Candidate;
+    }
+
+    if (Function == nullptr)
+    {
+        Diag.Error(&Entry->NameLocation, 3502, "'%s': patch constant function not found",
+                   Entry->Attributes.PatchConstantFunction.c_str());
+        Failed = TRUE;
+        return;
+    }
+
+    /* Control point outputs in the order the entry point returned them */
+    for (const HC_IR_OUTPUT& Write : Ir.Writes)
+        ControlSlots.emplace_back(Write.Element, Write.Component);
+
+    Ir.PatchEntry = Ir.NewBlock();
+    Block = Ir.PatchEntry;
+    State = HC_STATE();
+    Cse.clear();
+    PushCse();
+
+    Keys.push_back(0);
+    Frame.Function = Function;
+    Frame.ReturnedKey = &Keys.back();
+    Keys.push_back(0);
+    Frame.ValueKey = &Keys.back();
+    Frames.clear();
+    Frames.push_back(Frame);
+    CallStack.clear();
+    CallStack.push_back(Function);
+
+    if (!PatchParameters(Function, TRUE))
+        return;
+
+    for (HC_VARIABLE* Parameter : Function->Parameters)
+    {
+        HC_VALUES Values;
+        UINT Index = Parameter->Semantic.Index;
+
+        if (State.Env.count(Parameter) != 0)
+            continue;
+        if (!AddElements(Parameter->Type, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location, Values, Index,
+                         FALSE))
+        {
+            Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
+                       Parameter->Name.c_str());
+            Failed = TRUE;
+            return;
+        }
+        State.Env[Parameter] = Values;
+    }
+
+    State.Env[Frame.ReturnedKey] = HC_VALUES{ Ir.Constant(0) };
+    State.Env[Frame.ValueKey] = Zeroes(Function->ReturnType);
+    Statement(Function->Body);
+    if (Failed)
+        return;
+
+    Result = State.Env[Frame.ValueKey];
+    {
+        HC_VALUES Ignored;
+        UINT Index = Function->Semantic.Index;
+        size_t First = OutputSlots.size();
+
+        ToPatch = TRUE;
+        if (!AddElements(Function->ReturnType, Function->Semantic, 0, TRUE, Function->NameLocation, Ignored, Index, FALSE))
+        {
+            ToPatch = FALSE;
+            Diag.Error(&Function->NameLocation, 3503, "'%s': function return value missing semantics", Function->Name.c_str());
+            Failed = TRUE;
+            return;
+        }
+        ToPatch = FALSE;
+
+        for (size_t Slot = First; Slot < OutputSlots.size() && Slot - First < Result.size(); Slot++)
+        {
+            HC_IR_OUTPUT Write;
+
+            Write.Element = OutputSlots[Slot].first;
+            Write.Component = OutputSlots[Slot].second;
+            Write.Value = Ir.Resolve(Result[Slot - First]);
+            Ir.PatchWrites.push_back(Write);
+        }
+    }
 }
 
 BOOL

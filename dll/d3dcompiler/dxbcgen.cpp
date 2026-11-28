@@ -603,6 +603,7 @@ HcBuildContainer(
     HcRdefWriter Rdef(Program, Ir, Code, Target);
     HcChunkBuilder Inputs;
     HcChunkBuilder Outputs;
+    HcChunkBuilder Patch;
     std::vector<UINT> Stat;
     HRESULT hr;
 
@@ -619,6 +620,8 @@ HcBuildContainer(
     Rdef.Build();
     HcWriteSignature(Ir.Inputs, FALSE, FALSE, FALSE, Inputs);
     HcWriteSignature(Ir.Outputs, TRUE, Target.Stage == 'p', Target.Stage == 'g' && Target.Major >= 5, Outputs);
+    if (Target.Stage == 'h' || Target.Stage == 'd')
+        HcWriteSignature(Ir.Patch, Target.Stage == 'h', FALSE, FALSE, Patch);
 
     Stat.assign(Target.Major >= 5 ? 37 : 29, 0);
     for (UINT Index = 0; Index < Stat.size() && Index < HcStatFieldCount; Index++)
@@ -627,8 +630,12 @@ HcBuildContainer(
     hr = Writer.Add(HC_TAG_RDEF, Rdef.Chunk.Data.data(), Rdef.Chunk.Size());
     if (SUCCEEDED(hr))
         hr = Writer.Add(HC_TAG_ISGN, Inputs.Data.data(), Inputs.Size());
+    if (SUCCEEDED(hr) && Target.Stage == 'd')
+        hr = Writer.Add(HC_TAG_PCSG, Patch.Data.data(), Patch.Size());
     if (SUCCEEDED(hr))
         hr = Writer.Add(Target.Stage == 'g' && Target.Major >= 5 ? HC_TAG_OSG5 : HC_TAG_OSGN, Outputs.Data.data(), Outputs.Size());
+    if (SUCCEEDED(hr) && Target.Stage == 'h')
+        hr = Writer.Add(HC_TAG_PCSG, Patch.Data.data(), Patch.Size());
     if (SUCCEEDED(hr))
         hr = Writer.Add(Target.Major >= 5 ? HC_TAG_SHEX : HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
     if (SUCCEEDED(hr))

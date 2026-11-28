@@ -34,6 +34,16 @@ HcWalkBlock(
     }
 }
 
+/* Both program bodies: the entry point and a hull shader's patch function */
+static VOID
+HcWalkAll(
+    _In_ HcIr& Ir,
+    _In_ const std::function<VOID(UINT Node)>& Visit)
+{
+    HcWalkBlock(Ir, Ir.Entry, Visit);
+    HcWalkBlock(Ir, Ir.PatchEntry, Visit);
+}
+
 /* Phis whose inputs are all the same value or the phi itself disappear */
 static BOOL
 HcSimplifyPhis(
@@ -41,7 +51,7 @@ HcSimplifyPhis(
 {
     BOOL Changed = FALSE;
 
-    HcWalkBlock(Ir, Ir.Entry, [&](UINT Node) {
+    HcWalkAll(Ir, [&](UINT Node) {
         HC_IR_NODE& Entry = Ir.Nodes[Node];
 
         auto Simplify = [&](std::vector<HC_IR_PHI>& Phis) {
@@ -108,6 +118,8 @@ HcResolveAll(
 
     for (HC_IR_OUTPUT& Write : Ir.Writes)
         Write.Value = Ir.Resolve(Write.Value);
+    for (HC_IR_OUTPUT& Write : Ir.PatchWrites)
+        Write.Value = Ir.Resolve(Write.Value);
 }
 
 /* Liveness per value with lane precision for lane ops */
@@ -149,6 +161,7 @@ HcRemoveDeadCode(
     };
 
     Link(Ir.Entry, HC_NONE);
+    Link(Ir.PatchEntry, HC_NONE);
 
     auto MarkValue = [&](UINT Value) {
         Value = Ir.Resolve(Value);
@@ -193,6 +206,8 @@ HcRemoveDeadCode(
     };
 
     for (const HC_IR_OUTPUT& Write : Ir.Writes)
+        MarkValue(Write.Value);
+    for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
         MarkValue(Write.Value);
 
     for (UINT Index = 0; Index < Ir.Insts.size(); Index++)
@@ -378,7 +393,7 @@ HcCountUses(
 {
     std::vector<UINT> Uses(Ir.Values.size(), 0);
 
-    HcWalkBlock(Ir, Ir.Entry, [&](UINT Node) {
+    HcWalkAll(Ir, [&](UINT Node) {
         HC_IR_NODE& Entry = Ir.Nodes[Node];
 
         if (Entry.Kind == HcNodeInst)
@@ -402,6 +417,8 @@ HcCountUses(
 
     for (const HC_IR_OUTPUT& Write : Ir.Writes)
         Uses[Ir.Resolve(Write.Value)]++;
+    for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+        Uses[Ir.Resolve(Write.Value)]++;
 
     return Uses;
 }
@@ -418,7 +435,7 @@ HcFormMad(
     HC_IR_OP MulOp = Integer ? HcIrIMul : HcIrMul;
     HC_IR_OP MadOp = Integer ? HcIrIMad : HcIrMad;
 
-    HcWalkBlock(Ir, Ir.Entry, [&](UINT Node) {
+    HcWalkAll(Ir, [&](UINT Node) {
         HC_IR_NODE& Entry = Ir.Nodes[Node];
 
         if (Entry.Kind != HcNodeInst)

@@ -158,7 +158,15 @@ struct HC_IR_VALUE
     BOOL Float = TRUE;
     /* Inputs of primitive or patch stages: which vertex or control point */
     UINT Vertex = HC_NONE;
+    /* Which register file an input comes from, one of HC_SPACE_* */
+    UINT Space = 0;
 };
+
+/* Input spaces: plain inputs, input control points, output control points and patch constants */
+#define HC_SPACE_INPUT 0
+#define HC_SPACE_CONTROL_IN 1
+#define HC_SPACE_CONTROL_OUT 2
+#define HC_SPACE_PATCH 3
 
 struct HC_IR_INST
 {
@@ -251,6 +259,8 @@ struct HC_IR_ELEMENT
     UINT UsedMask = 0;
     /* Special registers such as oDepth or vCoverage have no signature register */
     BOOL Special = FALSE;
+    /* Elements of an array start a register of their own */
+    BOOL Array = FALSE;
     HC_LOCATION Location;
 };
 
@@ -317,6 +327,18 @@ public:
     std::vector<UINT> ImmediateConstants;
     /* Indexable temps: component count and register count per array */
     std::vector<std::pair<UINT, UINT>> Indexables;
+
+    /* Hull and domain shaders: patch constants, the hull shader's patch function and tessellator state */
+    std::vector<HC_IR_ELEMENT> Patch;
+    std::vector<HC_IR_OUTPUT> PatchWrites;
+    UINT PatchEntry = HC_NONE;
+    UINT InputControlPoints = 0;
+    UINT OutputControlPoints = 0;
+    UINT Domain = 0;
+    UINT Partitioning = 0;
+    UINT OutputPrimitive = 0;
+    float MaxTessFactor = 0;
+    BOOL HasMaxTessFactor = FALSE;
 
     /* Geometry shaders: output components in the order Emit instructions list them */
     std::vector<HC_IR_OUTPUT> StreamSlots;
