@@ -21,6 +21,17 @@ foreach(_shader VSPos:vs_5_0 VSTexPosLeft:vs_5_0 PSY:ps_5_0 PSUV:ps_5_0)
     list(APPEND _shader_headers "${_header}")
 endforeach()
 
+# The source itself, for -compiler to build the same entry points at run time
+set(_source_header "${_shader_dir}/ShaderSource.h")
+add_custom_command(
+    OUTPUT "${_source_header}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_shader_dir}"
+    COMMAND "${CMAKE_COMMAND}" -DINPUT=${_shader_source} -DOUTPUT=${_source_header} -DNAME=g_ShaderSource
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake"
+    DEPENDS "${_shader_source}" "${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake"
+    VERBATIM)
+list(APPEND _shader_headers "${_source_header}")
+
 nt_add_console_exe(convcheck main.cpp ${_shader_headers})
 target_include_directories(convcheck PRIVATE "${_shader_dir}")
 target_link_libraries(convcheck PRIVATE dxguid)

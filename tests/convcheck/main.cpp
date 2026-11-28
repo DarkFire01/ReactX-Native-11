@@ -4,16 +4,20 @@
  * PURPOSE:     The RGB to NV12 conversion every OBS encoder takes its frames from, frame by frame
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
  *
- * convcheck [-runtime system|reactx]
+ * convcheck [-runtime system|reactx] [-compiler <dll>]
  *
  * Each frame clears an RGBA render target to a new color, converts it into the planes of an NV12
  * texture with vertex id triangles and no vertex buffer, and reads the planes back through a
  * staging copy. The constant buffers holding the color matrix are dynamic and written once, on the
  * first frame, as OBS writes them only when they change.
+ *
+ * With -compiler the shaders are built from shaders.hlsl at run time through D3DCompile of the given DLL,
+ * as OBS builds its effects, instead of using the fxc output.
  */
 
 #include <windows.h>
 #include <d3d11_1.h>
+#include <d3dcompiler.h>
 
 #include <cmath>
 #include <cstdarg>
@@ -24,11 +28,17 @@
 #include "VSTexPosLeft.h"
 #include "PSY.h"
 #include "PSUV.h"
+#include "ShaderSource.h"
 
 #define CC_WIDTH 256
 #define CC_HEIGHT 144
 #define CC_FRAMES 8
 #define CC_STAGES 3
+
+#define CC_VS_POS 0
+#define CC_VS_LEFT 1
+#define CC_PS_Y 2
+#define CC_PS_UV 3
 
 /* BT.709 limited range, as OBS fills color_vec0, color_vec1 and color_vec2 */
 static const float CcColorVec[3][4] =
@@ -36,6 +46,23 @@ static const float CcColorVec[3][4] =
     { 0.182586f, 0.614231f, 0.062007f, 0.062745f },
     { -0.100644f, -0.338572f, 0.439216f, 0.501961f },
     { 0.439216f, -0.398942f, -0.040274f, 0.501961f },
+};
+
+typedef struct _CC_SHADER
+{
+    PCSTR Entry;
+    PCSTR Profile;
+    const void* Code;
+    SIZE_T Size;
+    ID3DBlob* Blob;
+} CC_SHADER;
+
+static CC_SHADER CcShaders[] =
+{
+    { "VSPos", "vs_5_0", g_VSPos, sizeof(g_VSPos), nullptr },
+    { "VSTexPosLeft", "vs_5_0", g_VSTexPosLeft, sizeof(g_VSTexPosLeft), nullptr },
+    { "PSY", "ps_5_0", g_PSY, sizeof(g_PSY), nullptr },
+    { "PSUV", "ps_5_0", g_PSUV, sizeof(g_PSUV), nullptr },
 };
 
 static UINT CcFailures;
@@ -107,6 +134,65 @@ CcUpload(
         memcpy(Mapped.pData, Data, Size);
         Context->Unmap(Buffer, 0);
     }
+}
+
+/* Builds every entry point from the embedded source through the compiler DLL at Path */
+static
+BOOL
+CcCompileShaders(
+    _In_z_ PCWSTR Path)
+{
+    WCHAR Module[MAX_PATH];
+    HMODULE Compiler;
+    pD3DCompile Compile;
+    BOOL Result = TRUE;
+
+    Compiler = LoadLibraryW(Path);
+    if (Compiler == nullptr)
+    {
+        CcReport("compiler", "cannot load %ls, error %lu", Path, GetLastError());
+        return FALSE;
+    }
+    GetModuleFileNameW(Compiler, Module, _countof(Module));
+    CcReport("compiler", "%ls", Module);
+
+    Compile = reinterpret_cast<pD3DCompile>(GetProcAddress(Compiler, "D3DCompile"));
+    if (Compile == nullptr)
+    {
+        CcReport("compiler", "no D3DCompile export");
+        return FALSE;
+    }
+
+    for (CC_SHADER& Shader : CcShaders)
+    {
+        const SIZE_T FxcSize = Shader.Size;
+        ID3DBlob* Errors = nullptr;
+        CHAR Key[64];
+        HRESULT hr;
+
+        hr = Compile(g_ShaderSource, sizeof(g_ShaderSource) - 1, "shaders.hlsl", nullptr, nullptr, Shader.Entry,
+                     Shader.Profile, 0, 0, &Shader.Blob, &Errors);
+        snprintf(Key, sizeof(Key), "compile.%s", Shader.Entry);
+        if (SUCCEEDED(hr) && Shader.Blob)
+        {
+            Shader.Code = Shader.Blob->GetBufferPointer();
+            Shader.Size = Shader.Blob->GetBufferSize();
+            CcReport(Key, "0x%08lX size %Iu (fxc %Iu)", hr, Shader.Size, FxcSize);
+        }
+        else
+        {
+            CcReport(Key, "0x%08lX", hr);
+            Result = FALSE;
+        }
+
+        if (Errors)
+        {
+            fprintf(stdout, "%.*s\n", (int)Errors->GetBufferSize(), static_cast<const char*>(Errors->GetBufferPointer()));
+            Errors->Release();
+        }
+    }
+
+    return Result;
 }
 
 /* Converts frame after frame into one NV12 texture made with the given flags */
@@ -182,13 +268,13 @@ CcRun(
         hr = Device->CreateTexture2D(&Desc, nullptr, &Stages[Index]);
 
     if (SUCCEEDED(hr))
-        hr = Device->CreateVertexShader(g_VSPos, sizeof(g_VSPos), nullptr, &PosShader);
+        hr = Device->CreateVertexShader(CcShaders[CC_VS_POS].Code, CcShaders[CC_VS_POS].Size, nullptr, &PosShader);
     if (SUCCEEDED(hr))
-        hr = Device->CreateVertexShader(g_VSTexPosLeft, sizeof(g_VSTexPosLeft), nullptr, &LeftShader);
+        hr = Device->CreateVertexShader(CcShaders[CC_VS_LEFT].Code, CcShaders[CC_VS_LEFT].Size, nullptr, &LeftShader);
     if (SUCCEEDED(hr))
-        hr = Device->CreatePixelShader(g_PSY, sizeof(g_PSY), nullptr, &LumaShader);
+        hr = Device->CreatePixelShader(CcShaders[CC_PS_Y].Code, CcShaders[CC_PS_Y].Size, nullptr, &LumaShader);
     if (SUCCEEDED(hr))
-        hr = Device->CreatePixelShader(g_PSUV, sizeof(g_PSUV), nullptr, &ChromaShader);
+        hr = Device->CreatePixelShader(CcShaders[CC_PS_UV].Code, CcShaders[CC_PS_UV].Size, nullptr, &ChromaShader);
     if (SUCCEEDED(hr))
         hr = CcMakeDynamicBuffer(Device, sizeof(float), &LeftConstants);
     if (SUCCEEDED(hr))
@@ -339,6 +425,7 @@ wmain(
     D3D_FEATURE_LEVEL Levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
                                    D3D_FEATURE_LEVEL_10_0 };
     PCWSTR Runtime = L"system";
+    PCWSTR CompilerPath = nullptr;
     std::wstring Folder;
     WCHAR Module[MAX_PATH];
     HMODULE D3D11;
@@ -354,7 +441,12 @@ wmain(
     {
         if (_wcsicmp(argv[Index], L"-runtime") == 0)
             Runtime = argv[Index + 1];
+        else if (_wcsicmp(argv[Index], L"-compiler") == 0)
+            CompilerPath = argv[Index + 1];
     }
+
+    if (CompilerPath && !CcCompileShaders(CompilerPath))
+        return 1;
 
     if (_wcsicmp(Runtime, L"reactx") == 0)
     {
@@ -389,5 +481,10 @@ wmain(
     CcReport("failures", "%u", CcFailures);
     Context->Release();
     Device->Release();
+    for (CC_SHADER& Shader : CcShaders)
+    {
+        if (Shader.Blob)
+            Shader.Blob->Release();
+    }
     return CcFailures ? 1 : 0;
 }
