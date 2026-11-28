@@ -697,9 +697,11 @@ HcCodegen::AssignSlots(VOID)
         Ir.Resources[Index].Used = Used[Index];
 
     auto KindOf = [](const HC_IR_RESOURCE& Resource) -> CHAR {
+        if (Resource.Shared)
+            return 'g';
         if (Resource.Type == D3D_SIT_SAMPLER)
             return 's';
-        if (Resource.Type >= D3D_SIT_UAV_RWTYPED)
+        if (HcIsUavType(Resource.Type))
             return 'u';
         return 't';
     };
@@ -707,7 +709,7 @@ HcCodegen::AssignSlots(VOID)
     /* Explicit registers first, then the rest in declaration order */
     for (HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        if (!Resource.Used || !Resource.Variable->Binding.HasRegister)
+        if (!Resource.Used || !Resource.Variable->Binding.HasRegister || Resource.Shared)
             continue;
         Resource.Slot = Resource.Variable->Binding.Index;
         for (UINT Index = 0; Index < Resource.Count; Index++)
@@ -717,7 +719,7 @@ HcCodegen::AssignSlots(VOID)
     std::vector<HC_IR_RESOURCE*> Order;
     for (HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        if (Resource.Used && !Resource.Variable->Binding.HasRegister)
+        if (Resource.Used && (!Resource.Variable->Binding.HasRegister || Resource.Shared))
             Order.push_back(&Resource);
     }
     std::stable_sort(Order.begin(), Order.end(),
@@ -1989,7 +1991,9 @@ HcCodegen::EmitOp(
     };
     auto ResourceSlot = [&](HC_IR_RESOURCE* Info) -> UINT { return Info != nullptr ? Info->Slot : 0; };
     auto UavFile = [&](HC_IR_RESOURCE* Info) -> D3D10_SB_OPERAND_TYPE {
-        return Info != nullptr && Info->Type >= D3D_SIT_UAV_RWTYPED ? D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW
+        if (Info != nullptr && Info->Shared)
+            return D3D11_SB_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY;
+        return Info != nullptr && HcIsUavType(Info->Type) ? D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW
                                                                     : D3D10_SB_OPERAND_TYPE_RESOURCE;
     };
 
@@ -2070,6 +2074,8 @@ HcCodegen::EmitOp(
         case HcIrLdUavTyped:
             if (Lanes.empty())
                 return;
+            if (Inst.Op == HcIrLdUavTyped && Resource != nullptr && Resource->Components > 1)
+                Out.Requires |= D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS;
             Begin(Inst.Op == HcIrLd ? D3D10_SB_OPCODE_LD : Inst.Op == HcIrLdMs ? D3D10_SB_OPCODE_LD_MS : D3D11_SB_OPCODE_LD_UAV_TYPED);
             TextureOffsets();
             DestRegister(DestLoc, Mask);
@@ -2192,7 +2198,7 @@ HcCodegen::EmitOp(
             UINT StoreMask = (1u << Data.size()) - 1;
 
             Begin(Inst.Op == HcIrStoreRaw ? D3D11_SB_OPCODE_STORE_RAW : D3D11_SB_OPCODE_STORE_STRUCTURED);
-            Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, D3D10_SB_OPERAND_INDEX_1D) |
+            Instruction.push_back(HcOperandToken(UavFile(Resource), D3D10_SB_OPERAND_INDEX_1D) |
                                   ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                                   ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
                                   (StoreMask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT));
@@ -2202,6 +2208,74 @@ HcCodegen::EmitOp(
                 SourceScalar(Operand(1)[0]);
             Source(Data, Linear((UINT)Data.size()), 0, FALSE);
             End();
+            return;
+        }
+
+        case HcIrAtomic:
+        case HcIrImmAtomic:
+        {
+            BOOL Immediate = Inst.Op == HcIrImmAtomic;
+            BOOL Signed = Inst.Aux2 != 0;
+            UINT Code2;
+
+            switch (Inst.Aux)
+            {
+                case HcIntrinsicInterlockedAdd:
+                    Code2 = Immediate ? D3D11_SB_OPCODE_IMM_ATOMIC_IADD : D3D11_SB_OPCODE_ATOMIC_IADD;
+                    break;
+                case HcIntrinsicInterlockedAnd:
+                    Code2 = Immediate ? D3D11_SB_OPCODE_IMM_ATOMIC_AND : D3D11_SB_OPCODE_ATOMIC_AND;
+                    break;
+                case HcIntrinsicInterlockedOr:
+                    Code2 = Immediate ? D3D11_SB_OPCODE_IMM_ATOMIC_OR : D3D11_SB_OPCODE_ATOMIC_OR;
+                    break;
+                case HcIntrinsicInterlockedXor:
+                    Code2 = Immediate ? D3D11_SB_OPCODE_IMM_ATOMIC_XOR : D3D11_SB_OPCODE_ATOMIC_XOR;
+                    break;
+                case HcIntrinsicInterlockedMin:
+                    Code2 = Immediate ? (Signed ? D3D11_SB_OPCODE_IMM_ATOMIC_IMIN : D3D11_SB_OPCODE_IMM_ATOMIC_UMIN)
+                                      : (Signed ? D3D11_SB_OPCODE_ATOMIC_IMIN : D3D11_SB_OPCODE_ATOMIC_UMIN);
+                    break;
+                case HcIntrinsicInterlockedMax:
+                    Code2 = Immediate ? (Signed ? D3D11_SB_OPCODE_IMM_ATOMIC_IMAX : D3D11_SB_OPCODE_IMM_ATOMIC_UMAX)
+                                      : (Signed ? D3D11_SB_OPCODE_ATOMIC_IMAX : D3D11_SB_OPCODE_ATOMIC_UMAX);
+                    break;
+                case HcIntrinsicInterlockedExchange:
+                    Code2 = D3D11_SB_OPCODE_IMM_ATOMIC_EXCH;
+                    break;
+                case HcIntrinsicInterlockedCompareExchange:
+                    Code2 = D3D11_SB_OPCODE_IMM_ATOMIC_CMP_EXCH;
+                    break;
+                default:
+                    Code2 = D3D11_SB_OPCODE_ATOMIC_CMP_STORE;
+                    break;
+            }
+
+            Begin(Code2);
+            if (Immediate)
+            {
+                if (Lanes.empty())
+                    DestNull();
+                else
+                    DestRegister(DestLoc, Mask);
+            }
+            Instruction.push_back(HcOperandToken(UavFile(Resource), D3D10_SB_OPERAND_INDEX_1D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                                  D3D10_SB_OPERAND_4_COMPONENT_MASK_X);
+            Instruction.push_back(ResourceSlot(Resource));
+            {
+                std::vector<UINT> Address = Operand(0);
+
+                if (Address.size() == 1)
+                    SourceScalar(Address[0]);
+                else
+                    Source(Address, Linear((UINT)Address.size()), 0, FALSE);
+            }
+            for (UINT Extra = 1; Extra < Inst.ArgCount; Extra++)
+                SourceScalar(Operand(Extra)[0]);
+            End();
+            Out.Stat[HcStatInterlocked]++;
             return;
         }
 
@@ -2476,7 +2550,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
 
     for (HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        if (Resource.Used)
+        if (Resource.Used && !Resource.Shared)
             Sorted.push_back(&Resource);
     }
     std::stable_sort(Sorted.begin(), Sorted.end(),
@@ -2505,7 +2579,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
             D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D,     D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE,
             D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBEARRAY,
         };
-        BOOL Uav = Resource->Type >= D3D_SIT_UAV_RWTYPED;
+        BOOL Uav = HcIsUavType(Resource->Type);
         D3D10_SB_OPERAND_TYPE File = Uav ? D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW : D3D10_SB_OPERAND_TYPE_RESOURCE;
         UINT Return = Resource->ReturnType == D3D_RETURN_TYPE_SINT     ? D3D10_SB_RETURN_TYPE_SINT
                       : Resource->ReturnType == D3D_RETURN_TYPE_UINT   ? D3D10_SB_RETURN_TYPE_UINT
@@ -2873,6 +2947,19 @@ HcCodegen::EmitDeclarations(VOID)
         End();
     }
 
+    for (HC_IR_RESOURCE& Resource : Ir.Resources)
+    {
+        if (!Resource.Used || !Resource.Shared)
+            continue;
+        Begin(D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED);
+        Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY, D3D10_SB_OPERAND_INDEX_1D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+        Instruction.push_back(Resource.Slot);
+        Instruction.push_back(Resource.Stride);
+        Instruction.push_back(Resource.Count);
+        End();
+    }
+
     if (Target.Stage == 'c')
     {
         Begin(D3D11_SB_OPCODE_DCL_THREAD_GROUP);
@@ -3176,6 +3263,18 @@ HcCodegen::Run(VOID)
     {
         BuildPhase(Ir.Entry);
     }
+
+    for (const HC_IR_RESOURCE& Resource : Ir.Resources)
+    {
+        if (!Resource.Used || Resource.Shared || !HcIsUavType(Resource.Type))
+            continue;
+        if (Target.Stage != 'c' && Target.Stage != 'p')
+            Out.Requires |= D3D_SHADER_REQUIRES_UAVS_AT_EVERY_STAGE;
+        if (Resource.Slot + Resource.Count > 8)
+            Out.Requires |= D3D_SHADER_REQUIRES_64_UAVS;
+    }
+    if (EntryPoint->Attributes.EarlyDepthStencil)
+        Out.Requires |= D3D_SHADER_REQUIRES_EARLY_DEPTH_STENCIL;
 
     if (Target.Stage == 'g')
     {

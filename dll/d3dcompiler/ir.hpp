@@ -129,6 +129,8 @@ enum HC_IR_OP
 #define HC_INST_SIDE_EFFECT 0x0001
 #define HC_INST_DISCARD_ZERO 0x0002
 #define HC_INST_PRECISE 0x0004
+/* Reads of memory other invocations may write: never merged with another read */
+#define HC_INST_VOLATILE 0x0008
 
 enum HC_VALUE_KIND
 {
@@ -282,9 +284,21 @@ struct HC_IR_RESOURCE
     BOOL Comparison = FALSE;
     BOOL Counter = FALSE;
     BOOL GloballyCoherent = FALSE;
+    /* Thread group shared memory, declared as g# instead of a binding */
+    BOOL Shared = FALSE;
     HC_OBJECT Object = HcObjectNone;
     const HC_TYPE* Inner = nullptr;
 };
+
+/* Unordered access views among the shader input types */
+static inline BOOL
+HcIsUavType(
+    _In_ D3D_SHADER_INPUT_TYPE Type)
+{
+    return Type == D3D_SIT_UAV_RWTYPED || Type == D3D_SIT_UAV_RWSTRUCTURED || Type == D3D_SIT_UAV_RWBYTEADDRESS ||
+           Type == D3D_SIT_UAV_APPEND_STRUCTURED || Type == D3D_SIT_UAV_CONSUME_STRUCTURED ||
+           Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
+}
 
 /* A value written to an output component when the shader returns */
 struct HC_IR_OUTPUT

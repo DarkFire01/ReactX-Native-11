@@ -40,6 +40,11 @@ struct HC_PLACE
     UINT ByteOffset = 0;
     const HC_TYPE* Type = nullptr;
     std::vector<UINT> Swizzle;
+    /* Group shared memory: the g# table entry, element index and dwords within the element */
+    BOOL Memory = FALSE;
+    UINT Shared = HC_NONE;
+    UINT Index = HC_NONE;
+    std::vector<UINT> Dwords;
 };
 
 struct HC_FRAME
@@ -159,6 +164,11 @@ private:
                      _In_ BOOL Inherit);
     UINT PerVertex(_In_ UINT Value, _In_ UINT Vertex);
     UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset);
+    BOOL SharedPath(_In_ HC_EXPR* Access, _Out_ HC_PLACE& Out);
+    HC_VALUES SharedRead(_In_ const HC_PLACE& Where);
+    VOID SharedWrite(_In_ const HC_PLACE& Where, _In_ const HC_VALUES& Values);
+    HC_VALUES Atomic(_In_ UINT Op, _In_ HC_EXPR* Destination, _In_ const HC_VALUES& Address, _In_ const std::vector<HC_VALUES>& Operands,
+                     _In_ BOOL WantResult);
     BOOL MakeElement(_In_ const HC_TYPE* Type, _In_ const std::string& Name, _In_ UINT Index, _In_ UINT Storage,
                      _In_ BOOL Output, _In_ const HC_LOCATION& Location, _Inout_ HC_VALUES& Values);
 
@@ -556,7 +566,7 @@ HcLowerer::Emit(
     for (UINT& Arg : Inst.Args)
         Arg = Ir.Resolve(Arg);
 
-    if (HcIsPure(Inst.Op) && !(Inst.Flags & HC_INST_SIDE_EFFECT))
+    if (HcIsPure(Inst.Op) && !(Inst.Flags & (HC_INST_SIDE_EFFECT | HC_INST_VOLATILE)))
     {
         HcAppendKey(Key, Inst.Op);
         HcAppendKey(Key, Inst.Width);
@@ -1145,6 +1155,16 @@ HcLowerer::ResourceOf(
     Resource.Variable = Variable;
     Resource.Name = Variable->Name;
     Resource.Object = Type->Object;
+    if (Variable->Storage & HC_STORE_GROUPSHARED)
+    {
+        Resource.Shared = TRUE;
+        Resource.Count = Count;
+        Resource.Type = D3D_SIT_UAV_RWSTRUCTURED;
+        Resource.Stride = HcComponentCount(Type) * 4;
+        Ir.Resources.push_back(Resource);
+        ResourceMap[Variable] = (UINT)Ir.Resources.size() - 1;
+        return (UINT)Ir.Resources.size() - 1;
+    }
     Resource.Inner = Type->Inner;
     Resource.Count = Count;
     Resource.Samples = Type->Samples;
@@ -1559,6 +1579,11 @@ HcLowerer::Place(
     Out = HC_PLACE();
     Out.Type = Target->Type;
 
+    if (SharedPath(Target, Out))
+        return TRUE;
+    Out = HC_PLACE();
+    Out.Type = Target->Type;
+
     switch (Target->Kind)
     {
         case HcExprVariable:
@@ -1731,6 +1756,12 @@ HcLowerer::WritePlace(
     _In_ const HC_PLACE& Where,
     _In_ const HC_VALUES& Values)
 {
+    if (Where.Memory)
+    {
+        SharedWrite(Where, Values);
+        return;
+    }
+
     if (Where.Resource)
     {
         UINT Element;
@@ -1835,9 +1866,13 @@ HcLowerer::Expr(
         {
             HC_VARIABLE* Variable = Node->Variable;
             const HC_TYPE* Leaf = Variable->Type;
+            HC_PLACE Shared;
 
             while (Leaf->Shape == HcShapeArray)
                 Leaf = Leaf->Element;
+
+            if (SharedPath(Node, Shared))
+                return SharedRead(Shared);
 
             if (Leaf->Shape == HcShapeObject && Variable->Kind == HcVarGlobal)
             {
@@ -1875,6 +1910,10 @@ HcLowerer::Expr(
         {
             const void* Root = HcRootOf(Node);
             HC_VALUES Base;
+            HC_PLACE Shared;
+
+            if (SharedPath(Node, Shared))
+                return SharedRead(Shared);
 
             if (Root != nullptr && ((HC_VARIABLE*)Root)->Buffer != nullptr && !((HC_VARIABLE*)Root)->HasConstant)
             {
@@ -2602,7 +2641,14 @@ HcLowerer::Intrinsic(
                       ((Node->Intrinsic == HcIntrinsicModf || Node->Intrinsic == HcIntrinsicFrexp) && Index == 1);
 
         if (Node->Intrinsic >= HcIntrinsicInterlockedAdd && Node->Intrinsic <= HcIntrinsicInterlockedXor)
-            Output = Index == 0 || Index + 1 == Node->Args.size();
+        {
+            size_t Values = Node->Intrinsic == HcIntrinsicInterlockedCompareExchange ||
+                                    Node->Intrinsic == HcIntrinsicInterlockedCompareStore
+                                ? 2
+                                : 1;
+
+            Output = Index == 0 || Index > Values;
+        }
         Args.push_back(Output ? HC_VALUES() : Expr(Node->Args[Index]));
     }
 
@@ -2951,6 +2997,31 @@ HcLowerer::Intrinsic(
 
             return Lanes(HcIrFtoI, Lanes(HcIrMul, Swapped, HC_VALUES{ Ir.Float(255.001953f) }));
         }
+        case HcIntrinsicInterlockedAdd:
+        case HcIntrinsicInterlockedAnd:
+        case HcIntrinsicInterlockedCompareExchange:
+        case HcIntrinsicInterlockedCompareStore:
+        case HcIntrinsicInterlockedExchange:
+        case HcIntrinsicInterlockedMax:
+        case HcIntrinsicInterlockedMin:
+        case HcIntrinsicInterlockedOr:
+        case HcIntrinsicInterlockedXor:
+        {
+            std::vector<HC_VALUES> Operands;
+            UINT Values = Node->Intrinsic == HcIntrinsicInterlockedCompareExchange ||
+                                  Node->Intrinsic == HcIntrinsicInterlockedCompareStore
+                              ? 2
+                              : 1;
+            BOOL Want = Node->Args.size() > 1 + Values;
+            HC_VALUES Old;
+
+            for (UINT Index = 1; Index <= Values; Index++)
+                Operands.push_back(Args[Index]);
+            Old = Atomic(Node->Intrinsic, Node->Args[0], HC_VALUES(), Operands, Want || Node->Intrinsic == HcIntrinsicInterlockedExchange);
+            if (Want && !Old.empty())
+                Store(Node->Args.back(), Old);
+            return HC_VALUES();
+        }
         case HcIntrinsicAllMemoryBarrier:
         case HcIntrinsicAllMemoryBarrierWithGroupSync:
         case HcIntrinsicDeviceMemoryBarrier:
@@ -3111,6 +3182,8 @@ HcLowerer::Method(
         }
         if (Op >= HcIrStoreIndexable)
             Inst.Flags |= HC_INST_SIDE_EFFECT;
+        if (HcIsUavType(Ir.Resources[Resource].Type))
+            Inst.Flags |= HC_INST_VOLATILE;
         Inst2 = Emit(Inst);
         for (UINT Lane = 0; Lane < Width; Lane++)
             Out.push_back(Ir.Insts[Inst2].Result[Lane]);
@@ -3376,8 +3449,32 @@ HcLowerer::Method(
         default:
             if (Node->Intrinsic >= HcMethodInterlockedAdd && Node->Intrinsic <= HcMethodInterlockedXor)
             {
-                Diag.Error(&Node->Location, 4500, "buffer atomics are not supported by this compiler yet");
-                Failed = TRUE;
+                static const UINT Ops[] = {
+                    HcIntrinsicInterlockedAdd,      HcIntrinsicInterlockedAnd,      HcIntrinsicInterlockedCompareExchange,
+                    HcIntrinsicInterlockedCompareStore, HcIntrinsicInterlockedExchange, HcIntrinsicInterlockedMax,
+                    HcIntrinsicInterlockedMin,      HcIntrinsicInterlockedOr,       HcIntrinsicInterlockedXor,
+                };
+                UINT Op = Ops[Node->Intrinsic - HcMethodInterlockedAdd];
+                UINT Values = Op == HcIntrinsicInterlockedCompareExchange || Op == HcIntrinsicInterlockedCompareStore ? 2 : 1;
+                std::vector<HC_VALUES> Operands;
+                BOOL Want = Node->Args.size() > 2 + Values;
+                HC_IR_INST Inst;
+                UINT Id;
+
+                Inst.Op = Want || Op == HcIntrinsicInterlockedExchange ? HcIrImmAtomic : HcIrAtomic;
+                Inst.Width = Inst.Op == HcIrImmAtomic ? 1 : 0;
+                Inst.Resource = Resource;
+                Inst.Aux = Op;
+                Inst.Flags = HC_INST_SIDE_EFFECT;
+                Inst.ArgCount = (UCHAR)(1 + Values);
+                for (UINT Index = 0; Index <= Values && Index < Args.size(); Index++)
+                {
+                    Inst.ArgWidth[Index] = (UCHAR)Args[Index].size();
+                    Inst.Args.insert(Inst.Args.end(), Args[Index].begin(), Args[Index].end());
+                }
+                Id = Emit(Inst);
+                if (Want)
+                    Store(Node->Args.back(), HC_VALUES{ Ir.Insts[Id].Result[0] });
                 return HC_VALUES();
             }
             Diag.Error(&Node->Location, 4500, "method is not supported by this compiler yet");
@@ -4556,6 +4653,214 @@ HcLowerer::MakeElement(
     }
 
     return TRUE;
+}
+
+/* Group shared variables live in memory; this finds the element and dwords an access touches */
+BOOL
+HcLowerer::SharedPath(
+    _In_ HC_EXPR* Access,
+    _Out_ HC_PLACE& Out)
+{
+    std::vector<HC_EXPR*> Path;
+    HC_EXPR* Walk = Access;
+    HC_VARIABLE* Variable;
+    const HC_TYPE* Type;
+    UINT Index = HC_NONE;
+    std::vector<UINT> Dwords;
+
+    Out = HC_PLACE();
+    while (Walk->Kind == HcExprMember || Walk->Kind == HcExprSwizzle || Walk->Kind == HcExprIndex)
+    {
+        Path.push_back(Walk);
+        Walk = Walk->Args[0];
+    }
+
+    if (Walk->Kind != HcExprVariable || !(Walk->Variable->Storage & HC_STORE_GROUPSHARED))
+        return FALSE;
+
+    Variable = Walk->Variable;
+    Type = Variable->Type;
+    Out.Memory = TRUE;
+    Out.Resource = TRUE;
+    Out.Shared = ResourceOf(Variable);
+    Out.Type = Access->Type;
+
+    /* Array dimensions pick the element */
+    size_t Step = Path.size();
+    while (Step > 0 && Type->Shape == HcShapeArray && Path[Step - 1]->Kind == HcExprIndex)
+    {
+        HC_VALUES Position = Expr(Path[Step - 1]->Args[1]);
+
+        if (Index == HC_NONE)
+            Index = Position[0];
+        else
+            Index = Op3(HcIrIMad, Index, Ir.Constant(Type->Count), Position[0]);
+        Type = Type->Element;
+        Step--;
+    }
+
+    /* A whole array is not addressed through here; deeper levels pick dwords */
+    while (Type->Shape == HcShapeArray)
+        return FALSE;
+
+    if (Index == HC_NONE)
+        Index = Ir.Constant(0);
+
+    for (UINT Component = 0; Component < HcComponentCount(Type); Component++)
+        Dwords.push_back(Component);
+
+    while (Step > 0)
+    {
+        HC_EXPR* Node = Path[--Step];
+        std::vector<UINT> Picked;
+
+        if (Node->Kind == HcExprMember)
+        {
+            UINT Start = HcFieldStart(Type->Struct, Node->Member);
+
+            Picked.assign(Dwords.begin() + Start, Dwords.begin() + Start + HcComponentCount(Node->Type));
+        }
+        else if (Node->Kind == HcExprSwizzle)
+        {
+            for (UINT Lane = 0; Lane < Node->ComponentCount; Lane++)
+                Picked.push_back(Dwords[Node->Components[Lane]]);
+        }
+        else
+        {
+            HC_VALUES Position = Expr(Node->Args[1]);
+            UINT Each = HcComponentCount(Node->Type);
+
+            if (!Ir.IsConst(Position[0]))
+                return FALSE;
+            Picked.assign(Dwords.begin() + Ir.ConstBits(Position[0]) * Each, Dwords.begin() + (Ir.ConstBits(Position[0]) + 1) * Each);
+        }
+
+        Dwords = Picked;
+        Type = Node->Type;
+    }
+
+    Out.Index = Index;
+    Out.Dwords = Dwords;
+    return TRUE;
+}
+
+HC_VALUES
+HcLowerer::SharedRead(
+    _In_ const HC_PLACE& Where)
+{
+    HC_VALUES Values;
+
+    /* Runs of consecutive dwords come in with one load each */
+    for (size_t Start = 0; Start < Where.Dwords.size();)
+    {
+        size_t End = Start + 1;
+        HC_VALUES Loaded;
+
+        while (End < Where.Dwords.size() && End - Start < 4 && Where.Dwords[End] == Where.Dwords[End - 1] + 1)
+            End++;
+
+        HC_IR_INST Inst;
+        UINT Id;
+
+        Inst.Op = HcIrLdStructured;
+        Inst.Width = (UINT)(End - Start);
+        Inst.Resource = Where.Shared;
+        Inst.ArgCount = 2;
+        Inst.ArgWidth[0] = 1;
+        Inst.ArgWidth[1] = 1;
+        Inst.Args.push_back(Where.Index);
+        Inst.Args.push_back(Ir.Constant(Where.Dwords[Start] * 4));
+        Inst.Flags = HC_INST_VOLATILE;
+        Id = Emit(Inst);
+        for (UINT Lane = 0; Lane < End - Start; Lane++)
+            Values.push_back(Ir.Insts[Id].Result[Lane]);
+        Start = End;
+    }
+
+    return Values;
+}
+
+VOID
+HcLowerer::SharedWrite(
+    _In_ const HC_PLACE& Where,
+    _In_ const HC_VALUES& Values)
+{
+    for (size_t Start = 0; Start < Where.Dwords.size() && Start < Values.size();)
+    {
+        size_t End = Start + 1;
+        HC_VALUES Results;
+
+        while (End < Where.Dwords.size() && End - Start < 4 && Where.Dwords[End] == Where.Dwords[End - 1] + 1)
+            End++;
+
+        HC_VALUES Index{ Where.Index };
+        HC_VALUES Offset{ Ir.Constant(Where.Dwords[Start] * 4) };
+        HC_VALUES Data(Values.begin() + Start, Values.begin() + std::min(End, Values.size()));
+
+        ResourceInst(HcIrStoreStructured, 0, Where.Shared, HC_NONE, { Index, Offset, Data }, Results);
+        Start = End;
+    }
+}
+
+/* Interlocked operations on a resource element or group shared memory */
+HC_VALUES
+HcLowerer::Atomic(
+    _In_ UINT Op,
+    _In_ HC_EXPR* Destination,
+    _In_ const HC_VALUES& Address,
+    _In_ const std::vector<HC_VALUES>& Operands,
+    _In_ BOOL WantResult)
+{
+    HC_IR_INST Inst;
+    HC_PLACE Where;
+    HC_VALUES Location = Address;
+    UINT Resource = HC_NONE;
+    UINT Id;
+
+    if (Destination != nullptr)
+    {
+        if (!Place(Destination, Where) || !Where.Resource)
+        {
+            Diag.Error(&Destination->Location, 3671, "interlocked targets must be groupshared or UAV elements");
+            Failed = TRUE;
+            return HC_VALUES();
+        }
+
+        if (Where.Memory)
+        {
+            Resource = Where.Shared;
+            Location = HC_VALUES{ Where.Index, Ir.Constant(Where.Dwords.empty() ? 0 : Where.Dwords[0] * 4) };
+        }
+        else
+        {
+            Resource = ResourceIndex(Where.Object, nullptr);
+            if (Resource == HC_NONE)
+                return HC_VALUES();
+            Location = Where.Address;
+            if (Ir.Resources[Resource].Type == D3D_SIT_UAV_RWSTRUCTURED)
+                Location.push_back(Ir.Constant(Where.ByteOffset));
+        }
+    }
+
+    Inst.Op = WantResult ? HcIrImmAtomic : HcIrAtomic;
+    Inst.Width = WantResult ? 1 : 0;
+    Inst.Resource = Resource;
+    Inst.Aux = Op;
+    Inst.Aux2 = Destination != nullptr && HcIsSignedBase(Destination->Type->Base) ? 1 : 0;
+    Inst.Flags = HC_INST_SIDE_EFFECT;
+    Inst.ArgCount = (UCHAR)(1 + Operands.size());
+    Inst.ArgWidth[0] = (UCHAR)Location.size();
+    Inst.Args = Location;
+    for (size_t Index = 0; Index < Operands.size(); Index++)
+    {
+        Inst.ArgWidth[1 + Index] = (UCHAR)Operands[Index].size();
+        Inst.Args.insert(Inst.Args.end(), Operands[Index].begin(), Operands[Index].end());
+    }
+
+    Id = Emit(Inst);
+    if (!WantResult)
+        return HC_VALUES();
+    return HC_VALUES{ Ir.Insts[Id].Result[0] };
 }
 
 /* One value per constant buffer component so repeated reads fold together */

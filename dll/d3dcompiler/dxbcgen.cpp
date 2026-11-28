@@ -285,7 +285,7 @@ HcRdefWriter::Build(VOID)
     {
         HC_BINDING_ENTRY Entry = {};
 
-        if (!Resource.Used)
+        if (!Resource.Used || Resource.Shared)
             continue;
 
         Entry.Name = Resource.Name;
@@ -300,7 +300,7 @@ HcRdefWriter::Build(VOID)
         }
         else
         {
-            Entry.Class = Resource.Type >= D3D_SIT_UAV_RWTYPED ? 2 : 1;
+            Entry.Class = HcIsUavType(Resource.Type) ? 2 : 1;
             Entry.Return = Resource.ReturnType;
             Entry.Dimension = Resource.Dimension;
             if (Resource.Type == D3D_SIT_STRUCTURED || Resource.Type == D3D_SIT_UAV_RWSTRUCTURED ||
@@ -322,6 +322,8 @@ HcRdefWriter::Build(VOID)
 
         if (Resource.Variable != nullptr && Resource.Variable->Binding.HasRegister)
             Entry.Flags |= D3D_SIF_USERPACKED;
+        if (Resource.Type == D3D_SIT_UAV_RWSTRUCTURED && Resource.Counter)
+            Entry.Type = D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
         Bindings.push_back(Entry);
     }
 
@@ -369,12 +371,12 @@ HcRdefWriter::Build(VOID)
     std::vector<const HC_IR_RESOURCE*> Structured;
     for (const HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        if (Resource.Used && Resource.Stride != 0 && Resource.Inner != nullptr)
+        if (Resource.Used && !Resource.Shared && Resource.Stride != 0 && Resource.Inner != nullptr)
             Structured.push_back(&Resource);
     }
     std::stable_sort(Structured.begin(), Structured.end(), [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) {
-        BOOL LeftUav = Left->Type >= D3D_SIT_UAV_RWTYPED;
-        BOOL RightUav = Right->Type >= D3D_SIT_UAV_RWTYPED;
+        BOOL LeftUav = HcIsUavType(Left->Type);
+        BOOL RightUav = HcIsUavType(Right->Type);
 
         if (LeftUav != RightUav)
             return !LeftUav;
@@ -643,6 +645,8 @@ HcBuildContainer(
         hr = Writer.Add(HC_TAG_PCSG, Patch.Data.data(), Patch.Size());
     if (SUCCEEDED(hr))
         hr = Writer.Add(Target.Major >= 5 ? HC_TAG_SHEX : HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
+    if (SUCCEEDED(hr) && Code.Requires != 0)
+        hr = Writer.Add(HC_TAG_SFI0, &Code.Requires, sizeof(Code.Requires));
     if (SUCCEEDED(hr))
         hr = Writer.Add(HC_TAG_STAT, Stat.data(), (UINT)Stat.size() * sizeof(UINT));
     if (FAILED(hr))

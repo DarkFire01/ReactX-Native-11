@@ -23,6 +23,8 @@ struct HC_SHADER_CODE
     std::set<const HC_VARIABLE*> UsedVariables;
     UINT Stat[HcStatFieldCount] = {};
     UINT TempCount = 0;
+    /* D3D_SHADER_REQUIRES_* flags for the SFI0 chunk */
+    UINT64 Requires = 0;
 };
 
 /* Packs signatures, assigns resource slots and emits the token stream */
