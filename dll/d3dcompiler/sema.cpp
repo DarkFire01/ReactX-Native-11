@@ -241,6 +241,14 @@ HcParser::Convert(
         UINT FromCount = HcComponentCount(Value->Type);
         UINT ToCount = HcComponentCount(Type);
 
+        if (Value->Type->Base == HcBaseDouble && Type->Base != HcBaseDouble && Type->Base != HcBaseBool)
+        {
+            if (Context != nullptr)
+                Diag.Warning(&Location, 3205, "'%s': conversion from larger type to smaller, possible loss of data", Context);
+            else
+                Diag.Warning(&Location, 3205, "conversion from larger type to smaller, possible loss of data");
+        }
+
         if (FromCount > 1 && ToCount < FromCount)
         {
             if (Value->Type->Shape == HcShapeMatrix && Type->Shape == HcShapeMatrix)
@@ -484,6 +492,12 @@ HcParser::MakeBinary(
     {
         Operand = Program.WithBase(Common, HcBaseInt);
         Common = Operand;
+    }
+
+    if (Op == HcOpMod && Common->Base == HcBaseDouble)
+    {
+        Diag.Error(&Location, 3684, "modulo cannot be used with doubles, cast to float first");
+        return MakeError(Location);
     }
 
     if ((Op == HcOpDiv || Op == HcOpMod) && HcIsSignedBase(Common->Base))
@@ -1146,6 +1160,23 @@ HcParser::MakeCall(
 
 /* Constant folding for array sizes, case labels and initializers */
 
+/* A folded scalar of any kind as a double */
+static double
+HcScalarDouble(
+    _In_ HC_SCALAR Value,
+    _In_ HC_BASE Base)
+{
+    if (Base == HcBaseDouble)
+        return Value.Double;
+    if (HcIsFloatBase(Base))
+        return Value.Float;
+    if (HcIsSignedBase(Base))
+        return Value.Int;
+    if (Base == HcBaseBool)
+        return Value.Uint != 0 ? 1.0 : 0.0;
+    return Value.Uint;
+}
+
 static HC_SCALAR
 HcConvertScalar(
     _In_ HC_SCALAR Value,
@@ -1156,7 +1187,24 @@ HcConvertScalar(
     BOOL FromFloat = HcIsFloatBase(From);
     BOOL ToFloat = HcIsFloatBase(To);
 
-    Result.Uint = 0;
+    Result.Double = 0;
+    if (From == HcBaseDouble || To == HcBaseDouble)
+    {
+        double Whole = HcScalarDouble(Value, From);
+
+        if (To == HcBaseDouble)
+            Result.Double = Whole;
+        else if (To == HcBaseBool)
+            Result.Uint = Whole != 0.0 ? 1 : 0;
+        else if (ToFloat)
+            Result.Float = (float)Whole;
+        else if (HcIsSignedBase(To))
+            Result.Int = (INT)Whole;
+        else
+            Result.Uint = Whole <= 0.0 ? 0 : (UINT)Whole;
+        return Result;
+    }
+
     if (To == HcBaseBool)
     {
         if (FromFloat)
@@ -1190,6 +1238,52 @@ HcConvertScalar(
     return Result;
 }
 
+/* Folds a binary operator on two doubles */
+static BOOL
+HcFoldDouble(
+    _In_ HC_OP Op,
+    _In_ double Left,
+    _In_ double Right,
+    _Out_ HC_SCALAR* Result)
+{
+    Result->Double = 0;
+    switch (Op)
+    {
+        case HcOpAdd:
+            Result->Double = Left + Right;
+            return TRUE;
+        case HcOpSub:
+            Result->Double = Left - Right;
+            return TRUE;
+        case HcOpMul:
+            Result->Double = Left * Right;
+            return TRUE;
+        case HcOpDiv:
+            Result->Double = Left / Right;
+            return TRUE;
+        case HcOpLess:
+            Result->Uint = Left < Right;
+            return TRUE;
+        case HcOpGreater:
+            Result->Uint = Left > Right;
+            return TRUE;
+        case HcOpLessEqual:
+            Result->Uint = Left <= Right;
+            return TRUE;
+        case HcOpGreaterEqual:
+            Result->Uint = Left >= Right;
+            return TRUE;
+        case HcOpEqual:
+            Result->Uint = Left == Right;
+            return TRUE;
+        case HcOpNotEqual:
+            Result->Uint = Left != Right;
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
 static BOOL
 HcFoldBinary(
     _In_ HC_OP Op,
@@ -1200,6 +1294,9 @@ HcFoldBinary(
 {
     BOOL Float = HcIsFloatBase(Base);
     BOOL Signed = HcIsSignedBase(Base) || Base == HcBaseBool;
+
+    if (Base == HcBaseDouble)
+        return HcFoldDouble(Op, Left.Double, Right.Double, Result);
 
     Result->Uint = 0;
     switch (Op)
@@ -1408,7 +1505,9 @@ HcParser::Evaluate(
                 switch (Expr->Op)
                 {
                     case HcOpNegate:
-                        if (HcIsFloatBase(Expr->Type->Base))
+                        if (Expr->Type->Base == HcBaseDouble)
+                            Result.Double = -Left[Index].Double;
+                        else if (HcIsFloatBase(Expr->Type->Base))
                             Result.Float = -Left[Index].Float;
                         else
                             Result.Int = -Left[Index].Int;
@@ -1477,7 +1576,9 @@ HcParser::EvaluateInt(
     if (!Evaluate(Expr, Result) || Result.empty())
         return FALSE;
 
-    if (HcIsFloatBase(Expr->Type->Base))
+    if (Expr->Type->Base == HcBaseDouble)
+        *Value = (INT)Result[0].Double;
+    else if (HcIsFloatBase(Expr->Type->Base))
         *Value = (INT)Result[0].Float;
     else
         *Value = Result[0].Int;

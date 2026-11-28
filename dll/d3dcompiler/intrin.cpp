@@ -62,7 +62,8 @@ static const HC_INTRINSIC_ENTRY HcIntrinsics[] = {
     { "any", HcIntrinsicAny, HcSigReduce, 1, 1 },
     { "asfloat", HcIntrinsicAsFloat, HcSigReinterpret, 1, 1 },
     { "asint", HcIntrinsicAsInt, HcSigReinterpret, 1, 1 },
-    { "asuint", HcIntrinsicAsUint, HcSigReinterpret, 1, 1 },
+    { "asuint", HcIntrinsicAsUint, HcSigReinterpret, 1, 3 },
+    { "asdouble", HcIntrinsicAsDouble, HcSigReinterpret, 2, 2 },
     { "asin", HcIntrinsicAsin, HcSigFloatUnary, 1, 1 },
     { "atan", HcIntrinsicAtan, HcSigFloatUnary, 1, 1 },
     { "atan2", HcIntrinsicAtan2, HcSigFloatBinary, 2, 2 },
@@ -222,6 +223,72 @@ HcFloatOf(
     return Parser.Program.WithBase(Type, HcBaseFloat);
 }
 
+/* Overloads listed after X3013 when no intrinsic overload matches */
+static const struct
+{
+    PCSTR Name;
+    PCSTR Forms;
+} HcCandidates[] = {
+    { "fma", "fma(double, double, double)" },
+    { "frexp", "frexp(float|half, out float|half exp)" },
+    { "modf", "modf(float|half|min10float|min16float, out float|half|min10float|min16float ip)" },
+    { "sincos", "sincos(float|half|min10float|min16float, out float|half|min10float|min16float s, out "
+                "float|half|min10float|min16float c)" },
+};
+
+/* Reports X3013 with the overloads of the intrinsic when they are known */
+static VOID
+HcNoMatch(
+    _Inout_ HcParser& Parser,
+    _In_ const HC_LOCATION& Location,
+    _In_z_ PCSTR Name,
+    _In_ UINT Count)
+{
+    Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Name, Count);
+    for (const auto& Candidate : HcCandidates)
+    {
+        if (strcmp(Candidate.Name, Name) != 0)
+            continue;
+        Parser.Diag.Error(&Location, 3013, "Possible intrinsic functions are:");
+        Parser.Diag.Error(&Location, 3013, "    %s", Candidate.Forms);
+        return;
+    }
+}
+
+/* Intrinsics with a double precision form; the rest compute double arguments in float */
+static BOOL
+HcTakesDoubles(
+    _In_ HC_INTRINSIC Id)
+{
+    switch (Id)
+    {
+        case HcIntrinsicAbs:
+        case HcIntrinsicMin:
+        case HcIntrinsicMax:
+        case HcIntrinsicClamp:
+        case HcIntrinsicMad:
+        case HcIntrinsicFma:
+        case HcIntrinsicDot:
+        case HcIntrinsicMul:
+        case HcIntrinsicSign:
+        case HcIntrinsicAny:
+        case HcIntrinsicAll:
+        case HcIntrinsicSaturate:
+        case HcIntrinsicRcp:
+        case HcIntrinsicTranspose:
+        case HcIntrinsicAsUint:
+        case HcIntrinsicAsDouble:
+        case HcIntrinsicAsFloat:
+        case HcIntrinsicAsInt:
+        case HcIntrinsicSinCos:
+        case HcIntrinsicModf:
+        case HcIntrinsicFrexp:
+            return TRUE;
+        default:
+            return Id >= HcIntrinsicAllMemoryBarrier;
+    }
+}
+
 static HC_EXPR*
 HcNewIntrinsic(
     _Inout_ HcParser& Parser,
@@ -287,6 +354,36 @@ HcParser::MakeIntrinsic(
     {
         if (Arg->Type == nullptr || Arg->Type->Shape == HcShapeVoid)
             return MakeError(Location);
+    }
+
+    /* Double arguments of float only intrinsics are converted down, bit operations take them as uint */
+    if (!HcTakesDoubles(Entry->Id))
+    {
+        for (HC_EXPR*& Arg : Args)
+        {
+            if (!HcIsNumeric(Arg->Type) || Arg->Type->Base != HcBaseDouble)
+                continue;
+            Diag.Warning(&Location, 3205, "'%s': conversion from larger type to smaller, possible loss of data", Text);
+            Arg = Convert(Arg, Program.WithBase(Arg->Type, Entry->Sig == HcSigBits ? HcBaseUint : HcBaseFloat),
+                          HcConvertExplicit, Location, Text);
+        }
+    }
+
+    /* fma only exists for doubles, and the out parameter intrinsics have no double form */
+    if (Entry->Id == HcIntrinsicFma || Entry->Sig == HcSigSinCos || Entry->Sig == HcSigModf)
+    {
+        BOOL Doubles = FALSE;
+
+        for (HC_EXPR* Arg : Args)
+        {
+            if (HcIsNumeric(Arg->Type) && Arg->Type->Base == HcBaseDouble)
+                Doubles = TRUE;
+        }
+        if (Doubles != (Entry->Id == HcIntrinsicFma))
+        {
+            HcNoMatch(*this, Location, Text, Count);
+            return MakeError(Location);
+        }
     }
 
     switch (Entry->Sig)
@@ -497,7 +594,38 @@ HcParser::MakeIntrinsic(
                            : Entry->Id == HcIntrinsicAsInt ? HcBaseInt
                                                            : HcBaseUint;
 
+            if (Entry->Id == HcIntrinsicAsDouble)
+            {
+                Common = HcUnifyArgs(*this, Args, 2, Location, Text);
+                if (Common == nullptr)
+                    return MakeError(Location);
+                Common = Program.WithBase(Common, HcBaseUint);
+                Expr = HcNewIntrinsic(*this, Entry->Id, Program.WithBase(Common, HcBaseDouble), Location);
+                for (HC_EXPR* Arg : Args)
+                    Expr->Args.push_back(Convert(Arg, Common, HcConvertExplicit, Location, Text));
+                return Expr;
+            }
+
+            /* asuint(double, out uint, out uint) splits doubles into their halves */
+            if (Count == 3 && Entry->Id == HcIntrinsicAsUint && HcIsNumeric(Args[0]->Type) &&
+                Args[0]->Type->Base == HcBaseDouble)
+            {
+                Common = Args[0]->Type;
+                if (!HcCheckOut(*this, Args[1]) || !HcCheckOut(*this, Args[2]))
+                    return MakeError(Location);
+                Expr = HcNewIntrinsic(*this, Entry->Id, Program.VoidType(), Location);
+                Expr->Args.push_back(Args[0]);
+                Expr->Args.push_back(Args[1]);
+                Expr->Args.push_back(Args[2]);
+                return Expr;
+            }
+
             Common = Args[0]->Type;
+            if (Count != 1 || (HcIsNumeric(Common) && Common->Base == HcBaseDouble))
+            {
+                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                return MakeError(Location);
+            }
             if (!HcIsNumeric(Common))
             {
                 Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);

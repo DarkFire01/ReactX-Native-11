@@ -8,6 +8,7 @@ nt_add_usermode_dll(d3dcompiler_47
         container.cpp
         diag.cpp
         directive.cpp
+        double.cpp
         disasm.cpp
         disasm4.cpp
         disasm9.cpp

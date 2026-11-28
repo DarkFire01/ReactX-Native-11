@@ -100,6 +100,18 @@ private:
         return Lanes(Op, HC_VALUES{ A }, HC_VALUES{ B }, HC_VALUES{ C })[0];
     }
     UINT Dot(_In_ const HC_VALUES& A, _In_ const HC_VALUES& B);
+    /* Double precision ops, two doubles per instruction at most */
+    HC_VALUES DoubleOp(_In_ HC_IR_OP Op, _In_ const std::vector<const HC_VALUES*>& Operands);
+    HC_VALUES Doubles(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A) { return DoubleOp(Op, { &A }); }
+    HC_VALUES Doubles(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A, _In_ const HC_VALUES& B) { return DoubleOp(Op, { &A, &B }); }
+    HC_VALUES Doubles(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A, _In_ const HC_VALUES& B, _In_ const HC_VALUES& C)
+    {
+        return DoubleOp(Op, { &A, &B, &C });
+    }
+    BOOL FoldDouble(_In_ HC_IR_OP Op, _In_reads_(Count) const UINT* Args, _In_ UINT Count, _Out_ UINT* Result);
+    UINT DoubleDot(_In_ const HC_VALUES& A, _In_ const HC_VALUES& B);
+    HC_VALUES ConvertDouble(_In_ const HC_VALUES& Values, _In_ HC_BASE From, _In_ HC_BASE To);
+    HC_VALUES DoubleIntrinsic(_In_ HC_EXPR* Node, _In_ std::vector<HC_VALUES>& Args);
     UINT Float(_In_ float Value) { return Ir.Float(Value); }
     UINT Splat(_In_ UINT Value, _In_ UINT Count, _Out_ HC_VALUES& Out);
     VOID AppendInst(_In_ UINT Inst);
@@ -114,6 +126,7 @@ private:
 
     /* Expressions */
     HC_VALUES Expr(_In_ HC_EXPR* Expr);
+    HC_VALUES ExprNode(_In_ HC_EXPR* Expr);
     HC_VALUES Convert(_In_ const HC_VALUES& Values, _In_ const HC_TYPE* From, _In_ const HC_TYPE* To);
     UINT ConvertScalar(_In_ UINT Value, _In_ HC_BASE From, _In_ HC_BASE To);
     HC_VALUES Binary(_In_ HC_EXPR* Expr);
@@ -170,7 +183,7 @@ private:
                      _In_ const HC_LOCATION& Location, _Inout_ HC_VALUES& Values, _Inout_ UINT& NextIndex,
                      _In_ BOOL Inherit);
     UINT PerVertex(_In_ UINT Value, _In_ UINT Vertex);
-    UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset);
+    UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset, _In_ BOOL Wide);
     BOOL SharedPath(_In_ HC_EXPR* Access, _Out_ HC_PLACE& Out);
     BOOL IndexableCandidate(_In_opt_ const void* Root);
     UINT IndexableId(_In_ HC_VARIABLE* Variable);
@@ -211,6 +224,11 @@ private:
     std::string SemanticText;
     BOOL Mismatched = FALSE;
     UINT UndefinedValue = HC_NONE;
+    UINT WideUndefinedValue = HC_NONE;
+    /* The outermost expression being lowered, where errors about doubles point */
+    HC_LOCATION ExprLocation;
+    UINT ExprDepth = 0;
+    BOOL DoublesReported = FALSE;
     BOOL Uninitialized = FALSE;
     /* Elements go to the patch constant signature and inputs come from this space */
     BOOL ToPatch = FALSE;
@@ -247,6 +265,34 @@ HcIr::Float(
 
     memcpy(&Bits, &Value, sizeof(Bits));
     return Constant(Bits);
+}
+
+UINT
+HcIr::Constant64(
+    _In_ UINT64 Bits)
+{
+    auto Found = WideConstantMap.find(Bits);
+    UINT Id;
+
+    if (Found != WideConstantMap.end())
+        return Found->second;
+
+    Id = NewValue(HcValueConst);
+    Values[Id].Bits = (UINT)Bits;
+    Values[Id].High = (UINT)(Bits >> 32);
+    Values[Id].Wide = TRUE;
+    WideConstantMap[Bits] = Id;
+    return Id;
+}
+
+UINT
+HcIr::Double(
+    _In_ double Value)
+{
+    UINT64 Bits;
+
+    memcpy(&Bits, &Value, sizeof(Bits));
+    return Constant64(Bits);
 }
 
 UINT
@@ -751,6 +797,19 @@ HcLowerer::LaneOp(
     for (const HC_VALUES* Operand : Operands)
         Width = std::max<UINT>(Width, (UINT)Operand->size());
 
+    /* Selects and copies of doubles */
+    if ((Op == HcIrMovc && Operands.size() == 3) || (Op == HcIrMov && Operands.size() == 1))
+    {
+        for (size_t Side = Operands.size() == 3 ? 1 : 0; Side < Operands.size(); Side++)
+        {
+            for (UINT Value : *Operands[Side])
+            {
+                if (Ir.Values[Ir.Resolve(Value)].Wide)
+                    return Op == HcIrMov ? *Operands[0] : DoubleOp(HcIrDMovc, Operands);
+            }
+        }
+    }
+
     /* x * -1 is a negation */
     if (Op == HcIrMul && Operands.size() == 2)
     {
@@ -964,6 +1023,397 @@ HcLowerer::Dot(
     return Ir.Insts[Emit(Inst)].Result[0];
 }
 
+/* Folds a double op whose operands are constants, or picks the operand an identity leaves */
+BOOL
+HcLowerer::FoldDouble(
+    _In_ HC_IR_OP Op,
+    _In_reads_(Count) const UINT* Args,
+    _In_ UINT Count,
+    _Out_ UINT* Result)
+{
+    double Value[3] = {};
+    UINT Low[3] = {};
+    UINT High[3] = {};
+    BOOL Constant = TRUE;
+
+    *Result = HC_NONE;
+    for (UINT Index = 0; Index < Count; Index++)
+    {
+        const HC_IR_VALUE& Info = Ir.Values[Args[Index]];
+
+        if (Info.Kind != HcValueConst)
+        {
+            Constant = FALSE;
+            continue;
+        }
+        Low[Index] = Info.Bits;
+        High[Index] = Info.High;
+        if (Info.Wide)
+        {
+            UINT64 Whole = ((UINT64)Info.High << 32) | Info.Bits;
+
+            memcpy(&Value[Index], &Whole, sizeof(Value[Index]));
+        }
+    }
+
+    auto Producer = [&](UINT Index, HC_IR_OP Wanted) -> const HC_IR_INST* {
+        const HC_IR_VALUE& Info = Ir.Values[Args[Index]];
+
+        if (Info.Kind != HcValueInst || Ir.Insts[Info.Inst].Op != Wanted)
+            return nullptr;
+        return &Ir.Insts[Info.Inst];
+    };
+    auto Is = [&](UINT Index, double Wanted) -> BOOL {
+        const HC_IR_VALUE& Info = Ir.Values[Args[Index]];
+
+        return Info.Kind == HcValueConst && Info.Wide && Value[Index] == Wanted && !std::signbit(Value[Index]);
+    };
+
+    /* Without optimization the reference converts integer constants at run time */
+    if (Constant && (Model.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION) &&
+        (Op == HcIrItoD || Op == HcIrUtoD || Op == HcIrDtoI || Op == HcIrDtoU))
+    {
+        return FALSE;
+    }
+
+    if (!Constant)
+    {
+        const HC_IR_INST* Source;
+
+        switch (Op)
+        {
+            case HcIrDMovc:
+                if (Ir.IsConst(Args[0]))
+                    *Result = Ir.ConstBits(Args[0]) != 0 ? Args[1] : Args[2];
+                else if (Args[1] == Args[2])
+                    *Result = Args[1];
+                break;
+            case HcIrDtoF:
+                if ((Source = Producer(0, HcIrFtoD)) != nullptr)
+                    *Result = Ir.Resolve(Source->Args[Ir.Values[Args[0]].Lane]);
+                break;
+            case HcIrDNeg:
+                if ((Source = Producer(0, HcIrDNeg)) != nullptr)
+                    *Result = Ir.Resolve(Source->Args[Ir.Values[Args[0]].Lane]);
+                break;
+            case HcIrDLo:
+            case HcIrDHi:
+                if ((Source = Producer(0, HcIrDMake)) != nullptr)
+                    *Result = Ir.Resolve(Source->Args[(Op == HcIrDHi ? Source->Width : 0) + Ir.Values[Args[0]].Lane]);
+                break;
+            case HcIrDMul:
+                if (Is(1, 1.0))
+                    *Result = Args[0];
+                else if (Is(0, 1.0))
+                    *Result = Args[1];
+                break;
+            case HcIrDAdd:
+                if (Is(1, 0.0))
+                    *Result = Args[0];
+                else if (Is(0, 0.0))
+                    *Result = Args[1];
+                break;
+            default:
+                break;
+        }
+        return *Result != HC_NONE;
+    }
+
+    switch (Op)
+    {
+        case HcIrDAdd:
+            *Result = Ir.Double(Value[0] + Value[1]);
+            break;
+        case HcIrDMul:
+            *Result = Ir.Double(Value[0] * Value[1]);
+            break;
+        case HcIrDMin:
+            *Result = Ir.Double(Value[1] < Value[0] ? Value[1] : Value[0]);
+            break;
+        case HcIrDMax:
+            *Result = Ir.Double(Value[1] > Value[0] ? Value[1] : Value[0]);
+            break;
+        case HcIrDDiv:
+            *Result = Ir.Double(Value[0] / Value[1]);
+            break;
+        case HcIrDFma:
+            *Result = Ir.Double(std::fma(Value[0], Value[1], Value[2]));
+            break;
+        case HcIrDRcp:
+            *Result = Ir.Double(1.0 / Value[0]);
+            break;
+        case HcIrDNeg:
+            *Result = Ir.Double(-Value[0]);
+            break;
+        case HcIrDAbs:
+            *Result = Ir.Double(std::fabs(Value[0]));
+            break;
+        case HcIrDSat:
+            *Result = Ir.Double(Value[0] > 0.0 ? (Value[0] < 1.0 ? Value[0] : 1.0) : 0.0);
+            break;
+        case HcIrDEq:
+            *Result = Ir.Constant(Value[0] == Value[1] ? HC_TRUE : 0);
+            break;
+        case HcIrDNe:
+            *Result = Ir.Constant(Value[0] != Value[1] ? HC_TRUE : 0);
+            break;
+        case HcIrDLt:
+            *Result = Ir.Constant(Value[0] < Value[1] ? HC_TRUE : 0);
+            break;
+        case HcIrDGe:
+            *Result = Ir.Constant(Value[0] >= Value[1] ? HC_TRUE : 0);
+            break;
+        case HcIrDMovc:
+            *Result = Low[0] != 0 ? Args[1] : Args[2];
+            break;
+        case HcIrDtoF:
+            *Result = Ir.Float((float)Value[0]);
+            break;
+        case HcIrDtoI:
+            if (!(Value[0] > -2147483649.0 && Value[0] < 2147483648.0))
+                return FALSE;
+            *Result = Ir.Constant((UINT)(INT)Value[0]);
+            break;
+        case HcIrDtoU:
+            if (!(Value[0] > -1.0 && Value[0] < 4294967296.0))
+                return FALSE;
+            *Result = Ir.Constant((UINT)Value[0]);
+            break;
+        case HcIrFtoD:
+            *Result = Ir.Double(HcBitsFloat(Low[0]));
+            break;
+        case HcIrItoD:
+            *Result = Ir.Double((double)(INT)Low[0]);
+            break;
+        case HcIrUtoD:
+            *Result = Ir.Double((double)Low[0]);
+            break;
+        case HcIrDMake:
+            *Result = Ir.Constant64(((UINT64)Low[1] << 32) | Low[0]);
+            break;
+        case HcIrDLo:
+            *Result = Ir.Constant(Low[0]);
+            break;
+        case HcIrDHi:
+            *Result = Ir.Constant(High[0]);
+            break;
+        default:
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* Profile name of the target for messages */
+static std::string
+HcProfileName(
+    _In_ const HC_TARGET& Model)
+{
+    if (Model.Level9)
+        return HcFormat("%cs_4_0_level_9_%u", Model.Stage, Model.LegacyMinor);
+    if (Model.LegacyMajor != 0)
+        return HcFormat("%cs_%u_0", Model.Stage, Model.LegacyMajor);
+    return HcFormat("%cs_%u_%u", Model.Stage, Model.Major, Model.Minor);
+}
+
+HC_VALUES
+HcLowerer::DoubleOp(
+    _In_ HC_IR_OP Op,
+    _In_ const std::vector<const HC_VALUES*>& Operands)
+{
+    std::vector<const HC_VALUES*> Ordered = Operands;
+    HC_VALUES Results;
+    UINT Width = 0;
+
+    /* Doubles start with shader model 5 */
+    if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0)
+    {
+        if (!DoublesReported)
+        {
+            if (Model.Major == 4 && !Model.Level9 && Model.LegacyMajor == 0)
+                Diag.Error(&ExprLocation, 3651, "%s does not support doubles", HcProfileName(Model).c_str());
+            else
+                Diag.Error(&ExprLocation, 3684, "%s does not support double-precision floating-point",
+                           HcProfileName(Model).c_str());
+        }
+        DoublesReported = TRUE;
+        Failed = TRUE;
+    }
+
+    for (const HC_VALUES* Operand : Operands)
+        Width = std::max<UINT>(Width, (UINT)Operand->size());
+
+    /* Constants go last in commutative ops */
+    if (Ordered.size() == 2 &&
+        (Op == HcIrDAdd || Op == HcIrDMul || Op == HcIrDMin || Op == HcIrDMax || Op == HcIrDEq || Op == HcIrDNe))
+    {
+        auto AllConstant = [&](const HC_VALUES* Operand) -> BOOL {
+            for (UINT Value : *Operand)
+            {
+                if (!Ir.IsConst(Value))
+                    return FALSE;
+            }
+            return TRUE;
+        };
+
+        if (AllConstant(Ordered[0]) && !AllConstant(Ordered[1]))
+            std::swap(Ordered[0], Ordered[1]);
+    }
+
+    Results.assign(Width, HC_NONE);
+    for (UINT Start = 0; Start < Width; Start += 2)
+    {
+        UINT Count = std::min<UINT>(2, Width - Start);
+        std::vector<UINT> Pending;
+        HC_IR_INST Inst;
+        UINT Id;
+
+        for (UINT Lane = 0; Lane < Count; Lane++)
+        {
+            UINT Args[3] = {};
+            UINT Folded;
+
+            for (size_t Index = 0; Index < Ordered.size(); Index++)
+            {
+                const HC_VALUES& Operand = *Ordered[Index];
+
+                Args[Index] = Ir.Resolve(Operand.size() == 1 ? Operand[0] : Operand[Start + Lane]);
+            }
+
+            if (FoldDouble(Op, Args, (UINT)Ordered.size(), &Folded))
+            {
+                Results[Start + Lane] = Folded;
+                continue;
+            }
+            Pending.push_back(Lane);
+        }
+
+        if (Pending.empty())
+            continue;
+
+        Inst.Op = Op;
+        Inst.Width = (UINT)Pending.size();
+        Inst.ArgCount = (UCHAR)Ordered.size();
+        for (size_t Index = 0; Index < Ordered.size(); Index++)
+        {
+            const HC_VALUES& Operand = *Ordered[Index];
+
+            Inst.ArgWidth[Index] = (UCHAR)Pending.size();
+            for (UINT Lane : Pending)
+                Inst.Args.push_back(Operand.size() == 1 ? Operand[0] : Operand[Start + Lane]);
+        }
+
+        Id = Emit(Inst);
+        for (size_t Index = 0; Index < Pending.size(); Index++)
+        {
+            UINT Value = Ir.Insts[Id].Result[Index];
+
+            Ir.Values[Value].Wide = HcMakesDouble(Op);
+            Results[Start + Pending[Index]] = Value;
+        }
+    }
+
+    return Results;
+}
+
+/* Dot products of doubles are products summed one by one */
+UINT
+HcLowerer::DoubleDot(
+    _In_ const HC_VALUES& A,
+    _In_ const HC_VALUES& B)
+{
+    HC_VALUES Products = Doubles(HcIrDMul, A, B);
+    UINT Sum = Products[0];
+
+    for (size_t Index = 1; Index < Products.size(); Index++)
+        Sum = Doubles(HcIrDAdd, HC_VALUES{ Sum }, HC_VALUES{ Products[Index] })[0];
+    return Sum;
+}
+
+/* Conversions to and from double; bools go through float like the reference */
+HC_VALUES
+HcLowerer::ConvertDouble(
+    _In_ const HC_VALUES& Values,
+    _In_ HC_BASE From,
+    _In_ HC_BASE To)
+{
+    if (From == To)
+        return Values;
+
+    if (From == HcBaseDouble)
+    {
+        if (To == HcBaseBool)
+            return Lanes(HcIrNe, Doubles(HcIrDtoF, Values), HC_VALUES{ Float(0.0f) });
+        if (HcIsFloatBase(To))
+            return Doubles(HcIrDtoF, Values);
+        return Doubles(HcIsSignedBase(To) ? HcIrDtoI : HcIrDtoU, Values);
+    }
+
+    if (From == HcBaseBool)
+        return Doubles(HcIrFtoD, Lanes(HcIrAnd, Values, HC_VALUES{ Ir.Constant(HC_FLOAT_ONE) }));
+    if (HcIsFloatBase(From))
+        return Doubles(HcIrFtoD, Values);
+    return Doubles(HcIsSignedBase(From) ? HcIrItoD : HcIrUtoD, Values);
+}
+
+/* Intrinsics that have a double form; empty when the float path applies */
+HC_VALUES
+HcLowerer::DoubleIntrinsic(
+    _In_ HC_EXPR* Node,
+    _In_ std::vector<HC_VALUES>& Args)
+{
+    HC_VALUES Zero{ Ir.Double(0.0) };
+
+    switch (Node->Intrinsic)
+    {
+        case HcIntrinsicAbs:
+            return Doubles(HcIrDAbs, Args[0]);
+        case HcIntrinsicSaturate:
+            return Doubles(HcIrDSat, Args[0]);
+        case HcIntrinsicMin:
+            return Doubles(HcIrDMin, Args[0], Args[1]);
+        case HcIntrinsicMax:
+            return Doubles(HcIrDMax, Args[0], Args[1]);
+        case HcIntrinsicClamp:
+            return Doubles(HcIrDMin, Doubles(HcIrDMax, Args[0], Args[1]), Args[2]);
+        case HcIntrinsicMad:
+            return Doubles(HcIrDAdd, Doubles(HcIrDMul, Args[0], Args[1]), Args[2]);
+        case HcIntrinsicFma:
+            return Doubles(HcIrDFma, Args[0], Args[1], Args[2]);
+        case HcIntrinsicRcp:
+            return Doubles(HcIrDRcp, Args[0]);
+        case HcIntrinsicSign:
+        {
+            HC_VALUES Above = Doubles(HcIrDLt, Zero, Args[0]);
+            HC_VALUES Below = Doubles(HcIrDLt, Args[0], Zero);
+
+            return Lanes(HcIrIAdd, Lanes(HcIrINeg, Above), Below);
+        }
+        case HcIntrinsicDot:
+            return HC_VALUES{ DoubleDot(Args[0], Args[1]) };
+        case HcIntrinsicAny:
+            return Doubles(HcIrDNe, HC_VALUES{ DoubleDot(Args[0], Args[0]) }, Zero);
+        case HcIntrinsicAll:
+        {
+            UINT Product = Args[0][0];
+
+            for (size_t Index = 1; Index < Args[0].size(); Index++)
+                Product = Doubles(HcIrDMul, HC_VALUES{ Product }, HC_VALUES{ Args[0][Index] })[0];
+            return Doubles(HcIrDNe, HC_VALUES{ Product }, Zero);
+        }
+        case HcIntrinsicAsUint:
+            if (Node->Args.size() == 3)
+            {
+                Store(Node->Args[1], Doubles(HcIrDLo, Args[0]));
+                Store(Node->Args[2], Doubles(HcIrDHi, Args[0]));
+            }
+            return HC_VALUES();
+        case HcIntrinsicAsDouble:
+            return Doubles(HcIrDMake, Args[0], Args[1]);
+        default:
+            return HC_VALUES();
+    }
+}
+
 UINT
 HcLowerer::ResourceInst(
     _In_ HC_IR_OP Op,
@@ -1003,7 +1453,14 @@ HC_VALUES
 HcLowerer::Zeroes(
     _In_ const HC_TYPE* Type)
 {
-    return HC_VALUES(HcComponentCount(Type), Ir.Constant(0));
+    HC_VALUES Values(HcComponentCount(Type), Ir.Constant(0));
+
+    for (UINT Index = 0; Index < Values.size(); Index++)
+    {
+        if (HcComponentBase(Type, Index) == HcBaseDouble)
+            Values[Index] = Ir.Double(0.0);
+    }
+    return Values;
 }
 
 /* Components nothing wrote; they read as zero but outputs left like this are not written */
@@ -1011,9 +1468,23 @@ HC_VALUES
 HcLowerer::Undefined(
     _In_ const HC_TYPE* Type)
 {
+    HC_VALUES Values;
+
     if (UndefinedValue == HC_NONE)
         UndefinedValue = Ir.NewValue(HcValueUndef);
-    return HC_VALUES(HcComponentCount(Type), UndefinedValue);
+    Values.assign(HcComponentCount(Type), UndefinedValue);
+    for (UINT Index = 0; Index < Values.size(); Index++)
+    {
+        if (HcComponentBase(Type, Index) != HcBaseDouble)
+            continue;
+        if (WideUndefinedValue == HC_NONE)
+        {
+            WideUndefinedValue = Ir.NewValue(HcValueUndef);
+            Ir.Values[WideUndefinedValue].Wide = TRUE;
+        }
+        Values[Index] = WideUndefinedValue;
+    }
+    return Values;
 }
 
 HC_VALUES&
@@ -1091,6 +1562,7 @@ HcLowerer::Merge(
 
                 Phi.Result = Ir.NewValue(HcValuePhi);
                 Ir.Values[Phi.Result].Node = Node;
+                Ir.Values[Phi.Result].Wide = Ir.Values[Left].Wide;
                 Phi.Inputs.push_back(Left);
                 Phi.Inputs.push_back(Right);
                 Ir.Nodes[Node].Phis.push_back(Phi);
@@ -1118,6 +1590,9 @@ HcLowerer::ConvertScalar(
 
     if (From == To)
         return Value;
+
+    if (From == HcBaseDouble || To == HcBaseDouble)
+        return ConvertDouble(HC_VALUES{ Value }, From, To)[0];
 
     if (To == HcBaseBool)
     {
@@ -1185,6 +1660,8 @@ HcLowerer::Convert(
         BOOL FromFloat = HcIsFloatBase(FromBase);
         BOOL ToFloat = HcIsFloatBase(ToBase);
 
+        if (FromBase == HcBaseDouble || ToBase == HcBaseDouble)
+            return ConvertDouble(Result, FromBase, ToBase);
         if (ToBase == HcBaseBool)
             return Lanes(FromFloat ? HcIrNe : HcIrINe, Result, HC_VALUES{ FromFloat ? Float(0.0f) : Ir.Constant(0) });
         if (FromBase == HcBaseBool)
@@ -1529,7 +2006,7 @@ HcLowerer::UniformAccess(
                     /* Materialize the row now since the matrix layout does not carry over */
                     for (UINT Pick : Offsets)
                     {
-                        Values.push_back(BufferValue(BufferIndex, Offset + Pick));
+                        Values.push_back(BufferValue(BufferIndex, Offset + Pick, Matrix->Base == HcBaseDouble));
                     }
 
                     if (Step == 0 && Dynamic == HC_NONE)
@@ -1605,7 +2082,8 @@ HcLowerer::UniformAccess(
 
                 for (UINT Component : Components)
                 {
-                    Whole.push_back(BufferValue(BufferIndex, Offset + HcBufferComponentOffset(Type, Component)));
+                    Whole.push_back(BufferValue(BufferIndex, Offset + HcBufferComponentOffset(Type, Component),
+                                                HcComponentBase(Type, Component) == HcBaseDouble));
                 }
 
                 if (Dynamic != HC_NONE)
@@ -1626,23 +2104,33 @@ HcLowerer::UniformAccess(
 
         if (Dynamic == HC_NONE)
         {
-            Values.push_back(BufferValue(BufferIndex, ByteOffset));
+            Values.push_back(BufferValue(BufferIndex, ByteOffset, HcComponentBase(Type, Component) == HcBaseDouble));
         }
         else
         {
-            HC_IR_INST Inst;
-            UINT Id;
+            HC_VALUES Halves;
 
-            Inst.Op = HcIrLoadCb;
-            Inst.Width = 1;
-            Inst.ArgCount = 1;
-            Inst.ArgWidth[0] = 1;
-            Inst.Args.push_back(Dynamic);
-            Inst.Aux = BufferIndex;
-            Inst.Aux2 = ByteOffset / 16;
-            Inst.Swizzle[0] = (UCHAR)((ByteOffset / 4) & 3);
-            Id = Emit(Inst);
-            Values.push_back(Ir.Insts[Id].Result[0]);
+            /* A double is read as its two halves */
+            for (UINT Half = 0; Half < (HcComponentBase(Type, Component) == HcBaseDouble ? 2u : 1u); Half++)
+            {
+                HC_IR_INST Inst;
+                UINT Id;
+
+                Inst.Op = HcIrLoadCb;
+                Inst.Width = 1;
+                Inst.ArgCount = 1;
+                Inst.ArgWidth[0] = 1;
+                Inst.Args.push_back(Dynamic);
+                Inst.Aux = BufferIndex;
+                Inst.Aux2 = ByteOffset / 16;
+                Inst.Swizzle[0] = (UCHAR)(((ByteOffset + Half * 4) / 4) & 3);
+                Id = Emit(Inst);
+                Halves.push_back(Ir.Insts[Id].Result[0]);
+            }
+            if (Halves.size() == 2)
+                Values.push_back(Doubles(HcIrDMake, HC_VALUES{ Halves[0] }, HC_VALUES{ Halves[1] })[0]);
+            else
+                Values.push_back(Halves[0]);
         }
     }
 
@@ -1955,6 +2443,20 @@ HcLowerer::Expr(
 {
     HC_VALUES Values;
 
+    if (ExprDepth == 0)
+        ExprLocation = Node->Location;
+    ExprDepth++;
+    Values = ExprNode(Node);
+    ExprDepth--;
+    return Values;
+}
+
+HC_VALUES
+HcLowerer::ExprNode(
+    _In_ HC_EXPR* Node)
+{
+    HC_VALUES Values;
+
     switch (Node->Kind)
     {
         case HcExprConstant:
@@ -1962,6 +2464,11 @@ HcLowerer::Expr(
             {
                 UINT Bits = Node->Value[Index].Uint;
 
+                if (HcComponentBase(Node->Type, Index) == HcBaseDouble)
+                {
+                    Values.push_back(Ir.Double(Node->Value[Index].Double));
+                    continue;
+                }
                 if (HcComponentBase(Node->Type, Index) == HcBaseBool)
                     Bits = Bits != 0 ? HC_TRUE : 0;
                 Values.push_back(Ir.Constant(Bits));
@@ -1998,6 +2505,11 @@ HcLowerer::Expr(
                 {
                     UINT Bits = Variable->Constant[Index].Uint;
 
+                    if (HcComponentBase(Variable->Type, Index) == HcBaseDouble)
+                    {
+                        Values.push_back(Ir.Double(Variable->Constant[Index].Double));
+                        continue;
+                    }
                     if (HcComponentBase(Variable->Type, Index) == HcBaseBool)
                         Bits = Bits != 0 ? HC_TRUE : 0;
                     Values.push_back(Ir.Constant(Bits));
@@ -2177,6 +2689,35 @@ HcLowerer::BinaryValues(
     BOOL IsFloat = HcIsFloatBase(Base);
     BOOL Signed = HcIsSignedBase(Base);
 
+    if (Base == HcBaseDouble)
+    {
+        switch (Op)
+        {
+            case HcOpAdd:
+                return Doubles(HcIrDAdd, Left, Right);
+            case HcOpSub:
+                return Doubles(HcIrDAdd, Left, Doubles(HcIrDNeg, Right));
+            case HcOpMul:
+                return Doubles(HcIrDMul, Left, Right);
+            case HcOpDiv:
+                return Doubles(HcIrDDiv, Left, Right);
+            case HcOpLess:
+                return Doubles(HcIrDLt, Left, Right);
+            case HcOpGreater:
+                return Doubles(HcIrDLt, Right, Left);
+            case HcOpLessEqual:
+                return Doubles(HcIrDGe, Right, Left);
+            case HcOpGreaterEqual:
+                return Doubles(HcIrDGe, Left, Right);
+            case HcOpEqual:
+                return Doubles(HcIrDEq, Left, Right);
+            case HcOpNotEqual:
+                return Doubles(HcIrDNe, Left, Right);
+            default:
+                break;
+        }
+    }
+
     switch (Op)
     {
         case HcOpAdd:
@@ -2297,6 +2838,8 @@ HcLowerer::Unary(
     {
         case HcOpNegate:
             Operand = Expr(Node->Args[0]);
+            if (Node->Type->Base == HcBaseDouble)
+                return Doubles(HcIrDNeg, Operand);
             return Lanes(IsFloat ? HcIrNeg : HcIrINeg, Operand);
         case HcOpNot:
         case HcOpBitNot:
@@ -2310,7 +2853,12 @@ HcLowerer::Unary(
         return Zeroes(Node->Type);
 
     Operand = Where.Resource ? Expr(Node->Args[0]) : ReadPlace(Where);
-    if (IsFloat)
+    if (Node->Type->Base == HcBaseDouble)
+    {
+        Result = Doubles(HcIrDAdd, Operand,
+                         HC_VALUES{ Ir.Double(Node->Op == HcOpPreIncrement || Node->Op == HcOpPostIncrement ? 1.0 : -1.0) });
+    }
+    else if (IsFloat)
     {
         UINT Step = IsFloat ? Ir.Float(Node->Op == HcOpPreIncrement || Node->Op == HcOpPostIncrement ? 1.0f : -1.0f) : 0;
 
@@ -2664,6 +3212,8 @@ HcLowerer::MulIntrinsic(
     UINT Columns;
     HC_VALUES Result;
 
+    if (Node->Type->Base == HcBaseDouble && (HcComponentCount(LeftType) == 1 || HcComponentCount(RightType) == 1))
+        return Doubles(HcIrDMul, Left, Right);
     if (HcComponentCount(LeftType) == 1 || HcComponentCount(RightType) == 1)
         return Lanes(IsFloat ? HcIrMul : HcIrIMul, Left, Right);
 
@@ -2675,6 +3225,26 @@ HcLowerer::MulIntrinsic(
     auto RightAt = [&](UINT K, UINT Column) -> UINT { return Right[K * Columns + Column]; };
 
     Result.assign(Rows * Columns, HC_NONE);
+
+    if (Node->Type->Base == HcBaseDouble)
+    {
+        for (UINT Row = 0; Row < Rows; Row++)
+        {
+            for (UINT Column = 0; Column < Columns; Column++)
+            {
+                HC_VALUES A;
+                HC_VALUES B;
+
+                for (UINT K = 0; K < Inner; K++)
+                {
+                    A.push_back(LeftAt(Row, K));
+                    B.push_back(RightAt(K, Column));
+                }
+                Result[Row * Columns + Column] = DoubleDot(A, B);
+            }
+        }
+        return Result;
+    }
 
     /* Columns of the right operand that sit in one register become dot products */
     auto Contiguous = [&](const HC_VALUES& Lane) -> BOOL {
@@ -2783,7 +3353,8 @@ HcLowerer::Intrinsic(
     for (size_t Index = 0; Index < Node->Args.size(); Index++)
     {
         BOOL Output = (Node->Intrinsic == HcIntrinsicSinCos && Index > 0) ||
-                      ((Node->Intrinsic == HcIntrinsicModf || Node->Intrinsic == HcIntrinsicFrexp) && Index == 1);
+                      ((Node->Intrinsic == HcIntrinsicModf || Node->Intrinsic == HcIntrinsicFrexp) && Index == 1) ||
+                      (Node->Intrinsic == HcIntrinsicAsUint && Index > 0);
 
         if (Node->Intrinsic >= HcIntrinsicInterlockedAdd && Node->Intrinsic <= HcIntrinsicInterlockedXor)
         {
@@ -2795,6 +3366,13 @@ HcLowerer::Intrinsic(
             Output = Index == 0 || Index > Values;
         }
         Args.push_back(Output ? HC_VALUES() : Expr(Node->Args[Index]));
+    }
+
+    if (Base == HcBaseDouble || Node->Intrinsic == HcIntrinsicAsDouble)
+    {
+        Result = DoubleIntrinsic(Node, Args);
+        if (!Result.empty() || Node->Type->Shape == HcShapeVoid)
+            return Result;
     }
 
     switch (Node->Intrinsic)
@@ -4453,6 +5031,13 @@ HcLowerer::TryUnroll(
         else
             ++Entry;
     }
+    for (auto Entry = Ir.WideConstantMap.begin(); Entry != Ir.WideConstantMap.end();)
+    {
+        if (Entry->second >= ValueMark)
+            Entry = Ir.WideConstantMap.erase(Entry);
+        else
+            ++Entry;
+    }
     for (auto& Level : Cse)
     {
         for (auto Entry = Level.begin(); Entry != Level.end();)
@@ -4511,6 +5096,7 @@ HcLowerer::Loop(
 
             Phi.Result = Ir.NewValue(HcValuePhi);
             Ir.Values[Phi.Result].Node = Node;
+            Ir.Values[Phi.Result].Wide = Ir.Values[Ir.Resolve(Variable.second[Index])].Wide;
             Phi.Inputs.push_back(Ir.Resolve(Variable.second[Index]));
             Ir.Nodes[Node].Phis.push_back(Phi);
             Context.Carried.emplace_back(Variable.first, Index);
@@ -4570,6 +5156,7 @@ HcLowerer::Loop(
 
             Phi.Result = Ir.NewValue(HcValuePhi);
             Ir.Values[Phi.Result].Node = Node;
+            Ir.Values[Phi.Result].Wide = Ir.Values[Ir.Resolve(Context.Exits[0][Index])].Wide;
             for (const HC_VALUES& Exit : Context.Exits)
                 Phi.Inputs.push_back(Exit[Index]);
             Ir.Nodes[Node].ExitPhis.push_back(Phi);
@@ -4653,6 +5240,7 @@ HcLowerer::Switch(
 
             Phi.Result = Ir.NewValue(HcValuePhi);
             Ir.Values[Phi.Result].Node = Node;
+            Ir.Values[Phi.Result].Wide = Ir.Values[Ir.Resolve(Variable.second[Index])].Wide;
             Phi.Inputs.push_back(Ir.Resolve(Variable.second[Index]));
             Ir.Nodes[Node].Phis.push_back(Phi);
             Context.Carried.emplace_back(Variable.first, Index);
@@ -4790,6 +5378,7 @@ HcLowerer::Switch(
 
             Phi.Result = Ir.NewValue(HcValuePhi);
             Ir.Values[Phi.Result].Node = Node;
+            Ir.Values[Phi.Result].Wide = Ir.Values[Ir.Resolve(Context.Exits[0][Index])].Wide;
             for (const HC_VALUES& Exit : Context.Exits)
                 Phi.Inputs.push_back(Exit[Index]);
             Ir.Nodes[Node].ExitPhis.push_back(Phi);
@@ -4870,6 +5459,14 @@ HcLowerer::MakeElement(
     std::vector<HC_IR_ELEMENT>& List = ToPatch ? Ir.Patch : Output ? Ir.Outputs : Ir.Inputs;
     UINT Id = (UINT)List.size();
     HC_BASE Base = Type->Base;
+
+    if (Base == HcBaseDouble)
+    {
+        Diag.Error(&Location, 3687, "doubles cannot be used as shader inputs or outputs. If you need to pass a double between "
+                                    "shader stages you must pass it as two uints and use asuint and asdouble to convert "
+                                    "between forms");
+        return FALSE;
+    }
 
     Element.Name = Name;
     Element.Index = Index;
@@ -5442,7 +6039,8 @@ HcLowerer::Atomic(
 UINT
 HcLowerer::BufferValue(
     _In_ UINT Buffer,
-    _In_ UINT Offset)
+    _In_ UINT Offset,
+    _In_ BOOL Wide)
 {
     auto Found = BufferValues.find(std::make_pair(Buffer, Offset));
     UINT Value;
@@ -5457,6 +6055,7 @@ HcLowerer::BufferValue(
     Value = Ir.NewValue(HcValueBuffer);
     Ir.Values[Value].Element = Buffer;
     Ir.Values[Value].Offset = Offset;
+    Ir.Values[Value].Wide = Wide;
     BufferValues[std::make_pair(Buffer, Offset)] = Value;
     return Value;
 }
@@ -5663,6 +6262,24 @@ HcLowerer::Run(
         Ir.OutputControlPoints = Attributes.OutputControlPoints;
         Ir.MaxTessFactor = Attributes.MaxTessFactor;
         Ir.HasMaxTessFactor = Attributes.HasMaxTessFactor;
+    }
+
+    /* Before shader model 5 a double variable is an error by itself */
+    if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0)
+    {
+        for (HC_VARIABLE* Variable : Program.Globals)
+        {
+            const HC_TYPE* Leaf = Variable->Type;
+
+            while (Leaf->Shape == HcShapeArray)
+                Leaf = Leaf->Element;
+            if (HcIsNumeric(Leaf) && Leaf->Base == HcBaseDouble)
+            {
+                Diag.Error(&Variable->Location, 3651, "'%s': %s does not support doubles as a storage type",
+                           Variable->Name.c_str(), HcProfileName(Model).c_str());
+                return FALSE;
+            }
+        }
     }
 
     if ((Model.Stage == 'h' || Model.Stage == 'd') && !PatchParameters(Entry, FALSE))

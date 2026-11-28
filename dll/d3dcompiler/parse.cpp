@@ -2501,7 +2501,10 @@ HcParser::ParsePrimary(VOID)
             if (Token.Literal == HcLiteralHalf)
                 return MakeConstant(Program.Scalar(HcBaseHalf), Value, Start);
             if (Token.Literal == HcLiteralDouble)
+            {
+                Value[0].Double = Token.FloatValue;
                 return MakeConstant(Program.Scalar(HcBaseDouble), Value, Start);
+            }
             return MakeConstant(Program.Scalar(HcBaseFloat), Value, Start);
 
         case HcTokenString:
@@ -2601,19 +2604,11 @@ HcLayoutBuffer(
     for (HC_VARIABLE* Variable : Buffer->Variables)
     {
         UINT Size = HcBufferSize(Variable->Type);
-        BOOL Aligned = Variable->Type->Shape == HcShapeArray || Variable->Type->Shape == HcShapeStruct ||
-                       Variable->Type->Shape == HcShapeMatrix;
 
         if (Variable->Binding.HasPackOffset)
-        {
             Variable->Offset = Variable->Binding.PackRegister * 16 + Variable->Binding.PackComponent * 4;
-        }
         else
-        {
-            if (Aligned || (Offset & 15) + Size > 16)
-                Offset = (Offset + 15) & ~15u;
-            Variable->Offset = Offset;
-        }
+            Variable->Offset = HcBufferPlace(Variable->Type, Offset);
 
         Variable->Size = Size;
         Offset = Variable->Offset + Size;

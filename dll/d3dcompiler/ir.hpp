@@ -92,6 +92,32 @@ enum HC_IR_OP
     HcIrDp2,
     HcIrDp3,
     HcIrDp4,
+    /* Double precision: one lane per double while lowering, two register halves after HcSplitDoubles */
+    HcIrDAdd,
+    HcIrDMul,
+    HcIrDMin,
+    HcIrDMax,
+    HcIrDDiv,
+    HcIrDFma,
+    HcIrDRcp,
+    HcIrDNeg,
+    HcIrDAbs,
+    HcIrDSat,
+    HcIrDEq,
+    HcIrDNe,
+    HcIrDLt,
+    HcIrDGe,
+    HcIrDMovc,
+    HcIrDtoF,
+    HcIrFtoD,
+    HcIrDtoI,
+    HcIrDtoU,
+    HcIrItoD,
+    HcIrUtoD,
+    /* A double from two halves and the halves of a double; no code is made for them */
+    HcIrDMake,
+    HcIrDLo,
+    HcIrDHi,
     /* Resources */
     HcIrSample,
     HcIrSampleL,
@@ -166,6 +192,9 @@ struct HC_IR_VALUE
     UINT Vertex = HC_NONE;
     /* Which register file an input comes from, one of HC_SPACE_* */
     UINT Space = 0;
+    /* A double before HcSplitDoubles; constants keep their upper half in High */
+    BOOL Wide = FALSE;
+    UINT High = 0;
 };
 
 /* Input spaces: plain inputs, input control points, output control points and patch constants */
@@ -220,6 +249,8 @@ struct HC_IR_PHI
 {
     UINT Result = HC_NONE;
     std::vector<UINT> Inputs;
+    /* After HcSplitDoubles: this phi is the low half of a double and the next phi its high half */
+    BOOL Pair = FALSE;
 };
 
 struct HC_IR_NODE
@@ -325,6 +356,8 @@ class HcIr
 public:
     UINT Constant(_In_ UINT Bits);
     UINT Float(_In_ float Value);
+    UINT Constant64(_In_ UINT64 Bits);
+    UINT Double(_In_ double Value);
     UINT NewValue(_In_ HC_VALUE_KIND Kind);
     UINT NewInst(_In_ HC_IR_OP Op, _In_ UINT Width);
     UINT NewBlock(VOID);
@@ -374,6 +407,11 @@ public:
     UINT MaxVertices = 0;
 
     std::unordered_map<UINT, UINT> ConstantMap;
+    std::unordered_map<UINT64, UINT> WideConstantMap;
+    /* Set by HcSplitDoubles: double ops are used, and ones from the 11.1 double extensions */
+    BOOL Doubles = FALSE;
+    BOOL DoubleExtensions = FALSE;
+
     /* What a failed compile returns; recursion reports E_NOTIMPL like the reference */
     HRESULT Failure = E_FAIL;
 };
@@ -416,6 +454,27 @@ HcVectorize(
 BOOL
 HcIsLaneOp(
     _In_ HC_IR_OP Op);
+
+/* Ops on doubles, in either form */
+BOOL
+HcIsDoubleOp(
+    _In_ HC_IR_OP Op);
+
+/* Double ops whose results are doubles rather than 32 bit values */
+BOOL
+HcMakesDouble(
+    _In_ HC_IR_OP Op);
+
+/* Is operand Index of a double op a double */
+BOOL
+HcTakesDouble(
+    _In_ HC_IR_OP Op,
+    _In_ UINT Index);
+
+/* Replaces every double value by its two register halves; FALSE when a double reaches code that cannot take one */
+BOOL
+HcSplitDoubles(
+    _Inout_ HcIr& Ir);
 
 /* Folds a lane op whose operands are all constants */
 BOOL

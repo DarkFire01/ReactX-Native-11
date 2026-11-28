@@ -177,12 +177,13 @@ struct HC_STRUCT
 #define HC_STORE_PRIMITIVE \
     (HC_STORE_POINT | HC_STORE_LINE | HC_STORE_TRIANGLE | HC_STORE_LINEADJ | HC_STORE_TRIANGLEADJ)
 
-/* One component of a constant, stored as the bits it has in a register */
+/* One component of a constant, stored as the bits it has in a register; doubles keep the whole value */
 union HC_SCALAR
 {
     float Float;
     INT Int;
     UINT Uint;
+    double Double;
 };
 
 struct HC_EXPR;
@@ -498,6 +499,12 @@ HcBaseName(
 BOOL
 HcIsRowMajor(
     _In_ const HC_TYPE* Type);
+
+/* Where a member of the type goes in a constant buffer whose contents end at Offset */
+UINT
+HcBufferPlace(
+    _In_ const HC_TYPE* Type,
+    _In_ UINT Offset);
 
 /* Bytes the type takes in a constant buffer (last register not padded) */
 UINT

@@ -113,6 +113,9 @@ private:
     VOID ResourceOperand(_In_ D3D10_SB_OPERAND_TYPE Type, _In_ UINT Slot, _In_opt_ const UCHAR* Swizzle);
     VOID EmitOp(_In_ UINT Inst);
     VOID EmitLaneOp(_In_ UINT Inst, _In_ UINT Opcode);
+    VOID EmitDouble(_In_ UINT Inst);
+    VOID DoubleSource(_In_ const UINT* Slots, _In_ UCHAR Modifier);
+    BOOL PairedInPlace(_In_ const UINT* Lanes, _In_ UINT Count);
     VOID EmitMove(_In_ const std::vector<UINT>& Dest, _In_ const std::vector<UINT>& Src);
     VOID EmitDeclarations(VOID);
     VOID CountStat(_In_ UINT Opcode);
@@ -151,6 +154,8 @@ private:
     VOID EmitGlobalDeclarations(VOID);
     VOID EmitPatchDeclarations(VOID);
     std::vector<std::vector<UINT>> LoopBreakNodes;
+    /* Groups whose lanes are double halves, low then high, that must start at x or z */
+    std::set<UINT> Paired;
 };
 
 static UINT
@@ -338,6 +343,18 @@ HcTakesFloatModifiers(
         case HcIrDp2:
         case HcIrDp3:
         case HcIrDp4:
+        case HcIrDAdd:
+        case HcIrDMul:
+        case HcIrDMin:
+        case HcIrDMax:
+        case HcIrDNeg:
+        case HcIrDAbs:
+        case HcIrDSat:
+        case HcIrDEq:
+        case HcIrDNe:
+        case HcIrDLt:
+        case HcIrDGe:
+        case HcIrDtoF:
             return TRUE;
         default:
             return FALSE;
@@ -417,6 +434,9 @@ HcCodegen::FoldModifiers(VOID)
 
     for (HC_IR_INST& Inst : Ir.Insts)
     {
+        BOOL Double = HcIsDoubleOp(Inst.Op);
+        std::vector<UINT> Original = Inst.Args;
+
         if (Inst.Dead || !HcTakesFloatModifiers(Inst.Op))
             continue;
 
@@ -434,8 +454,12 @@ HcCodegen::FoldModifiers(VOID)
                 if (Source->Dead)
                     break;
 
-                if ((Source->Op != HcIrNeg && Source->Op != HcIrAbs) || Source->Saturate)
+                /* Double operands only take the double forms, whose halves line up with the operand's */
+                if (Double ? (Source->Op != HcIrDNeg && Source->Op != HcIrDAbs)
+                           : ((Source->Op != HcIrNeg && Source->Op != HcIrAbs) || Source->Saturate))
+                {
                     break;
+                }
 
                 /* Compose outer(op(inner(x))) into one neg/abs pair applied to x */
                 {
@@ -444,7 +468,7 @@ HcCodegen::FoldModifiers(VOID)
                     BOOL Abs = (Inner & HC_MOD_ABS) != 0;
                     BOOL Neg = (Inner & HC_MOD_NEG) != 0;
 
-                    if (Source->Op == HcIrNeg)
+                    if (Source->Op == HcIrNeg || Source->Op == HcIrDNeg)
                     {
                         Neg = !Neg;
                     }
@@ -468,6 +492,28 @@ HcCodegen::FoldModifiers(VOID)
                 Count[Value]--;
                 Inst.Args[Index] = Source->Args[Info.Lane];
                 Count[Inst.Args[Index]]++;
+            }
+        }
+
+        /* One modifier covers a whole double operand, so lanes that disagree go back to their sources */
+        for (UINT Operand = 0; Double && Operand < Inst.ArgCount; Operand++)
+        {
+            UINT Start = Ir.ArgStart(Inst, Operand);
+            BOOL Same = TRUE;
+
+            for (UINT Lane = 1; Lane < Inst.ArgWidth[Operand]; Lane++)
+            {
+                if (Inst.Mods[Start + Lane] != Inst.Mods[Start])
+                    Same = FALSE;
+            }
+            if (Same)
+                continue;
+            for (UINT Lane = 0; Lane < Inst.ArgWidth[Operand]; Lane++)
+            {
+                Count[Inst.Args[Start + Lane]]--;
+                Inst.Args[Start + Lane] = Original[Start + Lane];
+                Inst.Mods[Start + Lane] = 0;
+                Count[Inst.Args[Start + Lane]]++;
             }
         }
     }
@@ -1162,6 +1208,7 @@ HcCodegen::GatherOperands(
         UINT First = SourceKey(Ir.Insts[Index].Args[Start]);
         BOOL Mixed = FALSE;
         BOOL AllConstant = TRUE;
+        BOOL Double = HcIsDoubleOp(Ir.Insts[Index].Op) && HcTakesDouble(Ir.Insts[Index].Op, Operand);
 
         for (UINT Lane = 0; Lane < Width; Lane++)
         {
@@ -1189,12 +1236,21 @@ HcCodegen::GatherOperands(
             }
         }
 
+        /* Double halves must sit in place in one register */
+        if (Double && !Mixed && !AllConstant && !PairedInPlace(&Ir.Insts[Index].Args[Start], Width))
+            Mixed = TRUE;
+
         /* The same lanes gathered earlier in a block that dominates this one are reused */
         std::vector<UINT> Wanted(Ir.Insts[Index].Args.begin() + Start, Ir.Insts[Index].Args.begin() + Start + Width);
         if (Mixed && !AllConstant)
         {
             for (UINT Lane = 0; Lane < Width; Lane++)
-                Wanted.push_back(Ir.Insts[Index].Mods.size() > Start + Lane ? Ir.Insts[Index].Mods[Start + Lane] : 0);
+            {
+                if (Double)
+                    Wanted.push_back(0x100);
+                else
+                    Wanted.push_back(Ir.Insts[Index].Mods.size() > Start + Lane ? Ir.Insts[Index].Mods[Start + Lane] : 0);
+            }
 
             BOOL Reused = FALSE;
             for (size_t Level = GatherScopes.size(); Level-- > 0 && !Reused;)
@@ -1206,7 +1262,8 @@ HcCodegen::GatherOperands(
                     for (UINT Lane = 0; Lane < Width; Lane++)
                     {
                         Ir.Insts[Index].Args[Start + Lane] = Found->second[Lane];
-                        Ir.Insts[Index].Mods[Start + Lane] = 0;
+                        if (!Double)
+                            Ir.Insts[Index].Mods[Start + Lane] = 0;
                     }
                     Reused = TRUE;
                 }
@@ -1225,10 +1282,12 @@ HcCodegen::GatherOperands(
             HC_VINST Move;
 
             Groups.emplace_back();
+            if (Double)
+                Paired.insert(GroupId);
 
             /* A producer read only here writes straight into the gathered register */
             std::vector<BOOL> Direct(Width, FALSE);
-            for (UINT Lane = 0; Lane < Width; Lane++)
+            for (UINT Lane = 0; Lane < Width && !Double; Lane++)
             {
                 UINT Value = Ir.Insts[Index].Args[Start + Lane];
                 const HC_IR_VALUE& Info = Ir.Values[Value];
@@ -1289,8 +1348,8 @@ HcCodegen::GatherOperands(
                 MoveLanes.push_back(Lane);
             }
 
-            /* Keep the modifiers on the move */
-            for (UINT Entry = 0; Entry < MoveLanes.size(); Entry++)
+            /* Keep the modifiers on the move; a double keeps its own on the instruction */
+            for (UINT Entry = 0; Entry < MoveLanes.size() && !Double; Entry++)
             {
                 UINT Lane = MoveLanes[Entry];
 
@@ -1335,6 +1394,39 @@ HcCodegen::GatherOperands(
 
         Start += Width;
     }
+}
+
+/* Do these lanes, low and high halves of doubles, already sit where a double operand can read them */
+BOOL
+HcCodegen::PairedInPlace(
+    _In_ const UINT* Lanes,
+    _In_ UINT Count)
+{
+    for (UINT Lane = 0; Lane + 1 < Count; Lane += 2)
+    {
+        const HC_IR_VALUE& Low = Ir.Values[Lanes[Lane]];
+        const HC_IR_VALUE& High = Ir.Values[Lanes[Lane + 1]];
+
+        if (Low.Kind == HcValueBuffer)
+        {
+            if (High.Kind != HcValueBuffer || (Low.Offset & 7) != 0 || High.Offset != Low.Offset + 4)
+                return FALSE;
+            continue;
+        }
+
+        UINT Owner = Lanes[Lane] < Group.size() ? Group[Lanes[Lane]] : HC_NONE;
+
+        if (Owner == HC_NONE || !Paired.count(Owner) || Lanes[Lane + 1] >= Group.size() || Group[Lanes[Lane + 1]] != Owner)
+            return FALSE;
+
+        const std::vector<UINT>& Members = Groups[Owner];
+        auto Found = std::find(Members.begin(), Members.end(), Lanes[Lane]);
+        size_t Position = Found - Members.begin();
+
+        if (Found == Members.end() || (Position & 1) != 0 || Position + 1 >= Members.size() || Members[Position + 1] != Lanes[Lane + 1])
+            return FALSE;
+    }
+    return TRUE;
 }
 
 VOID
@@ -1670,10 +1762,33 @@ HcCodegen::Allocate(VOID)
         }
     }
 
+    /* A double half nobody reads still gets its register next to the other half */
+    for (UINT GroupId : Paired)
+    {
+        std::vector<UINT>& Lanes = Groups[GroupId];
+
+        for (size_t Lane = 0; Lane + 1 < Lanes.size(); Lane += 2)
+        {
+            UINT Low = Lanes[Lane];
+            UINT High = Lanes[Lane + 1];
+
+            if (First[Low] == HC_NONE && First[High] != HC_NONE)
+            {
+                First[Low] = First[High];
+                Last[Low] = std::max(Last[Low], First[High]);
+            }
+            else if (First[High] == HC_NONE && First[Low] != HC_NONE)
+            {
+                First[High] = First[Low];
+                Last[High] = std::max(Last[High], First[Low]);
+            }
+        }
+    }
+
     for (UINT GroupId = 0; GroupId < Groups.size(); GroupId++)
     {
         std::vector<UINT>& Lanes = Groups[GroupId];
-        BOOL Direct = !Lanes.empty();
+        BOOL Direct = !Lanes.empty() && !Paired.count(GroupId);
         UINT Register = HC_NONE;
 
         for (UINT Value : Lanes)
@@ -1826,6 +1941,32 @@ HcCodegen::Allocate(VOID)
 
             if (FreeCount < Live.size())
                 continue;
+
+            /* Doubles take x and y or z and w */
+            if (Paired.count(GroupId))
+            {
+                std::vector<UINT> Halves;
+
+                for (UINT Pair = 0; Pair < 2; Pair++)
+                {
+                    if ((FreeMask >> (Pair * 2) & 3) == 3)
+                        Halves.push_back(Pair * 2);
+                }
+                if (Halves.size() * 2 < Live.size())
+                    continue;
+                for (size_t Lane = 0; Lane < Live.size(); Lane++)
+                {
+                    UINT Slot = Halves[Lane / 2] + (UINT)(Lane & 1);
+
+                    Location[Live[Lane]].File = D3D10_SB_OPERAND_TYPE_TEMP;
+                    Location[Live[Lane]].Index = Register;
+                    Location[Live[Lane]].Component = Slot;
+                    Placed[Live[Lane]] = TRUE;
+                    Busy[Register][Slot] = Last[Live[Lane]] + 1;
+                }
+                Temps = std::max(Temps, Register + 1);
+                break;
+            }
 
             UINT Component = 0;
             for (UINT Value : Live)
@@ -2272,6 +2413,197 @@ HcCodegen::EmitLaneOp(
     }
 }
 
+/* A double source: Slots holds the low and high half for each of the two operand positions */
+VOID
+HcCodegen::DoubleSource(
+    _In_ const UINT* Slots,
+    _In_ UCHAR Modifier)
+{
+    UINT First = Slots[0] != HC_NONE ? 0 : 2;
+    BOOL Constant = TRUE;
+
+    for (UINT Lane = 0; Lane < 4; Lane++)
+    {
+        if (Slots[Lane] != HC_NONE && Where(Slots[Lane]).File != D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+            Constant = FALSE;
+    }
+
+    if (Constant)
+    {
+        Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_IMMEDIATE64, D3D10_SB_OPERAND_INDEX_0D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT));
+        for (UINT Lane = 0; Lane < 4; Lane++)
+            Instruction.push_back(Slots[Lane] != HC_NONE ? Where(Slots[Lane]).Bits : 0);
+        return;
+    }
+
+    std::vector<UINT> Values;
+    std::vector<UINT> Components;
+
+    for (UINT Lane = 0; Lane < 4; Lane++)
+    {
+        Values.push_back(Slots[Slots[Lane] != HC_NONE ? Lane : First + (Lane & 1)]);
+        Components.push_back(Lane);
+    }
+    Source(Values, Components, Modifier, FALSE);
+}
+
+VOID
+HcCodegen::EmitDouble(
+    _In_ UINT Index)
+{
+    HC_IR_INST& Inst = Ir.Insts[Index];
+    BOOL Wide = HcMakesDouble(Inst.Op);
+    UINT Count = Wide ? Inst.Width / 2 : Inst.Width;
+    std::vector<UINT> Order;
+    UINT Mask = 0;
+    UINT Opcode;
+    HC_LOC DestLoc;
+
+    switch (Inst.Op)
+    {
+        case HcIrDAdd:
+            Opcode = D3D11_SB_OPCODE_DADD;
+            break;
+        case HcIrDMul:
+            Opcode = D3D11_SB_OPCODE_DMUL;
+            break;
+        case HcIrDMin:
+            Opcode = D3D11_SB_OPCODE_DMIN;
+            break;
+        case HcIrDMax:
+            Opcode = D3D11_SB_OPCODE_DMAX;
+            break;
+        case HcIrDDiv:
+            Opcode = D3D11_1_SB_OPCODE_DDIV;
+            break;
+        case HcIrDFma:
+            Opcode = D3D11_1_SB_OPCODE_DFMA;
+            break;
+        case HcIrDRcp:
+            Opcode = D3D11_1_SB_OPCODE_DRCP;
+            break;
+        case HcIrDEq:
+            Opcode = D3D11_SB_OPCODE_DEQ;
+            break;
+        case HcIrDNe:
+            Opcode = D3D11_SB_OPCODE_DNE;
+            break;
+        case HcIrDLt:
+            Opcode = D3D11_SB_OPCODE_DLT;
+            break;
+        case HcIrDGe:
+            Opcode = D3D11_SB_OPCODE_DGE;
+            break;
+        case HcIrDMovc:
+            Opcode = D3D11_SB_OPCODE_DMOVC;
+            break;
+        case HcIrDtoF:
+            Opcode = D3D11_SB_OPCODE_DTOF;
+            break;
+        case HcIrFtoD:
+            Opcode = D3D11_SB_OPCODE_FTOD;
+            break;
+        case HcIrDtoI:
+            Opcode = D3D11_1_SB_OPCODE_DTOI;
+            break;
+        case HcIrDtoU:
+            Opcode = D3D11_1_SB_OPCODE_DTOU;
+            break;
+        case HcIrItoD:
+            Opcode = D3D11_1_SB_OPCODE_ITOD;
+            break;
+        case HcIrUtoD:
+            Opcode = D3D11_1_SB_OPCODE_UTOD;
+            break;
+        default:
+            Opcode = D3D11_SB_OPCODE_DMOV;
+            break;
+    }
+
+    /* Results in destination order: doubles by register half, 32 bit results by component */
+    for (UINT Item = 0; Item < Count; Item++)
+    {
+        UINT Value = Inst.Result[Wide ? Item * 2 : Item];
+
+        if (Value != HC_NONE && Placed[Value])
+            Order.push_back(Item);
+    }
+    if (Order.empty())
+        return;
+    std::stable_sort(Order.begin(), Order.end(), [&](UINT Left, UINT Right) {
+        return Where(Inst.Result[Wide ? Left * 2 : Left]).Component < Where(Inst.Result[Wide ? Right * 2 : Right]).Component;
+    });
+
+    DestLoc = Where(Inst.Result[Wide ? Order[0] * 2 : Order[0]]);
+    for (UINT Item : Order)
+    {
+        UINT Component = Where(Inst.Result[Wide ? Item * 2 : Item]).Component;
+
+        Mask |= Wide ? 3u << Component : 1u << Component;
+    }
+
+    Begin(Opcode);
+    if (Inst.Op == HcIrDSat)
+        Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_SATURATE(1);
+    DestRegister(DestLoc, Mask);
+
+    for (UINT Operand = 0; Operand < Inst.ArgCount; Operand++)
+    {
+        UINT Start = Ir.ArgStart(Inst, Operand);
+        UCHAR Modifier = Inst.Mods.size() > Start ? Inst.Mods[Start] : 0;
+        UINT Slot[4] = { HC_NONE, HC_NONE, HC_NONE, HC_NONE };
+
+        if (Inst.Op == HcIrDNeg)
+            Modifier ^= HC_MOD_NEG;
+        else if (Inst.Op == HcIrDAbs)
+            Modifier |= HC_MOD_ABS;
+
+        /* Destination half p reads operand positions 2p and 2p + 1 */
+        for (size_t Position = 0; Position < Order.size(); Position++)
+        {
+            UINT Item = Order[Position];
+            UINT Pair = Wide ? Where(Inst.Result[Item * 2]).Component / 2 : (UINT)Position;
+
+            if (HcTakesDouble(Inst.Op, Operand))
+            {
+                Slot[Pair * 2] = Inst.Args[Start + Item * 2];
+                Slot[Pair * 2 + 1] = Inst.Args[Start + Item * 2 + 1];
+            }
+            else
+            {
+                Slot[Pair] = Inst.Args[Start + Item];
+            }
+        }
+
+        if (HcTakesDouble(Inst.Op, Operand))
+        {
+            DoubleSource(Slot, Modifier);
+            continue;
+        }
+
+        /* A 32 bit operand gives one component per double */
+        {
+            std::vector<UINT> Values;
+            std::vector<UINT> Components;
+            UINT Fill = Slot[0] != HC_NONE ? Slot[0] : Slot[1];
+
+            if (Order.size() == 1 && Inst.Op != HcIrDMovc)
+            {
+                SourceScalar(Fill);
+                continue;
+            }
+            for (UINT Lane = 0; Lane < 4; Lane++)
+            {
+                Values.push_back(Lane < 2 && Slot[Lane] != HC_NONE ? Slot[Lane] : Fill);
+                Components.push_back(Lane);
+            }
+            Source(Values, Components, Modifier, FALSE);
+        }
+    }
+    End();
+}
+
 VOID
 HcCodegen::EmitMove(
     _In_ const std::vector<UINT>& Dest,
@@ -2355,6 +2687,11 @@ HcCodegen::EmitOp(
     if (HcIsLaneOp(Inst.Op))
     {
         EmitLaneOp(Index, Opcode);
+        return;
+    }
+    if (HcIsDoubleOp(Inst.Op))
+    {
+        EmitDouble(Index);
         return;
     }
 
@@ -3106,6 +3443,16 @@ HcCodegen::EmitGlobalDeclarations(VOID)
                 Out.Requires |= D3D_SHADER_REQUIRES_11_1_SHADER_EXTENSIONS;
             }
         }
+        if (Ir.Doubles)
+        {
+            Flags |= D3D11_SB_GLOBAL_FLAG_ENABLE_DOUBLE_PRECISION_FLOAT_OPS;
+            Out.Requires |= D3D_SHADER_REQUIRES_DOUBLES;
+        }
+        if (Ir.DoubleExtensions)
+        {
+            Flags |= D3D11_1_SB_GLOBAL_FLAG_ENABLE_DOUBLE_EXTENSIONS;
+            Out.Requires |= D3D_SHADER_REQUIRES_11_1_DOUBLE_EXTENSIONS;
+        }
 
         Begin(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS);
         Instruction.back() |= ENCODE_D3D10_SB_GLOBAL_FLAGS(Flags);
@@ -3726,26 +4073,49 @@ HcCodegen::BuildGroups(VOID)
             }
         }
         if (!Lanes.empty())
+        {
+            if (HcIsDoubleOp(Inst.Op) && HcMakesDouble(Inst.Op))
+                Paired.insert((UINT)Groups.size());
             Groups.push_back(Lanes);
+        }
     }
 
     for (HC_IR_NODE& Node : Ir.Nodes)
     {
+        /* Single phis fill groups four at a time, double halves two doubles at a time */
         auto Chunk = [&](std::vector<HC_IR_PHI>& Phis) {
             std::vector<UINT> Lanes;
+            std::vector<UINT> Halves;
 
-            for (HC_IR_PHI& Phi : Phis)
+            for (size_t Index = 0; Index < Phis.size(); Index++)
             {
-                if (Lanes.size() == 4)
+                std::vector<UINT>& Into = Phis[Index].Pair ? Halves : Lanes;
+                UINT Take = Phis[Index].Pair && Index + 1 < Phis.size() ? 2 : 1;
+
+                if (Into.size() + Take > 4)
                 {
-                    Groups.push_back(Lanes);
-                    Lanes.clear();
+                    if (&Into == &Halves)
+                        Paired.insert((UINT)Groups.size());
+                    Groups.push_back(Into);
+                    Into.clear();
                 }
-                Group[Phi.Result] = (UINT)Groups.size();
-                Lanes.push_back(Phi.Result);
+                for (UINT Part = 0; Part < Take; Part++)
+                {
+                    Group[Phis[Index + Part].Result] = (UINT)Groups.size();
+                    Into.push_back(Phis[Index + Part].Result);
+                }
+                Index += Take - 1;
             }
-            if (!Lanes.empty())
-                Groups.push_back(Lanes);
+            for (std::vector<UINT>* Into : { &Lanes, &Halves })
+            {
+                if (Into->empty())
+                    continue;
+                for (UINT Value : *Into)
+                    Group[Value] = (UINT)Groups.size();
+                if (Into == &Halves)
+                    Paired.insert((UINT)Groups.size());
+                Groups.push_back(*Into);
+            }
         };
 
         Chunk(Node.Phis);
@@ -3879,6 +4249,12 @@ HcCodegen::Run(VOID)
     Sm5 = Target.Major >= 5;
     OutList = &Ir.Outputs;
     WriteList = &Ir.Writes;
+
+    if (!HcSplitDoubles(Ir))
+    {
+        Diag.Error(nullptr, 4500, "internal error: a double reached an operation without a double form");
+        return FALSE;
+    }
 
     FoldModifiers();
     if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))

@@ -449,38 +449,58 @@ HcIsRowMajor(
     return (Type->Modifiers & HC_TYPE_ROW_MAJOR) != 0;
 }
 
+/* Bytes between rows (row major) or columns of a matrix in a constant buffer */
+static UINT
+HcMatrixStride(
+    _In_ const HC_TYPE* Type)
+{
+    UINT Element = Type->Base == HcBaseDouble ? 8 : 4;
+    UINT Line = (HcIsRowMajor(Type) ? Type->Columns : Type->Rows) * Element;
+
+    return (Line + 15) & ~15u;
+}
+
+UINT
+HcBufferPlace(
+    _In_ const HC_TYPE* Type,
+    _In_ UINT Offset)
+{
+    UINT Size = HcBufferSize(Type);
+
+    if (Type->Shape == HcShapeArray || Type->Shape == HcShapeStruct || Type->Shape == HcShapeMatrix)
+        return (Offset + 15) & ~15u;
+    if (Type->Base == HcBaseDouble)
+        Offset = (Offset + 7) & ~7u;
+    if ((Offset & 15) + Size > 16)
+        Offset = (Offset + 15) & ~15u;
+    return Offset;
+}
+
 UINT
 HcBufferSize(
     _In_ const HC_TYPE* Type)
 {
     UINT Size;
     UINT Offset;
+    UINT Element = Type->Base == HcBaseDouble ? 8 : 4;
 
     switch (Type->Shape)
     {
         case HcShapeScalar:
-            return Type->Base == HcBaseDouble ? 8 : 4;
+            return Element;
         case HcShapeVector:
-            return Type->Columns * (Type->Base == HcBaseDouble ? 8 : 4);
+            return Type->Columns * Element;
         case HcShapeMatrix:
             if (HcIsRowMajor(Type))
-                return (Type->Rows - 1) * 16 + Type->Columns * 4;
-            return (Type->Columns - 1) * 16 + Type->Rows * 4;
+                return (Type->Rows - 1) * HcMatrixStride(Type) + Type->Columns * Element;
+            return (Type->Columns - 1) * HcMatrixStride(Type) + Type->Rows * Element;
         case HcShapeArray:
             Size = HcBufferSize(Type->Element);
             return (Type->Count - 1) * ((Size + 15) & ~15u) + Size;
         case HcShapeStruct:
             Offset = 0;
             for (const HC_FIELD& Field : Type->Struct->Fields)
-            {
-                UINT FieldSize = HcBufferSize(Field.Type);
-                BOOL Aligned = Field.Type->Shape == HcShapeArray || Field.Type->Shape == HcShapeStruct ||
-                               Field.Type->Shape == HcShapeMatrix;
-
-                if (Aligned || (Offset & 15) + FieldSize > 16)
-                    Offset = (Offset + 15) & ~15u;
-                Offset += FieldSize;
-            }
+                Offset = HcBufferPlace(Field.Type, Offset) + HcBufferSize(Field.Type);
             return Offset;
         default:
             return 0;
@@ -503,13 +523,13 @@ HcBufferComponentOffset(
         case HcShapeScalar:
             return 0;
         case HcShapeVector:
-            return Index * 4;
+            return Index * (Type->Base == HcBaseDouble ? 8 : 4);
         case HcShapeMatrix:
             Row = Index / Type->Columns;
             Column = Index % Type->Columns;
             if (HcIsRowMajor(Type))
-                return Row * 16 + Column * 4;
-            return Column * 16 + Row * 4;
+                return Row * HcMatrixStride(Type) + Column * (Type->Base == HcBaseDouble ? 8 : 4);
+            return Column * HcMatrixStride(Type) + Row * (Type->Base == HcBaseDouble ? 8 : 4);
         case HcShapeArray:
             ElementCount = HcComponentCount(Type->Element);
             ElementSize = (HcBufferSize(Type->Element) + 15) & ~15u;
@@ -520,11 +540,8 @@ HcBufferComponentOffset(
             {
                 UINT FieldSize = HcBufferSize(Field.Type);
                 UINT FieldCount = HcComponentCount(Field.Type);
-                BOOL Aligned = Field.Type->Shape == HcShapeArray || Field.Type->Shape == HcShapeStruct ||
-                               Field.Type->Shape == HcShapeMatrix;
 
-                if (Aligned || (Offset & 15) + FieldSize > 16)
-                    Offset = (Offset + 15) & ~15u;
+                Offset = HcBufferPlace(Field.Type, Offset);
                 if (Index < FieldCount)
                     return Offset + HcBufferComponentOffset(Field.Type, Index);
                 Index -= FieldCount;
