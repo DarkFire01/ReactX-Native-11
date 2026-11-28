@@ -212,6 +212,8 @@ enum HC_NODE_KIND
     HcNodeBreakIf,
     HcNodeContinueIf,
     HcNodeReturn,
+    /* A case or default label inside a switch body */
+    HcNodeCase,
 };
 
 struct HC_IR_PHI
@@ -240,6 +242,10 @@ struct HC_IR_NODE
     /* Loops: number of back edges and exits */
     UINT BackEdges = 0;
     UINT Exits = 0;
+    /* A loop node that is a switch on Condition, with case nodes in its body */
+    BOOL Switch = FALSE;
+    UINT CaseValue = 0;
+    BOOL CaseDefault = FALSE;
 };
 
 struct HC_IR_BLOCK

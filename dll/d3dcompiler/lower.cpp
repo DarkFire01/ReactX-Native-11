@@ -4593,10 +4593,27 @@ HcLowerer::Switch(
     HC_LOOP Context;
     UINT Node;
     UINT Outer = Block;
+    BOOL Real = !Ir.IsConst(Selector);
 
-    /* Lowered as a loop that runs once so break leaves it */
+    /* A real switch needs every case that has code to leave with a break, except the last one */
+    for (UINT Index = 0; Index < Stmt->Cases.size() && Real; Index++)
+    {
+        UINT End = Index + 1 < Stmt->Cases.size() ? Stmt->Cases[Index + 1].First : (UINT)Body.size();
+
+        if (Stmt->Cases[Index].First == End || End == Body.size())
+            continue;
+        if (Body[End - 1]->Kind != HcStmtBreak)
+            Real = FALSE;
+    }
+
+    /* Otherwise it is lowered as a loop that runs once so break leaves it */
     Node = Ir.NewNode(HcNodeLoop);
     Ir.Nodes[Node].Body = Ir.NewBlock();
+    if (Real)
+    {
+        Ir.Nodes[Node].Switch = TRUE;
+        Ir.Nodes[Node].Condition = Selector;
+    }
 
     std::set<const void*> Assigned;
     CollectAssigned(Stmt->Body, Assigned);
@@ -4631,7 +4648,54 @@ HcLowerer::Switch(
     Block = Ir.Nodes[Node].Body;
     PushCse();
 
-    /* Each case runs when it matches or when the previous one fell through */
+    /* Each group of labels with code starts from the state before the switch */
+    if (Real)
+    {
+        for (UINT Index = 0; Index < Stmt->Cases.size(); Index++)
+        {
+            const HC_CASE& Case = Stmt->Cases[Index];
+            UINT End = Index + 1 < Stmt->Cases.size() ? Stmt->Cases[Index + 1].First : (UINT)Body.size();
+            UINT Label = Ir.NewNode(HcNodeCase);
+
+            Ir.Nodes[Label].Loop = Node;
+            Ir.Nodes[Label].CaseDefault = Case.Default;
+            Ir.Nodes[Label].CaseValue = (UINT)Case.Value;
+            Ir.Append(Block, Label);
+            if (Case.First == End)
+                continue;
+
+            std::vector<HC_STMT*> Part(Body.begin() + Case.First, Body.begin() + End);
+
+            State.Env = Entry;
+            State.Reachable = TRUE;
+            PushCse();
+            Statements(Part, 0);
+            if (State.Reachable)
+                Break();
+            PopCse();
+        }
+
+        /* Without a default the switch can also be left untouched */
+        BOOL HasDefault = FALSE;
+        for (const HC_CASE& Case : Stmt->Cases)
+        {
+            if (Case.Default)
+                HasDefault = TRUE;
+        }
+        if (!HasDefault)
+        {
+            UINT Label = Ir.NewNode(HcNodeCase);
+
+            Ir.Nodes[Label].Loop = Node;
+            Ir.Nodes[Label].CaseDefault = TRUE;
+            Ir.Append(Block, Label);
+            State.Env = Entry;
+            State.Reachable = TRUE;
+            Break();
+        }
+        State.Reachable = FALSE;
+    }
+    else
     {
         UINT Matched = Ir.Constant(0);
         UINT DefaultCase = HC_NONE;

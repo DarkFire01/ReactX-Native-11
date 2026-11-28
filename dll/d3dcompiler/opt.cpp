@@ -187,7 +187,7 @@ HcRemoveDeadCode(
                     HC_IR_NODE& Child = Ir.Nodes[Inner];
 
                     if ((Child.Kind == HcNodeBreakIf || Child.Kind == HcNodeContinueIf || Child.Kind == HcNodeBreak ||
-                         Child.Kind == HcNodeContinue) &&
+                         Child.Kind == HcNodeContinue || Child.Kind == HcNodeCase) &&
                         Child.Loop == Node)
                     {
                         if (!LiveNode[Inner])

@@ -25,6 +25,10 @@ enum HC_VKIND
     HcVEndIf,
     HcVLoop,
     HcVEndLoop,
+    HcVSwitch,
+    HcVCase,
+    HcVDefault,
+    HcVEndSwitch,
     HcVBreak,
     HcVBreakC,
     HcVContinue,
@@ -1468,6 +1472,21 @@ HcCodegen::LinearizeNodes(
                 size_t Start;
                 BOOL EndsWithBreak = FALSE;
 
+                /* A switch runs its body once, so it needs no back edge ranges */
+                if (Node.Switch)
+                {
+                    Entry.Kind = HcVSwitch;
+                    Entry.Inst = NodeId;
+                    Entry.Src.push_back(Ir.Resolve(Node.Condition));
+                    Code.push_back(Entry);
+                    Linearize(Node.Body);
+                    Entry = HC_VINST();
+                    Entry.Kind = HcVEndSwitch;
+                    Entry.Inst = NodeId;
+                    Code.push_back(Entry);
+                    break;
+                }
+
                 EmitPhiMoves(Node.Phis, 0);
                 Start = Code.size();
                 Entry.Kind = HcVLoop;
@@ -1498,6 +1517,12 @@ HcCodegen::LinearizeNodes(
             case HcNodeBreak:
                 LoopEdgeMoves(Node.Loop, Node.Edge, TRUE);
                 Entry.Kind = HcVBreak;
+                Code.push_back(Entry);
+                break;
+
+            case HcNodeCase:
+                Entry.Kind = Node.CaseDefault ? HcVDefault : HcVCase;
+                Entry.Inst = Node.CaseValue;
                 Code.push_back(Entry);
                 break;
 
@@ -3610,6 +3635,24 @@ HcCodegen::Emit(VOID)
                 break;
             case HcVEndLoop:
                 Begin(D3D10_SB_OPCODE_ENDLOOP);
+                End();
+                break;
+            case HcVSwitch:
+                Begin(D3D10_SB_OPCODE_SWITCH);
+                SourceScalar(Entry.Src[0]);
+                End();
+                break;
+            case HcVCase:
+                Begin(D3D10_SB_OPCODE_CASE);
+                ImmediateScalar(Entry.Inst);
+                End();
+                break;
+            case HcVDefault:
+                Begin(D3D10_SB_OPCODE_DEFAULT);
+                End();
+                break;
+            case HcVEndSwitch:
+                Begin(D3D10_SB_OPCODE_ENDSWITCH);
                 End();
                 break;
             case HcVBreak:
