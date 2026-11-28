@@ -957,8 +957,8 @@ HcParser::ParseSemanticsAndRegisters(
             Name = Peek().Text;
             Advance();
 
-            /* An optional shader profile comes first */
-            if (AcceptPunct(","))
+            /* An optional shader profile comes first; a register followed by a space is not one */
+            if (Name.find('_') != std::string::npos && AcceptPunct(","))
             {
                 if (Peek().Kind != HcTokenIdentifier)
                 {

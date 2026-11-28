@@ -388,8 +388,12 @@ HcRdefWriter::Build(VOID)
         UINT Samples;
         UINT Count;
         UINT Flags;
+        UINT Space;
+        UINT Range;
     };
     std::vector<HC_BINDING_ENTRY> Bindings;
+    BOOL Sm51 = Target.Major == 5 && Target.Minor == 1;
+    UINT BindingSize = Sm51 ? 40 : 32;
     std::vector<UINT> Buffers;
     UINT Header = Sm5 ? 60 : 28;
     UINT BindingOffset;
@@ -406,6 +410,8 @@ HcRdefWriter::Build(VOID)
         Entry.Slot = Resource.Slot;
         Entry.Count = Resource.Count;
         Entry.Type = Resource.Type;
+        Entry.Space = Resource.Space;
+        Entry.Range = Resource.Range;
 
         if (Resource.Type == D3D_SIT_SAMPLER)
         {
@@ -434,7 +440,7 @@ HcRdefWriter::Build(VOID)
             }
         }
 
-        if (Resource.Variable != nullptr && Resource.Variable->Binding.HasRegister)
+        if (Resource.Variable != nullptr && Resource.Variable->Binding.HasRegister && !Sm51)
             Entry.Flags |= D3D_SIF_USERPACKED;
         if (Resource.Type == D3D_SIT_UAV_RWSTRUCTURED && Resource.Counter)
             Entry.Type = D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
@@ -454,6 +460,8 @@ HcRdefWriter::Build(VOID)
         Entry.Slot = Shader.BufferSlot[Index];
         Entry.Count = 1;
         Entry.Type = Program.Buffers[Index]->Texture ? D3D_SIT_TBUFFER : D3D_SIT_CBUFFER;
+        Entry.Space = Program.Buffers[Index]->Binding.Space;
+        Entry.Range = Shader.BufferRange.size() > Index ? Shader.BufferRange[Index] : 0;
         if (Program.Buffers[Index]->Binding.HasRegister)
             Entry.Flags = D3D_SIF_USERPACKED;
         Bindings.push_back(Entry);
@@ -462,14 +470,22 @@ HcRdefWriter::Build(VOID)
     std::stable_sort(Bindings.begin(), Bindings.end(), [](const HC_BINDING_ENTRY& Left, const HC_BINDING_ENTRY& Right) {
         if (Left.Class != Right.Class)
             return Left.Class < Right.Class;
+        if (Left.Space != Right.Space)
+            return Left.Space < Right.Space;
         return Left.Slot < Right.Slot;
     });
 
     Chunk.Reserve(Header);
-    BindingOffset = Chunk.Reserve((UINT)Bindings.size() * 32);
+    BindingOffset = Chunk.Reserve((UINT)Bindings.size() * BindingSize);
     for (size_t Index = 0; Index < Bindings.size(); Index++)
     {
-        UINT Record = BindingOffset + (UINT)Index * 32;
+        UINT Record = BindingOffset + (UINT)Index * BindingSize;
+
+        if (Sm51)
+        {
+            Chunk.Put(Record + 32, Bindings[Index].Space);
+            Chunk.Put(Record + 36, Bindings[Index].Range);
+        }
 
         Chunk.Put(Record, SharedString(Bindings[Index].Name));
         Chunk.Put(Record + 4, Bindings[Index].Type);
@@ -617,16 +633,16 @@ HcRdefWriter::Build(VOID)
         Chunk.Put(8, (UINT)Bindings.size());
         Chunk.Put(12, BindingOffset);
         Chunk.Put(16, Target.Minor | (Target.Major << 8) | (HcProgramType(Target.Stage) << 16));
-        Chunk.Put(20, Target.Flags1 | D3DCOMPILE_NO_PRESHADER);
+        Chunk.Put(20, Target.Flags1 | D3DCOMPILE_NO_PRESHADER | (Sm51 ? D3DCOMPILE_PREFER_FLOW_CONTROL : 0));
         Chunk.Put(24, Creator);
     }
 
     if (Sm5)
     {
-        Chunk.Put(28, HC_FOURCC('R', 'D', '1', '1'));
+        Chunk.Put(28, Sm51 ? 0x25441313u : HC_FOURCC('R', 'D', '1', '1'));
         Chunk.Put(32, 60);
         Chunk.Put(36, 24);
-        Chunk.Put(40, 32);
+        Chunk.Put(40, BindingSize);
         Chunk.Put(44, 40);
         Chunk.Put(48, 36);
         Chunk.Put(52, 12);

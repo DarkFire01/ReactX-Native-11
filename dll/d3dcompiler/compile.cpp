@@ -93,7 +93,7 @@ HcClassifyTarget(
     Target->Stage = Text[0];
     Target->Major = Text[3] - '0';
     Target->Minor = Text[5] - '0';
-    if (Target->Major < 4 || Target->Major > 5 || (Target->Major == 5 && Target->Minor != 0))
+    if (Target->Major < 4 || Target->Major > 5 || (Target->Major == 5 && Target->Minor > 1))
         return HcTargetOther;
 
     return HcTargetShader;

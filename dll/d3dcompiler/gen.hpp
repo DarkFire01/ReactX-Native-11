@@ -20,6 +20,8 @@ struct HC_SHADER_CODE
     std::vector<UINT> BufferSlot;
     std::vector<UINT> BufferRegisters;
     std::vector<BOOL> BufferDynamic;
+    /* Shader model 5.1 range ids of the constant buffers */
+    std::vector<UINT> BufferRange;
     std::set<const HC_VARIABLE*> UsedVariables;
     UINT Stat[HcStatFieldCount] = {};
     UINT TempCount = 0;

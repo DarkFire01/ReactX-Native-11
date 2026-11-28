@@ -63,6 +63,8 @@ struct HC_LOC
     BOOL Relative = FALSE;
     /* Per vertex inputs of geometry and patch stages */
     UINT Vertex = HC_NONE;
+    /* Shader model 5.1 constant buffers: the range id */
+    UINT Range = 0;
 };
 
 /* Operand token builders */
@@ -117,7 +119,8 @@ private:
                 _In_ BOOL ScalarSelect);
     VOID SourceScalar(_In_ UINT Value);
     VOID ImmediateScalar(_In_ UINT Bits);
-    VOID ResourceOperand(_In_ D3D10_SB_OPERAND_TYPE Type, _In_ UINT Slot, _In_opt_ const UCHAR* Swizzle);
+    VOID ResourceOperand(_In_ D3D10_SB_OPERAND_TYPE Type, _In_opt_ const HC_IR_RESOURCE* Info, _In_opt_ const UCHAR* Swizzle);
+    VOID RangeDeclaration(_In_ D3D10_SB_OPERAND_TYPE Type, _In_ UINT Range, _In_ UINT Slot, _In_ UINT Components);
     VOID EmitOp(_In_ UINT Inst);
     VOID EmitLaneOp(_In_ UINT Inst, _In_ UINT Opcode);
     VOID EmitDouble(_In_ UINT Inst);
@@ -146,6 +149,8 @@ private:
     std::vector<UINT> Stack;
     UINT Temps = 0;
     BOOL Sm5 = FALSE;
+    /* Shader model 5.1 names bindings by range id and register space */
+    BOOL Sm51 = FALSE;
     /* Outputs and writes of the phase being generated; hull shaders swap in the patch constants */
     std::vector<HC_IR_ELEMENT>* OutList = nullptr;
     std::vector<HC_IR_OUTPUT>* WriteList = nullptr;
@@ -1029,6 +1034,9 @@ HcCodegen::AssignSlots(VOID)
         if (!Resource.Used || !Resource.Variable->Binding.HasRegister || Resource.Shared)
             continue;
         Resource.Slot = Resource.Variable->Binding.Index + (Resource.ArrayElement != HC_NONE ? Resource.ArrayElement : 0);
+        Resource.Space = Resource.Variable->Binding.Space;
+        if (Resource.Space != 0)
+            continue;
         for (UINT Index = 0; Index < Resource.Count; Index++)
             Taken[KindOf(Resource)].insert(Resource.Slot + Index);
     }
@@ -1085,6 +1093,40 @@ HcCodegen::AssignSlots(VOID)
             Slot++;
         Out.BufferSlot[Index] = Slot;
         Banks.insert(Slot);
+    }
+
+    /* Shader model 5.1 numbers the ranges of each kind by space and register */
+    {
+        std::vector<HC_IR_RESOURCE*> Ranged;
+        std::map<CHAR, UINT> Next;
+        std::vector<UINT> Buffers;
+
+        for (HC_IR_RESOURCE& Resource : Ir.Resources)
+        {
+            if (Resource.Used && !Resource.Shared)
+                Ranged.push_back(&Resource);
+        }
+        std::stable_sort(Ranged.begin(), Ranged.end(), [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) {
+            if (Left->Space != Right->Space)
+                return Left->Space < Right->Space;
+            return Left->Slot < Right->Slot;
+        });
+        for (HC_IR_RESOURCE* Resource : Ranged)
+            Resource->Range = Next[KindOf(*Resource)]++;
+
+        Out.BufferRange.assign(Program.Buffers.size(), 0);
+        for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+        {
+            if (Out.BufferSlot[Index] != HC_NONE)
+                Buffers.push_back(Index);
+        }
+        std::stable_sort(Buffers.begin(), Buffers.end(), [&](UINT Left, UINT Right) {
+            if (Program.Buffers[Left]->Binding.Space != Program.Buffers[Right]->Binding.Space)
+                return Program.Buffers[Left]->Binding.Space < Program.Buffers[Right]->Binding.Space;
+            return Out.BufferSlot[Left] < Out.BufferSlot[Right];
+        });
+        for (UINT Index = 0; Index < Buffers.size(); Index++)
+            Out.BufferRange[Buffers[Index]] = Index;
     }
 
     /* Dynamic reads cover the whole variable they index */
@@ -2143,6 +2185,7 @@ HcCodegen::Where(
         case HcValueBuffer:
             Location2.File = D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER;
             Location2.Index = Out.BufferSlot[Info.Element];
+            Location2.Range = Out.BufferRange.size() > Info.Element ? Out.BufferRange[Info.Element] : 0;
             Location2.Register = Info.Offset / 16;
             Location2.Component = (Info.Offset / 4) & 3;
             return Location2;
@@ -2315,6 +2358,8 @@ HcCodegen::Source(
     Dimension = HcIndexDimension(First.File);
     if (First.Vertex != HC_NONE)
         Dimension = D3D10_SB_OPERAND_INDEX_2D;
+    if (Sm51 && First.File == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER)
+        Dimension = D3D10_SB_OPERAND_INDEX_3D;
     if (HcIsScalarFile(First.File))
     {
         Token = HcOperandToken(First.File, Dimension) | ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT);
@@ -2359,6 +2404,12 @@ HcCodegen::Source(
         Instruction.push_back(First.Index);
         Instruction.push_back(First.Register);
     }
+    else if (Dimension == D3D10_SB_OPERAND_INDEX_3D)
+    {
+        Instruction.push_back(First.Range);
+        Instruction.push_back(First.Index);
+        Instruction.push_back(First.Register);
+    }
 }
 
 VOID
@@ -2371,21 +2422,45 @@ HcCodegen::SourceScalar(
 VOID
 HcCodegen::ResourceOperand(
     _In_ D3D10_SB_OPERAND_TYPE Type,
-    _In_ UINT Slot,
+    _In_opt_ const HC_IR_RESOURCE* Info,
     _In_opt_ const UCHAR* Swizzle)
 {
+    UINT Dimension = Sm51 && Type != D3D11_SB_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY ? D3D10_SB_OPERAND_INDEX_2D
+                                                                                     : D3D10_SB_OPERAND_INDEX_1D;
+
     if (Swizzle == nullptr)
     {
-        Instruction.push_back(HcOperandToken(Type, D3D10_SB_OPERAND_INDEX_1D) |
+        Instruction.push_back(HcOperandToken(Type, Dimension) |
                               ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
     }
     else
     {
-        Instruction.push_back(HcOperandToken(Type, D3D10_SB_OPERAND_INDEX_1D) |
+        Instruction.push_back(HcOperandToken(Type, Dimension) |
                               ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                               ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
                               ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]));
     }
+    if (Dimension == D3D10_SB_OPERAND_INDEX_2D)
+        Instruction.push_back(Info != nullptr ? Info->Range : 0);
+    Instruction.push_back(Info != nullptr ? Info->Slot : 0);
+}
+
+/* A shader model 5.1 range in a declaration: id, first and last register */
+VOID
+HcCodegen::RangeDeclaration(
+    _In_ D3D10_SB_OPERAND_TYPE Type,
+    _In_ UINT Range,
+    _In_ UINT Slot,
+    _In_ UINT Components)
+{
+    Instruction.push_back(HcOperandToken(Type, D3D10_SB_OPERAND_INDEX_3D) |
+                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(Components == 4 ? D3D10_SB_OPERAND_4_COMPONENT
+                                                                                 : D3D10_SB_OPERAND_0_COMPONENT) |
+                          (Components == 4 ? ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                                                 D3D10_SB_OPERAND_4_COMPONENT_NOSWIZZLE
+                                           : 0));
+    Instruction.push_back(Range);
+    Instruction.push_back(Slot);
     Instruction.push_back(Slot);
 }
 
@@ -2985,18 +3060,21 @@ HcCodegen::EmitOp(
             TextureOffsets();
             DestRegister(DestLoc, Mask);
             Address(0);
-            ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+            ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, Resource, Swizzle);
             if (Inst.Op == HcIrGather4 || Inst.Op == HcIrGather4C)
             {
-                Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_SAMPLER, D3D10_SB_OPERAND_INDEX_1D) |
+                Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_SAMPLER, Sm51 ? D3D10_SB_OPERAND_INDEX_2D
+                                                                                          : D3D10_SB_OPERAND_INDEX_1D) |
                                       ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                                       ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
                                       ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Inst.Aux & 3));
+                if (Sm51)
+                    Instruction.push_back(Sampler != nullptr ? Sampler->Range : 0);
                 Instruction.push_back(ResourceSlot(Sampler));
             }
             else
             {
-                ResourceOperand(D3D10_SB_OPERAND_TYPE_SAMPLER, ResourceSlot(Sampler), nullptr);
+                ResourceOperand(D3D10_SB_OPERAND_TYPE_SAMPLER, Sampler, nullptr);
             }
             for (UINT Extra = 1; Extra < Inst.ArgCount; Extra++)
             {
@@ -3022,7 +3100,7 @@ HcCodegen::EmitOp(
             TextureOffsets();
             DestRegister(DestLoc, Mask);
             Address(0);
-            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            ResourceOperand(UavFile(Resource), Resource, Swizzle);
             if (Inst.Op == HcIrLdMs)
                 SourceScalar(Operand(1)[0]);
             End();
@@ -3037,7 +3115,7 @@ HcCodegen::EmitOp(
             TextureOffsets();
             DestRegister(DestLoc, Mask);
             SourceScalar(Operand(0)[0]);
-            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            ResourceOperand(UavFile(Resource), Resource, Swizzle);
             End();
             return;
 
@@ -3049,7 +3127,7 @@ HcCodegen::EmitOp(
             if (Resource == nullptr)
                 RasterizerOperand(Swizzle);
             else
-                ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+                ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, Resource, Swizzle);
             SourceScalar(Operand(0)[0]);
             End();
             return;
@@ -3064,7 +3142,7 @@ HcCodegen::EmitOp(
             if (Resource == nullptr)
                 RasterizerOperand(Swizzle);
             else
-                ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+                ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, Resource, Swizzle);
             End();
             return;
 
@@ -3074,7 +3152,7 @@ HcCodegen::EmitOp(
             Begin(D3D11_SB_OPCODE_BUFINFO);
             TextureOffsets();
             DestRegister(DestLoc, Mask);
-            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            ResourceOperand(UavFile(Resource), Resource, Swizzle);
             End();
             return;
 
@@ -3085,7 +3163,7 @@ HcCodegen::EmitOp(
             TextureOffsets();
             DestRegister(DestLoc, Mask);
             SourceScalar(Operand(0)[0]);
-            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            ResourceOperand(UavFile(Resource), Resource, Swizzle);
             End();
             return;
 
@@ -3104,7 +3182,7 @@ HcCodegen::EmitOp(
                 for (UINT Lane = 0; Lane < 4; Lane++)
                     Shifted[Lane] = (UCHAR)((Swizzle[Lane]) & 3);
                 (VOID)Base;
-                ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Shifted);
+                ResourceOperand(UavFile(Resource), Resource, Shifted);
             }
             End();
             return;
@@ -3146,7 +3224,8 @@ HcCodegen::EmitOp(
                 return;
             Begin(D3D10_SB_OPCODE_MOV);
             DestRegister(DestLoc, Mask);
-            Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, D3D10_SB_OPERAND_INDEX_2D) |
+            Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER,
+                                                 Sm51 ? D3D10_SB_OPERAND_INDEX_3D : D3D10_SB_OPERAND_INDEX_2D) |
                                   ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                                   (Components.size() == 1
                                        ? ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
@@ -3155,7 +3234,11 @@ HcCodegen::EmitOp(
                                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Inst.Swizzle[0], Inst.Swizzle[0],
                                                                                          Inst.Swizzle[0], Inst.Swizzle[0])) |
                                   ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, D3D10_SB_OPERAND_INDEX_IMMEDIATE32) |
-                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE));
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(Sm51 ? 1 : 0, D3D10_SB_OPERAND_INDEX_IMMEDIATE32) |
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(Sm51 ? 2 : 1,
+                                                                               D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE));
+            if (Sm51)
+                Instruction.push_back(Out.BufferRange[Inst.Aux]);
             Instruction.push_back(Slot);
             Instruction.push_back(Inst.Aux2);
             if (IndexLoc.File == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
@@ -3263,11 +3346,11 @@ HcCodegen::EmitOp(
         case HcIrStoreUavTyped:
         {
             Begin(D3D11_SB_OPCODE_STORE_UAV_TYPED);
-            Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, D3D10_SB_OPERAND_INDEX_1D) |
+            Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, Sm51 && (Resource == nullptr || !Resource->Shared) ? D3D10_SB_OPERAND_INDEX_2D : D3D10_SB_OPERAND_INDEX_1D) |
                                   ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                                   ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
                                   D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL);
-            Instruction.push_back(ResourceSlot(Resource));
+            if (Sm51 && (Resource == nullptr || !Resource->Shared))                Instruction.push_back(Resource != nullptr ? Resource->Range : 0);            Instruction.push_back(ResourceSlot(Resource));
             Address(0);
             Address(1);
             End();
@@ -3281,11 +3364,11 @@ HcCodegen::EmitOp(
             UINT StoreMask = (1u << Data.size()) - 1;
 
             Begin(Inst.Op == HcIrStoreRaw ? D3D11_SB_OPCODE_STORE_RAW : D3D11_SB_OPCODE_STORE_STRUCTURED);
-            Instruction.push_back(HcOperandToken(UavFile(Resource), D3D10_SB_OPERAND_INDEX_1D) |
+            Instruction.push_back(HcOperandToken(UavFile(Resource), Sm51 && (Resource == nullptr || !Resource->Shared) ? D3D10_SB_OPERAND_INDEX_2D : D3D10_SB_OPERAND_INDEX_1D) |
                                   ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                                   ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
                                   (StoreMask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT));
-            Instruction.push_back(ResourceSlot(Resource));
+            if (Sm51 && (Resource == nullptr || !Resource->Shared))                Instruction.push_back(Resource != nullptr ? Resource->Range : 0);            Instruction.push_back(ResourceSlot(Resource));
             SourceScalar(Operand(0)[0]);
             if (Inst.Op == HcIrStoreStructured)
                 SourceScalar(Operand(1)[0]);
@@ -3342,11 +3425,11 @@ HcCodegen::EmitOp(
                 else
                     DestRegister(DestLoc, Mask);
             }
-            Instruction.push_back(HcOperandToken(UavFile(Resource), D3D10_SB_OPERAND_INDEX_1D) |
+            Instruction.push_back(HcOperandToken(UavFile(Resource), Sm51 && (Resource == nullptr || !Resource->Shared) ? D3D10_SB_OPERAND_INDEX_2D : D3D10_SB_OPERAND_INDEX_1D) |
                                   ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                                   ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
                                   D3D10_SB_OPERAND_4_COMPONENT_MASK_X);
-            Instruction.push_back(ResourceSlot(Resource));
+            if (Sm51 && (Resource == nullptr || !Resource->Shared))                Instruction.push_back(Resource != nullptr ? Resource->Range : 0);            Instruction.push_back(ResourceSlot(Resource));
             {
                 std::vector<UINT> Coords = Operand(0);
 
@@ -3373,7 +3456,7 @@ HcCodegen::EmitOp(
                 DestNull();
             else
                 DestRegister(DestLoc, Mask);
-            ResourceOperand(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, ResourceSlot(Resource), nullptr);
+            ResourceOperand(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, Resource, nullptr);
             End();
             return;
 
@@ -3652,13 +3735,28 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         Stack.pop_back();
     }
 
+    std::vector<UINT> BufferOrder;
+
     for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+        BufferOrder.push_back(Index);
+    if (Sm51)
+        std::stable_sort(BufferOrder.begin(), BufferOrder.end(), [&](UINT Left, UINT Right) { return Out.BufferRange[Left] < Out.BufferRange[Right]; });
+
+    for (UINT Index : BufferOrder)
     {
         if (Out.BufferSlot[Index] == HC_NONE)
             continue;
         Begin(D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER);
         Instruction.back() |= ENCODE_D3D10_SB_D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN(
             Out.BufferDynamic[Index] ? D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED : D3D10_SB_CONSTANT_BUFFER_IMMEDIATE_INDEXED);
+        if (Sm51)
+        {
+            RangeDeclaration(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, Out.BufferRange[Index], Out.BufferSlot[Index], 4);
+            Instruction.push_back(std::max<UINT>(1, Out.BufferRegisters[Index]));
+            Instruction.push_back(Program.Buffers[Index]->Binding.Space);
+            End();
+            continue;
+        }
         Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, D3D10_SB_OPERAND_INDEX_2D) |
                               ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
                               ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
@@ -3673,8 +3771,13 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         if (Resource.Used && !Resource.Shared)
             Sorted.push_back(&Resource);
     }
-    std::stable_sort(Sorted.begin(), Sorted.end(),
-                     [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) { return Left->Slot < Right->Slot; });
+    std::stable_sort(Sorted.begin(), Sorted.end(), [&](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) {
+        if (Sm51 && HcIsUavType(Left->Type) != HcIsUavType(Right->Type))
+            return !HcIsUavType(Left->Type);
+        if (Left->Space != Right->Space)
+            return Left->Space < Right->Space;
+        return Left->Slot < Right->Slot;
+    });
 
     for (HC_IR_RESOURCE* Resource : Sorted)
     {
@@ -3683,6 +3786,13 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         Begin(D3D10_SB_OPCODE_DCL_SAMPLER);
         Instruction.back() |= ENCODE_D3D10_SB_SAMPLER_MODE(Resource->Comparison ? D3D10_SB_SAMPLER_MODE_COMPARISON
                                                                                 : D3D10_SB_SAMPLER_MODE_DEFAULT);
+        if (Sm51)
+        {
+            RangeDeclaration(D3D10_SB_OPERAND_TYPE_SAMPLER, Resource->Range, Resource->Slot, 0);
+            Instruction.push_back(Resource->Space);
+            End();
+            continue;
+        }
         Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_SAMPLER, D3D10_SB_OPERAND_INDEX_1D) |
                               ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
         Instruction.push_back(Resource->Slot);
@@ -3716,8 +3826,13 @@ HcCodegen::EmitGlobalDeclarations(VOID)
             Begin(Uav ? D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED : D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED);
             if (Uav && Resource->Counter)
                 Instruction.back() |= D3D11_SB_UAV_HAS_ORDER_PRESERVING_COUNTER;
-            ResourceOperand(File, Resource->Slot, nullptr);
+            if (Sm51)
+                RangeDeclaration(File, Resource->Range, Resource->Slot, 0);
+            else
+                ResourceOperand(File, Resource, nullptr);
             Instruction.push_back(Resource->Stride);
+            if (Sm51)
+                Instruction.push_back(Resource->Space);
             End();
             continue;
         }
@@ -3725,7 +3840,15 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         if (Resource->Type == D3D_SIT_BYTEADDRESS || Resource->Type == D3D_SIT_UAV_RWBYTEADDRESS)
         {
             Begin(Uav ? D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW : D3D11_SB_OPCODE_DCL_RESOURCE_RAW);
-            ResourceOperand(File, Resource->Slot, nullptr);
+            if (Sm51)
+            {
+                RangeDeclaration(File, Resource->Range, Resource->Slot, 0);
+                Instruction.push_back(Resource->Space);
+            }
+            else
+            {
+                ResourceOperand(File, Resource, nullptr);
+            }
             End();
             continue;
         }
@@ -3734,11 +3857,16 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         Instruction.back() |= ENCODE_D3D10_SB_RESOURCE_DIMENSION(Dimensions[Resource->Dimension]);
         if (Resource->Samples != 0)
             Instruction.back() |= ENCODE_D3D10_SB_RESOURCE_SAMPLE_COUNT(Resource->Samples);
-        ResourceOperand(File, Resource->Slot, nullptr);
+        if (Sm51)
+            RangeDeclaration(File, Resource->Range, Resource->Slot, 0);
+        else
+            ResourceOperand(File, Resource, nullptr);
         Instruction.push_back(ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_X) |
                               ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_Y) |
                               ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_Z) |
                               ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_W));
+        if (Sm51)
+            Instruction.push_back(Resource->Space);
         End();
     }
 
@@ -4491,6 +4619,7 @@ HcCodegen::Run(VOID)
     D3D10_SB_TOKENIZED_PROGRAM_TYPE Type;
 
     Sm5 = Target.Major >= 5;
+    Sm51 = Target.Major == 5 && Target.Minor == 1;
     OutList = &Ir.Outputs;
     WriteList = &Ir.Writes;
 

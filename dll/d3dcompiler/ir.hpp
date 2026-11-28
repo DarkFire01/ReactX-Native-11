@@ -339,6 +339,8 @@ struct HC_IR_RESOURCE
     BOOL Shared = FALSE;
     /* One element of a resource array that was indexed with a constant */
     UINT ArrayElement = HC_NONE;
+    /* Shader model 5.1: the range id declarations and operands name the binding by */
+    UINT Range = 0;
     HC_OBJECT Object = HcObjectNone;
     const HC_TYPE* Inner = nullptr;
 };
