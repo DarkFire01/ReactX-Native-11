@@ -35,15 +35,6 @@ D3DAssemble(
     return HcClearOutputs(ppCode, ppErrorMsgs);
 }
 
-extern "C"
-HRESULT
-WINAPI
-D3DCreateLinker(
-    _Out_ ID3D11Linker** ppLinker)
-{
-    return E_NOTIMPL;
-}
-
 /* Exported by ordinal 2 and does nothing in release builds */
 extern "C"
 VOID
