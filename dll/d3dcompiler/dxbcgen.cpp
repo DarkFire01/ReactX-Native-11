@@ -1,0 +1,574 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Writes RDEF, signature and STAT chunks and assembles the container
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#include "gen.hpp"
+
+#include <map>
+
+#define HC_CREATOR "Microsoft (R) HLSL Shader Compiler 10.1"
+
+/* Growing chunk body with 0xAB padding the way the compiler pads */
+class HcChunkBuilder
+{
+public:
+    UINT Size(VOID) const { return (UINT)Data.size(); }
+
+    UINT Reserve(_In_ UINT Bytes)
+    {
+        UINT Offset = Size();
+
+        Data.resize(Data.size() + Bytes, 0);
+        return Offset;
+    }
+
+    VOID Put(_In_ UINT Offset, _In_ UINT Value) { memcpy(&Data[Offset], &Value, sizeof(Value)); }
+
+    VOID PutWords(_In_ UINT Offset, _In_ UINT Low, _In_ UINT High) { Put(Offset, (Low & 0xFFFF) | (High << 16)); }
+
+    UINT String(_In_ const std::string& Text)
+    {
+        UINT Offset = Size();
+
+        Data.insert(Data.end(), Text.begin(), Text.end());
+        Data.push_back(0);
+        return Offset;
+    }
+
+    VOID Align(VOID)
+    {
+        while (Data.size() & 3)
+            Data.push_back(0xAB);
+    }
+
+    std::vector<BYTE> Data;
+};
+
+static UINT
+HcProgramType(
+    _In_ CHAR Stage)
+{
+    switch (Stage)
+    {
+        case 'v':
+            return 0xFFFE;
+        case 'g':
+            return 0x4753;
+        case 'h':
+            return 0x4853;
+        case 'd':
+            return 0x4453;
+        case 'c':
+            return 0x4353;
+        default:
+            return 0xFFFF;
+    }
+}
+
+static D3D_SHADER_VARIABLE_TYPE
+HcVariableType(
+    _In_ HC_BASE Base)
+{
+    switch (Base)
+    {
+        case HcBaseBool:
+            return D3D_SVT_BOOL;
+        case HcBaseInt:
+            return D3D_SVT_INT;
+        case HcBaseUint:
+            return D3D_SVT_UINT;
+        case HcBaseDouble:
+            return D3D_SVT_DOUBLE;
+        case HcBaseMin16Float:
+            return D3D_SVT_MIN16FLOAT;
+        case HcBaseMin10Float:
+            return D3D_SVT_MIN10FLOAT;
+        case HcBaseMin16Int:
+            return D3D_SVT_MIN16INT;
+        case HcBaseMin12Int:
+            return D3D_SVT_MIN12INT;
+        case HcBaseMin16Uint:
+            return D3D_SVT_MIN16UINT;
+        default:
+            return D3D_SVT_FLOAT;
+    }
+}
+
+class HcRdefWriter
+{
+public:
+    HcRdefWriter(_In_ HcProgram& Prog, _In_ HcIr& Code, _In_ const HC_SHADER_CODE& Generated, _In_ const HC_TARGET& Tgt)
+        : Program(Prog), Ir(Code), Shader(Generated), Target(Tgt)
+    {
+        Sm5 = Target.Major >= 5;
+    }
+
+    VOID Build(VOID);
+    HcChunkBuilder Chunk;
+
+private:
+    UINT TypeName(_In_ const HC_TYPE* Type);
+    UINT EmitType(_In_ const HC_TYPE* Type, _In_ BOOL Member);
+    UINT SharedString(_In_ const std::string& Text);
+
+    HcProgram& Program;
+    HcIr& Ir;
+    const HC_SHADER_CODE& Shader;
+    const HC_TARGET& Target;
+    BOOL Sm5 = FALSE;
+    std::map<const HC_TYPE*, UINT> TopTypes;
+    std::map<const HC_TYPE*, UINT> MemberTypes;
+    std::map<std::string, UINT> Strings;
+};
+
+UINT
+HcRdefWriter::SharedString(
+    _In_ const std::string& Text)
+{
+    auto Found = Strings.find(Text);
+    UINT Offset;
+
+    if (Found != Strings.end())
+        return Found->second;
+
+    Offset = Chunk.String(Text);
+    Strings[Text] = Offset;
+    return Offset;
+}
+
+UINT
+HcRdefWriter::TypeName(
+    _In_ const HC_TYPE* Type)
+{
+    while (Type->Shape == HcShapeArray)
+        Type = Type->Element;
+    return SharedString(HcTypeName(Type));
+}
+
+/* Writes a type record, with members first for structs, and returns its offset */
+UINT
+HcRdefWriter::EmitType(
+    _In_ const HC_TYPE* Type,
+    _In_ BOOL Member)
+{
+    std::map<const HC_TYPE*, UINT>& Cache = Member ? MemberTypes : TopTypes;
+    const HC_TYPE* Leaf = Type;
+    UINT Elements = 1;
+    UINT NameOffset = 0;
+    UINT MemberOffset = 0;
+    UINT Offset;
+    UINT Class;
+    UINT Rows;
+    UINT Columns;
+    UINT Members = 0;
+
+    if (Type->Shape != HcShapeArray)
+    {
+        auto Found = Cache.find(Type);
+
+        if (Found != Cache.end())
+            return Found->second;
+    }
+
+    while (Leaf->Shape == HcShapeArray)
+    {
+        Elements *= Leaf->Count;
+        Leaf = Leaf->Element;
+    }
+    if (Type->Shape != HcShapeArray)
+        Elements = 0;
+
+    if (Sm5)
+        NameOffset = TypeName(Leaf);
+
+    if (Leaf->Shape == HcShapeStruct)
+    {
+        std::vector<std::pair<UINT, UINT>> Fields;
+        UINT Position = 0;
+
+        for (const HC_FIELD& Field : Leaf->Struct->Fields)
+        {
+            UINT FieldName = Chunk.String(Field.Name);
+            UINT FieldType;
+
+            Chunk.Align();
+            FieldType = EmitType(Field.Type, TRUE);
+            Fields.emplace_back(FieldName, FieldType);
+        }
+
+        Chunk.Align();
+        MemberOffset = Chunk.Size();
+        for (size_t Index = 0; Index < Fields.size(); Index++)
+        {
+            UINT Record = Chunk.Reserve(12);
+
+            Chunk.Put(Record, Fields[Index].first);
+            Chunk.Put(Record + 4, Fields[Index].second);
+            Chunk.Put(Record + 8, HcBufferComponentOffset(Program.StructType(Leaf->Struct), Position));
+            Position += HcComponentCount(Leaf->Struct->Fields[Index].Type);
+        }
+        Members = (UINT)Fields.size();
+    }
+
+    switch (Leaf->Shape)
+    {
+        case HcShapeScalar:
+            Class = D3D_SVC_SCALAR;
+            Rows = 1;
+            Columns = 1;
+            break;
+        case HcShapeVector:
+            Class = D3D_SVC_VECTOR;
+            Rows = 1;
+            Columns = Leaf->Columns;
+            break;
+        case HcShapeMatrix:
+            Class = HcIsRowMajor(Leaf) ? D3D_SVC_MATRIX_ROWS : D3D_SVC_MATRIX_COLUMNS;
+            Rows = Leaf->Rows;
+            Columns = Leaf->Columns;
+            break;
+        case HcShapeStruct:
+            Class = D3D_SVC_STRUCT;
+            Rows = 1;
+            Columns = HcComponentCount(Leaf);
+            break;
+        default:
+            Class = D3D_SVC_OBJECT;
+            Rows = 1;
+            Columns = 1;
+            break;
+    }
+
+    Chunk.Align();
+    Offset = Chunk.Reserve(Sm5 ? 36 : 16);
+    Chunk.PutWords(Offset, Class, Leaf->Shape == HcShapeStruct ? D3D_SVT_VOID : HcVariableType(Leaf->Base));
+    Chunk.PutWords(Offset + 4, Rows, Columns);
+    Chunk.PutWords(Offset + 8, Elements, Members);
+    Chunk.Put(Offset + 12, MemberOffset);
+    if (Sm5)
+        Chunk.Put(Offset + 32, NameOffset);
+
+    if (Type->Shape != HcShapeArray)
+        Cache[Type] = Offset;
+    return Offset;
+}
+
+VOID
+HcRdefWriter::Build(VOID)
+{
+    struct HC_BINDING_ENTRY
+    {
+        std::string Name;
+        UINT Class;
+        UINT Slot;
+        UINT Type;
+        UINT Return;
+        UINT Dimension;
+        UINT Samples;
+        UINT Count;
+        UINT Flags;
+    };
+    std::vector<HC_BINDING_ENTRY> Bindings;
+    std::vector<UINT> Buffers;
+    UINT Header = Sm5 ? 60 : 28;
+    UINT BindingOffset;
+    UINT BufferOffset;
+
+    for (const HC_IR_RESOURCE& Resource : Ir.Resources)
+    {
+        HC_BINDING_ENTRY Entry = {};
+
+        if (!Resource.Used)
+            continue;
+
+        Entry.Name = Resource.Name;
+        Entry.Slot = Resource.Slot;
+        Entry.Count = Resource.Count;
+        Entry.Type = Resource.Type;
+
+        if (Resource.Type == D3D_SIT_SAMPLER)
+        {
+            Entry.Class = 0;
+            Entry.Flags = Resource.Comparison ? D3D_SIF_COMPARISON_SAMPLER : 0;
+        }
+        else
+        {
+            Entry.Class = Resource.Type >= D3D_SIT_UAV_RWTYPED ? 2 : 1;
+            Entry.Return = Resource.ReturnType;
+            Entry.Dimension = Resource.Dimension;
+            if (Resource.Type == D3D_SIT_STRUCTURED || Resource.Type == D3D_SIT_UAV_RWSTRUCTURED ||
+                Resource.Type == D3D_SIT_UAV_APPEND_STRUCTURED || Resource.Type == D3D_SIT_UAV_CONSUME_STRUCTURED)
+            {
+                Entry.Samples = Resource.Stride;
+            }
+            else if (Resource.Type == D3D_SIT_BYTEADDRESS || Resource.Type == D3D_SIT_UAV_RWBYTEADDRESS)
+            {
+                Entry.Samples = 0;
+                Entry.Return = D3D_RETURN_TYPE_MIXED;
+            }
+            else
+            {
+                Entry.Samples = Resource.Samples != 0 ? Resource.Samples : 0xFFFFFFFFu;
+                Entry.Flags = (Resource.Components - 1) << 2;
+            }
+        }
+
+        Bindings.push_back(Entry);
+    }
+
+    for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+    {
+        HC_BINDING_ENTRY Entry = {};
+
+        if (Shader.BufferSlot[Index] == HC_NONE)
+            continue;
+
+        Buffers.push_back(Index);
+        Entry.Name = Program.Buffers[Index]->Name;
+        Entry.Class = 3;
+        Entry.Slot = Shader.BufferSlot[Index];
+        Entry.Count = 1;
+        Entry.Type = Program.Buffers[Index]->Texture ? D3D_SIT_TBUFFER : D3D_SIT_CBUFFER;
+        for (HC_VARIABLE* Variable : Program.Buffers[Index]->Variables)
+        {
+            if (Variable->Binding.HasPackOffset)
+                Entry.Flags = D3D_SIF_USERPACKED;
+        }
+        Bindings.push_back(Entry);
+    }
+
+    std::stable_sort(Bindings.begin(), Bindings.end(), [](const HC_BINDING_ENTRY& Left, const HC_BINDING_ENTRY& Right) {
+        if (Left.Class != Right.Class)
+            return Left.Class < Right.Class;
+        return Left.Slot < Right.Slot;
+    });
+
+    Chunk.Reserve(Header);
+    BindingOffset = Chunk.Reserve((UINT)Bindings.size() * 32);
+    for (size_t Index = 0; Index < Bindings.size(); Index++)
+    {
+        UINT Record = BindingOffset + (UINT)Index * 32;
+
+        Chunk.Put(Record, SharedString(Bindings[Index].Name));
+        Chunk.Put(Record + 4, Bindings[Index].Type);
+        Chunk.Put(Record + 8, Bindings[Index].Return);
+        Chunk.Put(Record + 12, Bindings[Index].Dimension);
+        Chunk.Put(Record + 16, Bindings[Index].Samples);
+        Chunk.Put(Record + 20, Bindings[Index].Slot);
+        Chunk.Put(Record + 24, Bindings[Index].Count);
+        Chunk.Put(Record + 28, Bindings[Index].Flags);
+    }
+
+    Chunk.Align();
+    BufferOffset = Chunk.Reserve((UINT)Buffers.size() * 24);
+    for (size_t Index = 0; Index < Buffers.size(); Index++)
+    {
+        HC_BUFFER* Buffer = Program.Buffers[Buffers[Index]];
+        UINT Record = BufferOffset + (UINT)Index * 24;
+        UINT VariableSize = Sm5 ? 40 : 24;
+        UINT List;
+        UINT Flags = 0;
+
+        for (HC_VARIABLE* Variable : Buffer->Variables)
+        {
+            if (Variable->Binding.HasPackOffset)
+                Flags = D3D_CBF_USERPACKED;
+        }
+
+        Chunk.Put(Record, SharedString(Buffer->Name));
+        Chunk.Put(Record + 4, (UINT)Buffer->Variables.size());
+        Chunk.Put(Record + 12, Buffer->Size);
+        Chunk.Put(Record + 16, Flags);
+        Chunk.Put(Record + 20, Buffer->Texture ? D3D_CT_TBUFFER : D3D_CT_CBUFFER);
+
+        Chunk.Align();
+        List = Chunk.Reserve((UINT)Buffer->Variables.size() * VariableSize);
+        Chunk.Put(Record + 8, List);
+
+        for (size_t Item = 0; Item < Buffer->Variables.size(); Item++)
+        {
+            HC_VARIABLE* Variable = Buffer->Variables[Item];
+            UINT Entry = List + (UINT)Item * VariableSize;
+            UINT Name = Chunk.String(Variable->Name);
+            UINT Type;
+            UINT Default = 0;
+            UINT VariableFlags = 0;
+
+            Type = EmitType(Variable->Type, FALSE);
+            if (Variable->HasDefault && !Variable->Default.empty())
+            {
+                Chunk.Align();
+                Default = Chunk.Size();
+                Chunk.Data.insert(Chunk.Data.end(), Variable->Default.begin(), Variable->Default.end());
+            }
+
+            if (Shader.UsedVariables.count(Variable))
+                VariableFlags |= D3D_SVF_USED;
+            if (Variable->Binding.HasPackOffset)
+                VariableFlags |= D3D_SVF_USERPACKED;
+
+            Chunk.Put(Entry, Name);
+            Chunk.Put(Entry + 4, Variable->Offset);
+            Chunk.Put(Entry + 8, Variable->Size);
+            Chunk.Put(Entry + 12, VariableFlags);
+            Chunk.Put(Entry + 16, Type);
+            Chunk.Put(Entry + 20, Default);
+            if (Sm5)
+            {
+                Chunk.Put(Entry + 24, 0xFFFFFFFFu);
+                Chunk.Put(Entry + 28, 0);
+                Chunk.Put(Entry + 32, 0xFFFFFFFFu);
+                Chunk.Put(Entry + 36, 0);
+            }
+        }
+    }
+
+    {
+        UINT Creator = Chunk.String(HC_CREATOR);
+
+        Chunk.Align();
+        Chunk.Put(0, (UINT)Buffers.size());
+        Chunk.Put(4, Buffers.empty() ? 0 : BufferOffset);
+        Chunk.Put(8, (UINT)Bindings.size());
+        Chunk.Put(12, Bindings.empty() ? 0 : BindingOffset);
+        Chunk.Put(16, Target.Minor | (Target.Major << 8) | (HcProgramType(Target.Stage) << 16));
+        Chunk.Put(20, Target.Flags1 | D3DCOMPILE_NO_PRESHADER);
+        Chunk.Put(24, Creator);
+    }
+
+    if (Sm5)
+    {
+        Chunk.Put(28, HC_FOURCC('R', 'D', '1', '1'));
+        Chunk.Put(32, 60);
+        Chunk.Put(36, 24);
+        Chunk.Put(40, 32);
+        Chunk.Put(44, 40);
+        Chunk.Put(48, 36);
+        Chunk.Put(52, 12);
+        Chunk.Put(56, 0);
+    }
+}
+
+static VOID
+HcWriteSignature(
+    _In_ const std::vector<HC_IR_ELEMENT>& Elements,
+    _In_ BOOL Output,
+    _Out_ HcChunkBuilder& Chunk)
+{
+    std::vector<const HC_IR_ELEMENT*> Sorted;
+    UINT List;
+
+    for (const HC_IR_ELEMENT& Element : Elements)
+    {
+        if (!Element.Special)
+            Sorted.push_back(&Element);
+    }
+
+    std::stable_sort(Sorted.begin(), Sorted.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
+        if (Left->Register != Right->Register)
+            return Left->Register < Right->Register;
+        return Left->FirstComponent < Right->FirstComponent;
+    });
+
+    Chunk.Reserve(8);
+    Chunk.Put(0, (UINT)Sorted.size());
+    Chunk.Put(4, 8);
+    List = Chunk.Reserve((UINT)Sorted.size() * 24);
+
+    std::map<std::string, UINT> Names;
+    for (size_t Index = 0; Index < Sorted.size(); Index++)
+    {
+        const HC_IR_ELEMENT* Element = Sorted[Index];
+        UINT Record = List + (UINT)Index * 24;
+        UINT Mask = ((1u << Element->Components) - 1) << Element->FirstComponent;
+        UINT Used = (Element->UsedMask << Element->FirstComponent) & Mask;
+        UINT NameOffset;
+        auto Found = Names.find(Element->Name);
+
+        if (Found != Names.end())
+        {
+            NameOffset = Found->second;
+        }
+        else
+        {
+            NameOffset = Chunk.String(Element->Name);
+            Names[Element->Name] = NameOffset;
+        }
+
+        /* Outputs record the components that are never written */
+        if (Output)
+            Used = 0xF & ~Used;
+
+        Chunk.Put(Record, NameOffset);
+        Chunk.Put(Record + 4, Element->Index);
+        Chunk.Put(Record + 8, Output && Element->SystemValue == D3D_NAME_TARGET ? D3D_NAME_TARGET : Element->SystemValue);
+        Chunk.Put(Record + 12, Element->ComponentType);
+        Chunk.Put(Record + 16, Element->Register);
+        Chunk.Put(Record + 20, Mask | (Used << 8));
+    }
+
+    Chunk.Align();
+}
+
+static UINT
+HcSystemValueForSignature(
+    _In_ const HC_IR_ELEMENT& Element,
+    _In_ BOOL Output,
+    _In_ CHAR Stage)
+{
+    /* Pixel shader targets and depth are named in the output signature, other stages' inputs too */
+    (VOID)Output;
+    (VOID)Stage;
+    return Element.SystemValue;
+}
+
+HRESULT
+HcBuildContainer(
+    _In_ HcProgram& Program,
+    _In_ HcIr& Ir,
+    _In_ const HC_SHADER_CODE& Code,
+    _In_ const HC_TARGET& Target,
+    _Outptr_ ID3DBlob** Blob)
+{
+    HcContainerWriter Writer;
+    HcRdefWriter Rdef(Program, Ir, Code, Target);
+    HcChunkBuilder Inputs;
+    HcChunkBuilder Outputs;
+    std::vector<UINT> Stat;
+    HRESULT hr;
+
+    /* System values that the vertex shader reads are not system values in its input signature */
+    for (HC_IR_ELEMENT& Element : Ir.Inputs)
+    {
+        if (Target.Stage == 'v' && Element.SystemValue != D3D_NAME_VERTEX_ID && Element.SystemValue != D3D_NAME_INSTANCE_ID)
+            Element.SystemValue = D3D_NAME_UNDEFINED;
+        if (Target.Stage == 'p' && Element.SystemValue == D3D_NAME_TARGET)
+            Element.SystemValue = D3D_NAME_UNDEFINED;
+        (VOID)HcSystemValueForSignature(Element, FALSE, Target.Stage);
+    }
+
+    Rdef.Build();
+    HcWriteSignature(Ir.Inputs, FALSE, Inputs);
+    HcWriteSignature(Ir.Outputs, TRUE, Outputs);
+
+    Stat.assign(Target.Major >= 5 ? 37 : 29, 0);
+    for (UINT Index = 0; Index < Stat.size() && Index < HcStatFieldCount; Index++)
+        Stat[Index] = Code.Stat[Index];
+
+    hr = Writer.Add(HC_TAG_RDEF, Rdef.Chunk.Data.data(), Rdef.Chunk.Size());
+    if (SUCCEEDED(hr))
+        hr = Writer.Add(HC_TAG_ISGN, Inputs.Data.data(), Inputs.Size());
+    if (SUCCEEDED(hr))
+        hr = Writer.Add(HC_TAG_OSGN, Outputs.Data.data(), Outputs.Size());
+    if (SUCCEEDED(hr))
+        hr = Writer.Add(Target.Major >= 5 ? HC_TAG_SHEX : HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
+    if (SUCCEEDED(hr))
+        hr = Writer.Add(HC_TAG_STAT, Stat.data(), (UINT)Stat.size() * sizeof(UINT));
+    if (FAILED(hr))
+        return hr;
+
+    return Writer.ToBlob(HcHashRetailData, Blob);
+}
