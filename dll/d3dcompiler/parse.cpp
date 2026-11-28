@@ -1683,21 +1683,22 @@ HcParser::ParseTopLevel(VOID)
             continue;
         }
 
-        /* ConstantBuffer<T> Name is a constant buffer holding one variable of type T, both named Name */
-        if (IsWord("ConstantBuffer") && IsPunct("<", 1))
+        /* ConstantBuffer<T> Name is a constant buffer holding one variable of type T, both named Name; TextureBuffer<T> a tbuffer */
+        if ((IsWord("ConstantBuffer") || IsWord("TextureBuffer")) && IsPunct("<", 1))
         {
             HC_BUFFER* Buffer = Program.NewBuffer();
             HC_VARIABLE* Variable = Program.NewVariable();
             const HC_TYPE* Inner;
             HC_SEMANTIC Ignored;
 
-            /* Only shader model 5.1 knows the template */
+            /* Only shader model 5.1 knows the templates */
             if (Program.Options.Major != 5 || Program.Options.Minor < 1)
             {
-                Diag.Error(&Peek().Location, 3000, "unrecognized identifier 'ConstantBuffer'");
+                Diag.Error(&Peek().Location, 3000, "unrecognized identifier '%s'", Peek().Text.c_str());
                 Fatal = TRUE;
                 break;
             }
+            Buffer->Texture = IsWord("TextureBuffer");
             Advance();
             Advance();
             Inner = ParseType();
@@ -1706,7 +1707,8 @@ HcParser::ParseTopLevel(VOID)
                 SyntaxError();
                 break;
             }
-            Buffer->Name = Peek().Text;
+            /* Reflection describes a TextureBuffer<T> as $$Name and binds it as Name */
+            Buffer->Name = Buffer->Texture ? "$$" + Peek().Text : Peek().Text;
             Buffer->Location = Peek().Location;
             Buffer->Template = TRUE;
             Variable->Name = Peek().Text;

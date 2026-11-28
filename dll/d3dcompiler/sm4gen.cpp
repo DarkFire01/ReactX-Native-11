@@ -1237,6 +1237,65 @@ HcCodegen::AssignSlots(VOID)
     for (UINT Index = 0; Index < Ir.Resources.size(); Index++)
         Ir.Resources[Index].Used = Used[Index];
 
+    /* A tbuffer load marks the variable holding the first component the code reads, like the reference */
+    {
+        std::vector<BOOL> Read(Ir.Values.size(), FALSE);
+        auto NoteRead = [&](UINT Value) {
+            if (Value < Read.size())
+                Read[Value] = TRUE;
+        };
+
+        for (const HC_IR_INST& Inst : Ir.Insts)
+        {
+            if (Inst.Dead)
+                continue;
+            for (UINT Arg : Inst.Args)
+                NoteRead(Arg);
+        }
+        for (const HC_IR_NODE& Node : Ir.Nodes)
+        {
+            if (Node.Condition != HC_NONE)
+                NoteRead(Node.Condition);
+            for (const HC_IR_PHI& Phi : Node.Phis)
+            {
+                for (UINT Input : Phi.Inputs)
+                    NoteRead(Input);
+            }
+            for (const HC_IR_PHI& Phi : Node.ExitPhis)
+            {
+                for (UINT Input : Phi.Inputs)
+                    NoteRead(Input);
+            }
+        }
+        for (const HC_IR_OUTPUT& Write : Ir.Writes)
+            NoteRead(Write.Value);
+        for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+            NoteRead(Write.Value);
+
+        for (const HC_IR_INST& Inst : Ir.Insts)
+        {
+            UINT Lane = 0;
+
+            if (Inst.Dead || Inst.Op != HcIrLd || Inst.Resource == HC_NONE || Ir.Resources[Inst.Resource].TextureBuffer == HC_NONE)
+                continue;
+            while (Lane < 3 && !(Inst.Result[Lane] < Read.size() && Read[Inst.Result[Lane]]))
+                Lane++;
+            for (HC_VARIABLE* Variable : Program.Buffers[Ir.Resources[Inst.Resource].TextureBuffer]->Variables)
+            {
+                UINT Offset = Inst.Aux * 16 + Lane * 4;
+
+                if (Offset >= Variable->Offset && Offset < Variable->Offset + Variable->Size)
+                    Out.UsedVariables.insert(Variable);
+            }
+        }
+    }
+
+    auto BindingOf = [&](const HC_IR_RESOURCE& Resource) -> const HC_BINDING& {
+        if (Resource.TextureBuffer != HC_NONE)
+            return Program.Buffers[Resource.TextureBuffer]->Binding;
+        return Resource.Variable->Binding;
+    };
+
     auto KindOf = [](const HC_IR_RESOURCE& Resource) -> CHAR {
         if (Resource.Shared)
             return 'g';
@@ -1250,10 +1309,10 @@ HcCodegen::AssignSlots(VOID)
     /* Explicit registers first, then the rest in declaration order */
     for (HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        if (!Resource.Used || !Resource.Variable->Binding.HasRegister || Resource.Shared)
+        if (!Resource.Used || !BindingOf(Resource).HasRegister || Resource.Shared)
             continue;
-        Resource.Slot = Resource.Variable->Binding.Index + (Resource.ArrayElement != HC_NONE ? Resource.ArrayElement : 0);
-        Resource.Space = Resource.Variable->Binding.Space;
+        Resource.Slot = BindingOf(Resource).Index + (Resource.ArrayElement != HC_NONE ? Resource.ArrayElement : 0);
+        Resource.Space = BindingOf(Resource).Space;
         if (Resource.Space != 0)
             continue;
         for (UINT Index = 0; Index < Resource.Count; Index++)
@@ -1263,11 +1322,17 @@ HcCodegen::AssignSlots(VOID)
     std::vector<HC_IR_RESOURCE*> Order;
     for (HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        if (Resource.Used && (!Resource.Variable->Binding.HasRegister || Resource.Shared))
+        if (Resource.Used && (!BindingOf(Resource).HasRegister || Resource.Shared))
             Order.push_back(&Resource);
     }
+    /* Unbound tbuffers take t# slots ahead of textures, and after them in shader model 5.1 */
+    auto Rank = [&](const HC_IR_RESOURCE* Resource) -> std::pair<UINT, UINT> {
+        if (Resource->TextureBuffer != HC_NONE)
+            return { Sm51 ? 2u : 0u, Program.Buffers[Resource->TextureBuffer]->Order };
+        return { 1u, Resource->Variable->Order };
+    };
     std::stable_sort(Order.begin(), Order.end(),
-                     [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) { return Left->Variable->Order < Right->Variable->Order; });
+                     [&](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) { return Rank(Left) < Rank(Right); });
 
     for (HC_IR_RESOURCE* Resource : Order)
     {
@@ -1296,7 +1361,7 @@ HcCodegen::AssignSlots(VOID)
     std::set<UINT>& Banks = Taken['b'];
     for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
     {
-        if (Out.BufferSlot[Index] != HC_NONE && Program.Buffers[Index]->Binding.HasRegister)
+        if (Out.BufferSlot[Index] != HC_NONE && Program.Buffers[Index]->Binding.HasRegister && !Program.Buffers[Index]->Texture)
         {
             Out.BufferSlot[Index] = Program.Buffers[Index]->Binding.Index;
             Banks.insert(Out.BufferSlot[Index]);
@@ -1306,7 +1371,7 @@ HcCodegen::AssignSlots(VOID)
     {
         UINT Slot = 0;
 
-        if (Out.BufferSlot[Index] == HC_NONE || Program.Buffers[Index]->Binding.HasRegister)
+        if (Out.BufferSlot[Index] == HC_NONE || Program.Buffers[Index]->Binding.HasRegister || Program.Buffers[Index]->Texture)
             continue;
         while (Banks.count(Slot))
             Slot++;
@@ -1336,7 +1401,7 @@ HcCodegen::AssignSlots(VOID)
         Out.BufferRange.assign(Program.Buffers.size(), 0);
         for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
         {
-            if (Out.BufferSlot[Index] != HC_NONE)
+            if (Out.BufferSlot[Index] != HC_NONE && !Program.Buffers[Index]->Texture)
                 Buffers.push_back(Index);
         }
         std::stable_sort(Buffers.begin(), Buffers.end(), [&](UINT Left, UINT Right) {
@@ -1346,6 +1411,16 @@ HcCodegen::AssignSlots(VOID)
         });
         for (UINT Index = 0; Index < Buffers.size(); Index++)
             Out.BufferRange[Buffers[Index]] = Index;
+    }
+
+    /* A tbuffer is described with the constant buffers but bound through its t# resource */
+    for (const HC_IR_RESOURCE& Resource : Ir.Resources)
+    {
+        if (Resource.Used && Resource.TextureBuffer != HC_NONE)
+        {
+            Out.BufferSlot[Resource.TextureBuffer] = Resource.Slot;
+            Out.BufferRange[Resource.TextureBuffer] = Resource.Range;
+        }
     }
 
     /* Dynamic reads cover the whole variable they index */
@@ -4155,7 +4230,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
 
     for (UINT Index : BufferOrder)
     {
-        if (Out.BufferSlot[Index] == HC_NONE)
+        if (Out.BufferSlot[Index] == HC_NONE || Program.Buffers[Index]->Texture)
             continue;
         Begin(D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER);
         Instruction.back() |= ENCODE_D3D10_SB_D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN(
@@ -4226,6 +4301,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
                       : Resource->ReturnType == D3D_RETURN_TYPE_UINT   ? D3D10_SB_RETURN_TYPE_UINT
                       : Resource->ReturnType == D3D_RETURN_TYPE_UNORM  ? D3D10_SB_RETURN_TYPE_UNORM
                       : Resource->ReturnType == D3D_RETURN_TYPE_SNORM  ? D3D10_SB_RETURN_TYPE_SNORM
+                      : Resource->ReturnType == D3D_RETURN_TYPE_MIXED  ? D3D10_SB_RETURN_TYPE_MIXED
                                                                        : D3D10_SB_RETURN_TYPE_FLOAT;
 
         if (Resource->Type == D3D_SIT_SAMPLER)
@@ -5192,6 +5268,8 @@ HcCodegen::Run(VOID)
         Diag.Error(nullptr, 4500, "internal error: a double reached an operation without a double form");
         return FALSE;
     }
+    if (!HcLoadTextureBuffers(Program, Ir, Target, Diag))
+        return FALSE;
 
     FoldModifiers();
     if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))

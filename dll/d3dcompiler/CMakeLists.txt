@@ -52,6 +52,7 @@ nt_add_usermode_dll(d3dcompiler_47
         spdbmsf.cpp
         spdbsite.cpp
         stubs.cpp
+        tbuffer.cpp
         types.cpp
         vector.cpp)
 

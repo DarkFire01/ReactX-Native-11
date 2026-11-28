@@ -428,6 +428,12 @@ HcRdefWriter::Build(VOID)
             Entry.Class = 0;
             Entry.Flags = Resource.Comparison ? D3D_SIF_COMPARISON_SAMPLER : 0;
         }
+        else if (Resource.TextureBuffer != HC_NONE)
+        {
+            Entry.Class = 1;
+            if (Program.Buffers[Resource.TextureBuffer]->Binding.HasRegister && !Program.Buffers[Resource.TextureBuffer]->Template)
+                Entry.Flags = D3D_SIF_USERPACKED;
+        }
         else
         {
             Entry.Class = HcIsUavType(Resource.Type) ? 2 : 1;
@@ -465,6 +471,8 @@ HcRdefWriter::Build(VOID)
             continue;
 
         Buffers.push_back(Index);
+        if (Program.Buffers[Index]->Texture)
+            continue;
         Entry.Name = Program.Buffers[Index]->Name;
         Entry.Class = 3;
         Entry.Slot = Shader.BufferSlot[Index];
@@ -580,9 +588,10 @@ HcRdefWriter::Build(VOID)
 
         HC_BUFFER* Buffer = Program.Buffers[Buffers[Index]];
 
+        /* packoffset marks constant buffers as user packed but never a tbuffer */
         for (HC_VARIABLE* Variable : Buffer->Variables)
         {
-            if (Variable->Binding.HasPackOffset)
+            if (Variable->Binding.HasPackOffset && !Buffer->Texture)
                 Flags = D3D_CBF_USERPACKED;
         }
 
@@ -615,7 +624,7 @@ HcRdefWriter::Build(VOID)
 
             if (Shader.UsedVariables.count(Variable))
                 VariableFlags |= D3D_SVF_USED;
-            if (Variable->Binding.HasPackOffset)
+            if (Variable->Binding.HasPackOffset && !Buffer->Texture)
                 VariableFlags |= D3D_SVF_USERPACKED;
 
             Chunk.Put(Entry, Name);

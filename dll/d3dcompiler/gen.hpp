@@ -51,6 +51,14 @@ HcGenerateCode(
     _Inout_ HcDiagnostics& Diag,
     _Out_ HC_SHADER_CODE& Code);
 
+/* Turns reads of tbuffer variables into loads from the tbuffer's t# binding */
+BOOL
+HcLoadTextureBuffers(
+    _Inout_ HcProgram& Program,
+    _Inout_ HcIr& Ir,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag);
+
 /* Compiles the shader model 2 version of a feature level 9 shader into an Aon9 chunk */
 BOOL
 HcBuildLevel9(

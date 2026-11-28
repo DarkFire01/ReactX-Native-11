@@ -374,6 +374,8 @@ struct HC_IR_RESOURCE
     UINT ArrayElement = HC_NONE;
     /* Shader model 5.1: the range id declarations and operands name the binding by */
     UINT Range = 0;
+    /* The tbuffer, as an index into the program's buffers, whose reads this binding serves */
+    UINT TextureBuffer = HC_NONE;
     HC_OBJECT Object = HcObjectNone;
     const HC_TYPE* Inner = nullptr;
 };
