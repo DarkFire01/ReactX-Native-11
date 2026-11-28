@@ -77,6 +77,7 @@ private:
     HC_VALUES Lanes(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A, _In_ const HC_VALUES& B);
     HC_VALUES Lanes(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A, _In_ const HC_VALUES& B, _In_ const HC_VALUES& C);
     HC_VALUES LaneOp(_In_ HC_IR_OP Op, _In_ const std::vector<const HC_VALUES*>& Operands);
+    HC_VALUES OrderedLaneOp(_In_ HC_IR_OP Op, _In_ const std::vector<const HC_VALUES*>& Operands, _In_ UINT Width);
     BOOL Simplify(_In_ HC_IR_OP Op, _In_reads_(Count) const UINT* Args, _In_ UINT Count, _Out_ UINT* Result);
     UINT Op1(_In_ HC_IR_OP Op, _In_ UINT A) { return Lanes(Op, HC_VALUES{ A })[0]; }
     UINT Op2(_In_ HC_IR_OP Op, _In_ UINT A, _In_ UINT B) { return Lanes(Op, HC_VALUES{ A }, HC_VALUES{ B })[0]; }
@@ -115,7 +116,8 @@ private:
     VOID Store(_In_ HC_EXPR* Target, _In_ const HC_VALUES& Values);
     UINT ResourceIndex(_In_ HC_EXPR* Object, _Out_opt_ UINT* Element);
     UINT ResourceOf(_In_ HC_VARIABLE* Variable);
-    HC_VALUES Pow(_In_ const HC_VALUES& Base, _In_ const HC_VALUES& Exponent);
+    HC_VALUES Pow(_In_ const HC_VALUES& Base, _In_ const HC_VALUES& Exponent, _In_ const HC_LOCATION& Location);
+    BOOL NonNegative(_In_ UINT Value, _In_ UINT Depth);
     HC_VALUES IntAbs(_In_ const HC_VALUES& Values);
     HC_VALUES MulIntrinsic(_In_ HC_EXPR* Expr);
     HC_VALUES Arc(_In_ HC_INTRINSIC Id, _In_ const HC_VALUES& Values);
@@ -170,6 +172,7 @@ private:
     BOOL Failed = FALSE;
     std::vector<std::pair<UINT, UINT>> OutputSlots;
     std::vector<HC_FUNCTION*> CallStack;
+    std::set<std::pair<UINT, UINT>> PowWarnings;
 };
 
 /* Ir helpers */
@@ -263,6 +266,38 @@ HcIsLaneOp(
     _In_ HC_IR_OP Op)
 {
     return Op <= HcIrLaneOpLast;
+}
+
+/* Ops whose first two operands can trade places */
+static BOOL
+HcIsCommutative(
+    _In_ HC_IR_OP Op)
+{
+    switch (Op)
+    {
+        case HcIrAdd:
+        case HcIrMul:
+        case HcIrMad:
+        case HcIrMin:
+        case HcIrMax:
+        case HcIrEq:
+        case HcIrNe:
+        case HcIrIAdd:
+        case HcIrIMul:
+        case HcIrIMad:
+        case HcIrIMin:
+        case HcIrIMax:
+        case HcIrUMin:
+        case HcIrUMax:
+        case HcIrAnd:
+        case HcIrOr:
+        case HcIrXor:
+        case HcIrIEq:
+        case HcIrINe:
+            return TRUE;
+        default:
+            return FALSE;
+    }
 }
 
 static float
@@ -667,6 +702,34 @@ HcLowerer::LaneOp(
 
     for (const HC_VALUES* Operand : Operands)
         Width = std::max<UINT>(Width, (UINT)Operand->size());
+
+    /* Constants go last in commutative ops, the way the reference compiler orders them */
+    std::vector<const HC_VALUES*> Ordered = Operands;
+    if (Ordered.size() >= 2 && HcIsCommutative(Op))
+    {
+        auto AllConstant = [&](const HC_VALUES* Operand) -> BOOL {
+            for (UINT Value : *Operand)
+            {
+                if (!Ir.IsConst(Value))
+                    return FALSE;
+            }
+            return TRUE;
+        };
+
+        if (AllConstant(Ordered[0]) && !AllConstant(Ordered[1]))
+            std::swap(Ordered[0], Ordered[1]);
+    }
+
+    return OrderedLaneOp(Op, Ordered, Width);
+}
+
+HC_VALUES
+HcLowerer::OrderedLaneOp(
+    _In_ HC_IR_OP Op,
+    _In_ const std::vector<const HC_VALUES*>& Operands,
+    _In_ UINT Width)
+{
+    HC_VALUES Results;
 
     Results.assign(Width, HC_NONE);
     for (UINT Start = 0; Start < Width; Start += 4)
@@ -1923,7 +1986,22 @@ HcLowerer::BinaryValues(
             return Lanes(IsFloat ? HcIrMul : HcIrIMul, Left, Right);
         case HcOpDiv:
             if (IsFloat)
+            {
+                BOOL Constant = TRUE;
+                HC_VALUES Reciprocal;
+
+                /* Division by a constant multiplies by its reciprocal */
+                for (UINT Value : Right)
+                {
+                    if (!Ir.IsConst(Value) || (Ir.ConstBits(Value) & 0x7FFFFFFFu) == 0)
+                        Constant = FALSE;
+                    else
+                        Reciprocal.push_back(Ir.Float(1.0f / HcBitsFloat(Ir.ConstBits(Value))));
+                }
+                if (Constant && !Right.empty())
+                    return Lanes(HcIrMul, Left, Reciprocal);
                 return Lanes(HcIrDiv, Left, Right);
+            }
             if (!Signed)
                 return Lanes(HcIrUDiv, Left, Right);
             {
@@ -2159,10 +2237,84 @@ HcLowerer::Inline(
     return Result;
 }
 
+/* Values that cannot be negative, the way pow checks its base */
+BOOL
+HcLowerer::NonNegative(
+    _In_ UINT Value,
+    _In_ UINT Depth)
+{
+    const HC_IR_VALUE* Info;
+    const HC_IR_INST* Inst;
+    UINT Lane;
+
+    Value = Ir.Resolve(Value);
+    Info = &Ir.Values[Value];
+    if (Info->Kind == HcValueConst)
+        return (Info->Bits & 0x80000000u) == 0 && (Info->Bits & 0x7FFFFFFFu) <= 0x7F800000u;
+    if (Info->Kind != HcValueInst || Depth > 32)
+        return FALSE;
+
+    Inst = &Ir.Insts[Info->Inst];
+    Lane = Info->Lane;
+    if (Inst->Saturate)
+        return TRUE;
+
+    auto Arg = [&](UINT Operand) -> UINT { return Inst->Args[Ir.ArgStart(*Inst, Operand) + (HcIsLaneOp(Inst->Op) ? Lane : 0)]; };
+
+    switch (Inst->Op)
+    {
+        case HcIrAbs:
+        case HcIrSat:
+        case HcIrExp:
+        case HcIrSqrt:
+        case HcIrRsq:
+        case HcIrFrc:
+        case HcIrUtoF:
+            return TRUE;
+        case HcIrMax:
+            return NonNegative(Arg(0), Depth + 1) || NonNegative(Arg(1), Depth + 1);
+        case HcIrMin:
+        case HcIrAdd:
+        case HcIrDiv:
+            return NonNegative(Arg(0), Depth + 1) && NonNegative(Arg(1), Depth + 1);
+        case HcIrMul:
+            if (Ir.Resolve(Arg(0)) == Ir.Resolve(Arg(1)))
+                return TRUE;
+            return NonNegative(Arg(0), Depth + 1) && NonNegative(Arg(1), Depth + 1);
+        case HcIrMad:
+            if (!NonNegative(Arg(2), Depth + 1))
+                return FALSE;
+            if (Ir.Resolve(Arg(0)) == Ir.Resolve(Arg(1)))
+                return TRUE;
+            return NonNegative(Arg(0), Depth + 1) && NonNegative(Arg(1), Depth + 1);
+        case HcIrMovc:
+            return NonNegative(Arg(1), Depth + 1) && NonNegative(Arg(2), Depth + 1);
+        case HcIrDp2:
+        case HcIrDp3:
+        case HcIrDp4:
+            for (UINT Index = 0; Index < Inst->ArgWidth[0]; Index++)
+            {
+                UINT Left = Inst->Args[Index];
+                UINT Right = Inst->Args[Inst->ArgWidth[0] + Index];
+
+                if (Ir.Resolve(Left) == Ir.Resolve(Right))
+                    continue;
+                if (!NonNegative(Left, Depth + 1) || !NonNegative(Right, Depth + 1))
+                    return FALSE;
+            }
+            return TRUE;
+        case HcIrMov:
+            return NonNegative(Arg(0), Depth + 1);
+        default:
+            return FALSE;
+    }
+}
+
 HC_VALUES
 HcLowerer::Pow(
     _In_ const HC_VALUES& Base,
-    _In_ const HC_VALUES& Exponent)
+    _In_ const HC_VALUES& Exponent,
+    _In_ const HC_LOCATION& Location)
 {
     BOOL Constant = TRUE;
 
@@ -2198,6 +2350,21 @@ HcLowerer::Pow(
         }
         if (Same && First == 0.5f)
             return Lanes(HcIrSqrt, Base);
+    }
+
+    /* The log based expansion only works for bases that are never negative */
+    for (UINT Value : Base)
+    {
+        if (!NonNegative(Value, 0))
+        {
+            if (PowWarnings.insert(std::make_pair(Location.Line, Location.Column)).second)
+            {
+                Diag.Warning(&Location, 3571,
+                             "pow(f, e) will not work for negative f, use abs(f) or conditionally handle negative values if you "
+                             "expect them");
+            }
+            break;
+        }
     }
 
     return Lanes(HcIrExp, Lanes(HcIrMul, Lanes(HcIrLog, Base), Exponent));
@@ -2458,7 +2625,7 @@ HcLowerer::Intrinsic(
         case HcIntrinsicLog10:
             return Lanes(HcIrMul, Lanes(HcIrLog, Args[0]), HC_VALUES{ Ir.Float(0.30103001f) });
         case HcIntrinsicPow:
-            return Pow(Args[0], Args[1]);
+            return Pow(Args[0], Args[1], Node->Location);
         case HcIntrinsicSin:
             return Lanes(HcIrSin, Args[0]);
         case HcIntrinsicCos:

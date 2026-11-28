@@ -436,9 +436,10 @@ HcCodegen::FoldModifiers(VOID)
         }
     }
 
-    /* Saturate on a value made by a single use float instruction becomes _sat there */
+    /* Saturate of values made by single use float instructions becomes _sat on them */
     for (HC_IR_INST& Inst : Ir.Insts)
     {
+        std::set<UINT> Producers;
         BOOL Fold = TRUE;
 
         if (Inst.Dead || Inst.Op != HcIrSat)
@@ -453,30 +454,36 @@ HcCodegen::FoldModifiers(VOID)
             else if (!HcIsFloatArithmetic(Ir.Insts[Info.Inst].Op) || Ir.Insts[Info.Inst].Saturate ||
                      Ir.Insts[Info.Inst].Dead)
                 Fold = FALSE;
-            else if (Ir.Values[Inst.Args[Lane]].Inst != Ir.Values[Inst.Args[0]].Inst)
-                Fold = FALSE;
+            else
+                Producers.insert(Info.Inst);
+        }
+
+        /* Every live lane of each producer has to flow into this saturate */
+        for (UINT Producer : Producers)
+        {
+            HC_IR_INST& Source = Ir.Insts[Producer];
+
+            for (UINT Lane = 0; Lane < Source.Width && Fold; Lane++)
+            {
+                BOOL Found = FALSE;
+
+                if (Source.Result[Lane] == HC_NONE)
+                    continue;
+                for (UINT Mine = 0; Mine < Inst.Width; Mine++)
+                {
+                    if (Inst.Args[Mine] == Source.Result[Lane])
+                        Found = TRUE;
+                }
+                if (!Found)
+                    Fold = FALSE;
+            }
         }
 
         if (!Fold)
             continue;
 
-        /* Every live lane of the producer must flow into this saturate */
-        HC_IR_INST& Producer = Ir.Insts[Ir.Values[Inst.Args[0]].Inst];
-        UINT Covered = 0;
-
-        for (UINT Lane = 0; Lane < Producer.Width; Lane++)
-        {
-            for (UINT Mine = 0; Mine < Inst.Width; Mine++)
-            {
-                if (Inst.Args[Mine] == Producer.Result[Lane])
-                    Covered++;
-            }
-        }
-
-        if (Covered != Producer.Width)
-            continue;
-
-        Producer.Saturate = TRUE;
+        for (UINT Producer : Producers)
+            Ir.Insts[Producer].Saturate = TRUE;
         for (UINT Lane = 0; Lane < Inst.Width; Lane++)
             Ir.Replaced[Inst.Result[Lane]] = Inst.Args[Lane];
         Inst.Dead = TRUE;
@@ -1735,7 +1742,7 @@ HcCodegen::EmitLaneOp(
 
         /* Ordering lanes by component keeps swizzles aligned */
         Begin(Opcode);
-        if (Inst.Saturate)
+        if (Inst.Saturate || Inst.Op == HcIrSat)
             Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_SATURATE(1);
 
         if (Inst.Op == HcIrSin)
