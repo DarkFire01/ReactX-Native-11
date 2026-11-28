@@ -3421,6 +3421,9 @@ HcLowerer::Method(
             TakeOffset(2);
             Results = Finish(HcIrGather4C, 4);
             return Results;
+        case HcMethodGetSamplePosition:
+            Results = Finish(HcIrSamplePos, 2);
+            return Results;
         case HcMethodCalculateLevelOfDetail:
         case HcMethodCalculateLevelOfDetailUnclamped:
         {
@@ -3630,6 +3633,16 @@ HcLowerer::Method(
                 if (Index + 1 == Outputs.size() && Index >= Dimensions)
                     Lane = 3;
                 Value.push_back(Info4[Lane]);
+
+                /* Multisampled textures report their sample count through sampleinfo */
+                if (Lane == 3 && (Info->Object == HcObjectTexture2DMS || Info->Object == HcObjectTexture2DMSArray))
+                {
+                    Args.clear();
+                    FinishAux = 1;
+                    Value = Finish(HcIrSampleInfo, 1);
+                    if (HcIsFloatBase(Outputs[Index]->Type->Base))
+                        Value = Lanes(HcIrUtoF, Value);
+                }
                 Store(Outputs[Index], Value);
             }
             return HC_VALUES();

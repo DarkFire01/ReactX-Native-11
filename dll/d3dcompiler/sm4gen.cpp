@@ -2557,6 +2557,26 @@ HcCodegen::EmitOp(
             End();
             return;
 
+        case HcIrSamplePos:
+            if (Lanes.empty())
+                return;
+            Begin(D3D10_1_SB_OPCODE_SAMPLE_POS);
+            DestRegister(DestLoc, Mask);
+            ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+            SourceScalar(Operand(0)[0]);
+            End();
+            return;
+
+        case HcIrSampleInfo:
+            if (Lanes.empty())
+                return;
+            Begin(D3D10_1_SB_OPCODE_SAMPLE_INFO);
+            Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_RETURN_TYPE(D3D10_SB_INSTRUCTION_RETURN_UINT);
+            DestRegister(DestLoc, Mask);
+            ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+            End();
+            return;
+
         case HcIrBufInfo:
             if (Lanes.empty())
                 return;
