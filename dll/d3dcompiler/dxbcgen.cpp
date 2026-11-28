@@ -362,7 +362,8 @@ HcRdefWriter::Build(VOID)
         Chunk.Put(Record + 28, Bindings[Index].Flags);
     }
 
-    Chunk.Align();
+    if (!Buffers.empty())
+        Chunk.Align();
     BufferOffset = Chunk.Reserve((UINT)Buffers.size() * 24);
     for (size_t Index = 0; Index < Buffers.size(); Index++)
     {
@@ -433,7 +434,7 @@ HcRdefWriter::Build(VOID)
         Chunk.Put(0, (UINT)Buffers.size());
         Chunk.Put(4, Buffers.empty() ? 0 : BufferOffset);
         Chunk.Put(8, (UINT)Bindings.size());
-        Chunk.Put(12, Bindings.empty() ? 0 : BindingOffset);
+        Chunk.Put(12, BindingOffset);
         Chunk.Put(16, Target.Minor | (Target.Major << 8) | (HcProgramType(Target.Stage) << 16));
         Chunk.Put(20, Target.Flags1 | D3DCOMPILE_NO_PRESHADER);
         Chunk.Put(24, Creator);
@@ -456,6 +457,7 @@ static VOID
 HcWriteSignature(
     _In_ const std::vector<HC_IR_ELEMENT>& Elements,
     _In_ BOOL Output,
+    _In_ BOOL PixelOutput,
     _Out_ HcChunkBuilder& Chunk)
 {
     std::vector<const HC_IR_ELEMENT*> Sorted;
@@ -504,7 +506,7 @@ HcWriteSignature(
 
         Chunk.Put(Record, NameOffset);
         Chunk.Put(Record + 4, Element->Index);
-        Chunk.Put(Record + 8, Output && Element->SystemValue == D3D_NAME_TARGET ? D3D_NAME_TARGET : Element->SystemValue);
+        Chunk.Put(Record + 8, PixelOutput ? D3D_NAME_UNDEFINED : Element->SystemValue);
         Chunk.Put(Record + 12, Element->ComponentType);
         Chunk.Put(Record + 16, Element->Register);
         Chunk.Put(Record + 20, Mask | (Used << 8));
@@ -551,8 +553,8 @@ HcBuildContainer(
     }
 
     Rdef.Build();
-    HcWriteSignature(Ir.Inputs, FALSE, Inputs);
-    HcWriteSignature(Ir.Outputs, TRUE, Outputs);
+    HcWriteSignature(Ir.Inputs, FALSE, FALSE, Inputs);
+    HcWriteSignature(Ir.Outputs, TRUE, Target.Stage == 'p', Outputs);
 
     Stat.assign(Target.Major >= 5 ? 37 : 29, 0);
     for (UINT Index = 0; Index < Stat.size() && Index < HcStatFieldCount; Index++)
