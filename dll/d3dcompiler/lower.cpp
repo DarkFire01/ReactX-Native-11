@@ -5893,15 +5893,25 @@ HcLowerer::IfStatement(
     if (Stmt->Attributes & HC_ATTR_FLATTEN)
         Flat = !HasLoopExit(Stmt->Body, FALSE) && !HasLoopExit(Stmt->Else, FALSE);
 
-    /* Targets without dynamic flow control flatten every if */
+    /* Targets without dynamic flow control flatten every if; vs_2_0 still branches on a bool uniform */
     if (StaticFlowOnly())
     {
-        if (Stmt->Attributes & HC_ATTR_BRANCH)
+        HC_EXPR* Test = Stmt->Condition;
+        BOOL Static;
+
+        while (Test != nullptr && Test->Kind == HcExprCast && !Test->Args.empty())
+            Test = Test->Args[0];
+        Static = Model.Stage == 'v' && Model.LegacyMajor >= 2 && Test != nullptr && Test->Kind == HcExprVariable &&
+                 Test->Variable->Buffer != nullptr && Test->Variable->Type->Shape == HcShapeScalar &&
+                 Test->Variable->Type->Base == HcBaseBool;
+        if ((Stmt->Attributes & HC_ATTR_BRANCH) && !Static)
         {
             Diag.Error(&Stmt->HeaderLocation, 3528, "can't use flow control on this profile");
             Failed = TRUE;
         }
         Flat = !HasLoopExit(Stmt->Body, FALSE) && !HasLoopExit(Stmt->Else, FALSE);
+        if (Static && (Stmt->Attributes & HC_ATTR_BRANCH))
+            Flat = FALSE;
     }
 
     Conditional(

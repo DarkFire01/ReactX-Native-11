@@ -122,6 +122,7 @@ private:
     UINT Unit(_In_ UINT Texture, _In_ UINT Sampler);
     VOID MapSamplers(VOID);
     VOID FindCountedLoops(VOID);
+    VOID FindBoolIfs(VOID);
     BOOL Condition(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _Out_ HC_L9_CONDITION* Kind);
     BOOL Source(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _In_ BOOL Replicate, _Out_ HC_L9_REG* Reg);
     BOOL Dest(_In_ const HC_SM4_OPERAND& Operand, _Out_ HC_L9_REG* Reg, _Out_ UINT* Mask);
@@ -192,6 +193,11 @@ private:
     UINT IntegerBase = 0;
     /* Open loops, TRUE for the ones that became a fixed rep */
     std::vector<BOOL> OpenLoops;
+    /* ifs on a bool uniform, which test b# registers, and the uniforms they read */
+    std::map<UINT, std::pair<UINT, UINT>> BoolIfs;
+    std::set<std::pair<UINT, UINT>> BoolTests;
+    std::map<std::pair<UINT, UINT>, UINT> BoolRegister;
+    std::vector<BOOL> OpenIfs;
     /* Translate keeps the scratch temps an earlier rewrite of the same instruction took */
     BOOL KeepBusy = FALSE;
     /* Pixel shader inputs as texture coordinate registers, outputs kept in temps until the end */
@@ -1510,10 +1516,12 @@ HcLegacyTranslator::Flow(
     HC_L9_REG Sources[2];
     UINT Comparison;
 
-    /* Without dynamic flow control only loops of a fixed count remain */
+    /* Without dynamic flow control only loops of a fixed count and ifs on bool uniforms remain */
     if (StaticFlow && Inst.Opcode != D3D10_SB_OPCODE_DISCARD &&
         !(Inst.Opcode == D3D10_SB_OPCODE_LOOP && Counted.count(Current) && !Pixel) &&
-        !(Inst.Opcode == D3D10_SB_OPCODE_ENDLOOP && !OpenLoops.empty() && OpenLoops.back()))
+        !(Inst.Opcode == D3D10_SB_OPCODE_ENDLOOP && !OpenLoops.empty() && OpenLoops.back()) &&
+        !(Inst.Opcode == D3D10_SB_OPCODE_IF && BoolIfs.count(Current) && !Pixel) &&
+        !((Inst.Opcode == D3D10_SB_OPCODE_ELSE || Inst.Opcode == D3D10_SB_OPCODE_ENDIF) && !OpenIfs.empty() && OpenIfs.back()))
     {
         return Unsupported("dynamic flow control on this target");
     }
@@ -1521,14 +1529,30 @@ HcLegacyTranslator::Flow(
     switch (Inst.Opcode)
     {
         case D3D10_SB_OPCODE_IF:
+        {
+            auto Found = BoolIfs.find(Current);
+
+            OpenIfs.push_back(Found != BoolIfs.end());
+            if (Found != BoolIfs.end())
+            {
+                HC_L9_REG Bool;
+
+                Bool.File = D3DSPR_CONSTBOOL;
+                Bool.Index = BoolRegister[Found->second];
+                EmitRaw(D3DSIO_IF, &Bool, 1);
+                return TRUE;
+            }
             if (!FlowTest(Inst.Operand[0], Inst.NonZero, &Comparison, Sources))
                 return FALSE;
             EmitRaw(D3DSIO_IFC | (Comparison << D3DSHADER_COMPARISON_SHIFT), Sources, 2);
             return TRUE;
+        }
         case D3D10_SB_OPCODE_ELSE:
             EmitRaw(D3DSIO_ELSE, nullptr, 0);
             return TRUE;
         case D3D10_SB_OPCODE_ENDIF:
+            if (!OpenIfs.empty())
+                OpenIfs.pop_back();
             EmitRaw(D3DSIO_ENDIF, nullptr, 0);
             return TRUE;
         case D3D10_SB_OPCODE_LOOP:
@@ -2367,6 +2391,116 @@ HcWritesLane(
            Inst.Operand[0].Index[0].Value == Temp && (Inst.Operand[0].Mask & (1u << Lane));
 }
 
+/* Is the temp lane read from From on, other than at Ignore, before it is written again */
+static BOOL
+HcReadsLaneAfter(
+    _In_ const std::vector<HC_SM4_INSTRUCTION>& Program,
+    _In_ UINT From,
+    _In_ UINT Temp,
+    _In_ UINT Lane,
+    _In_ UINT Ignore)
+{
+    for (UINT Position = From; Position < Program.size(); Position++)
+    {
+        if (Position != Ignore && HcReadsLane(Program[Position], Temp, Lane))
+            return TRUE;
+        if (HcWritesLane(Program[Position], Temp, Lane))
+            return FALSE;
+    }
+    return FALSE;
+}
+
+/* if (b) on a bool uniform: ne t, cb[r].x, 0 and if_nz t become if b# */
+VOID
+HcLegacyTranslator::FindBoolIfs(VOID)
+{
+    for (UINT If = 0; If < Program.size(); If++)
+    {
+        const HC_SM4_INSTRUCTION& Inst = Program[If];
+        UINT Temp;
+        UINT Lane;
+        UINT Test = HC_NONE;
+
+        if (Inst.Opcode != D3D10_SB_OPCODE_IF || !Inst.NonZero || Inst.Operand[0].Type != D3D10_SB_OPERAND_TYPE_TEMP)
+            continue;
+        Temp = (UINT)Inst.Operand[0].Index[0].Value;
+        Lane = Inst.Operand[0].Swizzle[0];
+        for (UINT Back = 1; Back <= If && Test == HC_NONE; Back++)
+        {
+            if (HcIsFlow(Program[If - Back].Opcode))
+                break;
+            if (HcWritesLane(Program[If - Back], Temp, Lane))
+                Test = If - Back;
+        }
+        if (Test == HC_NONE || Program[Test].Opcode != D3D10_SB_OPCODE_NE || Program[Test].OperandCount != 3)
+            continue;
+
+        {
+            const HC_SM4_OPERAND* Bool = &Program[Test].Operand[1];
+            const HC_SM4_OPERAND* Zero = &Program[Test].Operand[2];
+            const HC_BUFFER* Buffer = nullptr;
+            const HC_VARIABLE* Owner2 = nullptr;
+            UINT Slot;
+            UINT Register;
+
+            if (Bool->Type == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+                std::swap(Bool, Zero);
+            if (Bool->Type != D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER || Zero->Type != D3D10_SB_OPERAND_TYPE_IMMEDIATE32 ||
+                Zero->Immediate[0] != 0 || Bool->Index[1].Representation != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
+                Bool->Modifier != D3D10_SB_OPERAND_MODIFIER_NONE)
+            {
+                continue;
+            }
+            Slot = (UINT)Bool->Index[0].Value;
+            Register = (UINT)Bool->Index[1].Value;
+            if (Bool->Swizzle[Lane] != 0)
+                continue;
+
+            /* The register must be a bool variable of its own */
+            for (UINT Index = 0; Index < Code.BufferSlot.size(); Index++)
+            {
+                if (Code.BufferSlot[Index] == Slot)
+                    Buffer = Program2.Buffers[Index];
+            }
+            for (UINT Index = 0; Buffer != nullptr && Index < Buffer->Variables.size(); Index++)
+            {
+                const HC_VARIABLE* Variable = Buffer->Variables[Index];
+
+                if (Variable->Offset / 16 == Register && Variable->Type->Shape == HcShapeScalar && Variable->Type->Base == HcBaseBool)
+                    Owner2 = Variable;
+            }
+            if (Owner2 == nullptr)
+                continue;
+
+            /* Only when nothing else reads it as a number */
+            {
+                BOOL Elsewhere = FALSE;
+
+                for (UINT Position = 0; Position < Program.size() && !Elsewhere; Position++)
+                {
+                    for (UINT Index = 0; Index < Program[Position].OperandCount && Position != Test; Index++)
+                    {
+                        const HC_SM4_OPERAND& Operand = Program[Position].Operand[Index];
+
+                        if (Operand.Type == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER && Operand.IndexCount == 2 &&
+                            Operand.Index[0].Value == Slot && Operand.Index[1].Value == Register)
+                        {
+                            Elsewhere = TRUE;
+                        }
+                    }
+                }
+                if (Elsewhere)
+                    continue;
+            }
+
+            BoolIfs[If] = std::make_pair(Slot, Register);
+            BoolTests.insert(std::make_pair(Slot, Register));
+            if (!HcReadsLaneAfter(Program, Test + 1, Temp, Lane, If))
+                Skipped.insert(Test);
+        }
+    }
+}
+
 /* for (i = a; i < b; i++) with literal a and a literal or uniform b: the loop is a rep and its counter may go */
 VOID
 HcLegacyTranslator::FindCountedLoops(VOID)
@@ -2767,6 +2901,31 @@ HcLegacyTranslator::MapUniforms(VOID)
                                                   const std::pair<const HC_VARIABLE*, UINT>& Right) {
         return Left.second > Right.second;
     });
+
+    /* Bool uniforms that ifs test live in bool registers */
+    {
+        UINT NextBool = 0;
+
+        for (UINT Index = 0; Index < Code.BufferSlot.size(); Index++)
+        {
+            if (Code.BufferSlot[Index] == HC_NONE)
+                continue;
+            for (HC_VARIABLE* Variable : Program2.Buffers[Index]->Variables)
+            {
+                HC_L9_CONSTANT Constant;
+                std::pair<UINT, UINT> Key(Code.BufferSlot[Index], Variable->Offset / 16);
+
+                if (!BoolTests.count(Key) || RegistersRead.count(Key))
+                    continue;
+                Constant.Variable = Variable;
+                Constant.Set = 0;
+                Constant.Count = 1;
+                Constant.Register = Variable->Binding.HasRegister ? Variable->Binding.Index : NextBool++;
+                BoolRegister[Key] = Constant.Register;
+                Uniforms.push_back(Constant);
+            }
+        }
+    }
 
     /* Integer uniforms that count loops live in integer registers */
     {
@@ -3358,7 +3517,10 @@ HcLegacyTranslator::Run(
     if (Native && !MapNative())
         return FALSE;
     if (Native)
+    {
+        FindBoolIfs();
         FindCountedLoops();
+    }
     MapRegisters();
 
     StaticFlow = Native && (Pixel ? Target.LegacyMajor < 3 : Target.LegacyMajor < 2 || (Target.LegacyMajor == 2 && Target.LegacyVariant == '0'));
