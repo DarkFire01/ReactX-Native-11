@@ -954,6 +954,8 @@ HcParser::ParseSemanticsAndRegisters(
                 return;
             }
 
+            HC_LOCATION Arguments = Peek().Location;
+
             Name = Peek().Text;
             Advance();
 
@@ -990,9 +992,18 @@ HcParser::ParseSemanticsAndRegisters(
 
             if (AcceptPunct(","))
             {
-                if (Peek().Kind == HcTokenIdentifier && Binding != nullptr && Peek().Text.compare(0, 5, "space") == 0)
+                BOOL Space = Peek().Kind == HcTokenIdentifier && Peek().Text.compare(0, 5, "space") == 0;
+
+                if (Space && Binding != nullptr)
                     Binding->Space = (UINT)strtoul(Peek().Text.c_str() + 5, nullptr, 10);
                 Advance();
+                if (Space && !SpaceReported && (Program.Options.Major != 5 || Program.Options.Minor < 1) && Program.Options.Stage != 'e')
+                {
+                    HC_LOCATION Span = SpanFrom(Arguments);
+
+                    Diag.Error(&Span, 3721, "space is only supported for shader targets 5.1 and higher");
+                    SpaceReported = TRUE;
+                }
             }
 
             if (!ExpectPunct(")"))
@@ -1288,8 +1299,13 @@ HcParser::ParseDeclarators(
             HcFxParseStateBlocks(*this, Variable);
         }
 
-        /* Shader model 5.1 resource arrays may leave their size open; other unsized arrays need an initializer */
-        if (Variable->Type->Shape == HcShapeArray && Variable->Type->Count == 0 && Variable->Init == nullptr && Program.Options.Stage != 'e')
+        /*
+         * Shader model 5.1 resource arrays may leave their size open; other unsized arrays need an initializer
+         * and stay unsized after the error, so their indices are not checked again.
+         */
+        BOOL Open = Variable->Type->Shape == HcShapeArray && Variable->Type->Count == 0 && Variable->Init == nullptr &&
+                    Program.Options.Stage != 'e';
+        if (Open)
         {
             const HC_TYPE* Leaf = Variable->Type;
 
@@ -1300,13 +1316,11 @@ HcParser::ParseDeclarators(
                 HC_LOCATION Span = SpanFrom(NameLocation);
 
                 Diag.Error(&Span, 3074, "'%s': implicit array missing initial value", Variable->Name.c_str());
-                Variable->Type = Program.Array(Variable->Type->Element, 1);
             }
         }
 
         /* Unsized arrays take the initializer length */
-        if (Variable->Type->Shape == HcShapeArray && Variable->Type->Count == 0 &&
-            (Variable->Init != nullptr || Program.Options.Stage == 'e' || Kind != HcVarGlobal))
+        if (Variable->Type->Shape == HcShapeArray && Variable->Type->Count == 0 && !Open)
         {
             UINT Elements = 1;
 
