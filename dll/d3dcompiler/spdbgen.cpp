@@ -1410,6 +1410,33 @@ HcPdbBuilder::BuildSymbols(VOID)
     Symbols.String(ProfileName());
     Symbols.String("hlslEntry");
     Symbols.String(Entry->Name);
+
+    /* Macros from the API, by name, spelled like command line options with the blanks squeezed out */
+    {
+        std::string Defines;
+
+        for (const auto& Macro : Pp.GetMacros())
+        {
+            std::string Value;
+
+            if (!Macro.second.FromApi)
+                continue;
+            for (const HC_PP_TOKEN& Token : Macro.second.Body)
+            {
+                if (Token.Text != nullptr)
+                    Value.append(Token.Text, Token.Length);
+            }
+            Defines += " /D" + Macro.first;
+            if (!Value.empty())
+                Defines += "=" + Value;
+        }
+
+        if (!Defines.empty())
+        {
+            Symbols.String("hlslDefines");
+            Symbols.String(Defines);
+        }
+    }
     Symbols.Byte(0);
     Symbols.PadTo4(FALSE);
     Symbols.PutUshort(Start, Symbols.Size() - Start - 2);
