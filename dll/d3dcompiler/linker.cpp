@@ -664,7 +664,7 @@ HcLinkPackReturnTypes(
 }
 
 VOID
-HcFunctionLinker::EmitComputeViews(
+HcFunctionLinker::EmitViews(
     _Inout_ std::vector<UINT>* Code)
 {
     for (UINT Slot = 0; Slot < ResourceViews.size(); Slot++)
@@ -751,9 +751,8 @@ HcLinkIsViewDeclaration(
 }
 
 /* Rewrites a buffer load from a resource rebound as a UAV into a typed UAV load */
-static HRESULT
-HcLinkRewriteLoad(
-    _Inout_ HcFunctionLinker* Linker,
+HRESULT
+HcFunctionLinker::RewriteLoad(
     _In_ const std::vector<UINT>& Instruction,
     _In_ const HC_LINK_INSTRUCTION& Parsed,
     _Inout_ std::vector<UINT>* Code)
@@ -772,7 +771,7 @@ HcLinkRewriteLoad(
         if (Parsed.ExtendedCount > 1 && (Extended[1] & 0x3F) == D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS &&
             (Extended[1] & 0x001FFE00) != 0)
         {
-            return Linker->Error(HC_LINK_E_RESOURCE, HC_LINKER "Link: failed to remap SRV to UAV (slot=%u)",
+            return Error(HC_LINK_E_RESOURCE, HC_LINKER "Link: failed to remap SRV to UAV (slot=%u)",
                                  Instruction[Parsed.Operand[ResourceOperand].IndexPosition[0]]);
         }
         NewExtended = 2;
@@ -781,7 +780,7 @@ HcLinkRewriteLoad(
     Code->push_back((Instruction[0] & 0x00FFF800) | Opcode | (NewExtended ? 0x80000000 : 0));
     if (NewExtended != 0)
     {
-        const HC_LINK_VIEW& View = Linker->UavViews[Instruction[Parsed.Operand[ResourceOperand].IndexPosition[0]]];
+        const HC_LINK_VIEW& View = UavViews[Instruction[Parsed.Operand[ResourceOperand].IndexPosition[0]]];
 
         Code->push_back(0x80000000 | D3D11_SB_EXTENDED_OPCODE_RESOURCE_DIM | (View.Dimension << 6));
         Code->push_back(D3D11_SB_EXTENDED_OPCODE_RESOURCE_RETURN_TYPE | (HcLinkPackReturnTypes(View.ReturnType) << 6));
@@ -852,7 +851,7 @@ HcFunctionLinker::RemapComputeCode(
         if (HcLinkIsViewDeclaration(Parsed.Opcode))
         {
             if (!ViewsEmitted)
-                EmitComputeViews(&Code);
+                EmitViews(&Code);
             ViewsEmitted = TRUE;
             continue;
         }
@@ -898,7 +897,7 @@ HcFunctionLinker::RemapComputeCode(
 
         if (Rebound && (Parsed.Opcode == D3D10_SB_OPCODE_LD || Parsed.Opcode == D3DWDDM1_3_SB_OPCODE_LD_FEEDBACK))
         {
-            hr = HcLinkRewriteLoad(this, Instruction, Parsed, &Code);
+            hr = RewriteLoad(Instruction, Parsed, &Code);
             if (FAILED(hr))
                 return hr;
             continue;
@@ -1036,7 +1035,7 @@ HcFunctionLinker::Link(
         UavViews.assign(Profile->UavSlots, HC_LINK_VIEW());
 
         if (Entry->Kind == HcInstanceGraph)
-            hr = E_NOTIMPL;
+            hr = HcLinkGraph(this, &Writer);
         else
             hr = RemapComputeShader(&Writer);
 

@@ -10,6 +10,8 @@
 #include "module.hpp"
 #include "sm4code.hpp"
 
+#include <memory>
+
 /* Linker error numbers, reported as "error X<number>" */
 #define HC_LINK_E_ARGUMENT 9200
 #define HC_LINK_E_MISSING_FUNCTION 9201
@@ -135,6 +137,9 @@ public:
     STDMETHODIMP AddClipPlaneFromCBuffer(_In_ UINT BufferSlot, _In_ UINT BufferEntry) override;
 
     HRESULT Error(_In_ UINT Number, _In_z_ _Printf_format_string_ PCSTR Format, ...);
+    VOID EmitViews(_Inout_ std::vector<UINT>* Code);
+    HRESULT RewriteLoad(_In_ const std::vector<UINT>& Instruction, _In_ const struct HC_LINK_INSTRUCTION& Parsed,
+                        _Inout_ std::vector<UINT>* Code);
 
     const HC_LINK_TARGET* Target = nullptr;
     const HC_LINK_PROFILE* Profile = nullptr;
@@ -152,12 +157,103 @@ private:
     HRESULT RemapComputeShader(_Inout_ HcContainerWriter* Writer);
     HRESULT RemapComputeCode(_Inout_ HcContainerWriter* Writer, _In_reads_bytes_(Size) const BYTE* Chunk, _In_ UINT Size);
     HRESULT RecordComputeView(_In_ const UINT* Tokens, _In_ UINT Length);
-    VOID EmitComputeViews(_Inout_ std::vector<UINT>* Code);
 
     LONG RefCount = 1;
     CRITICAL_SECTION Lock;
     std::string Messages;
 };
+
+/* How the linker treats each operand of an opcode */
+struct HC_LINK_OPERAND_RULE
+{
+    /* Which source components are read: 0 dest mask, 1 resource coordinates, 2 fixed, 3 twice, 4 half, else all */
+    UCHAR Read;
+    UCHAR Count;
+    /* 1 wide (64 bit), 2 not a destination, 4 or 0x20 keep the swizzle, 8 resource */
+    UCHAR Flags;
+};
+
+struct HC_LINK_OPCODE_RULE
+{
+    /* 1 declaration, 0x10 marks temps, 0x20 writes whole registers, 0x40 reads coordinates plus w */
+    UCHAR Flags;
+    UCHAR Destinations;
+    UCHAR Resource;
+    UCHAR OperandCount;
+    HC_LINK_OPERAND_RULE Operand[HC_SM4_MAX_OPERANDS];
+};
+
+const HC_LINK_OPCODE_RULE*
+HcLinkGetRule(
+    _In_ UINT Opcode);
+
+/* Components a resource coordinate of the given dimension uses */
+UINT
+HcLinkCoordinateMask(
+    _In_ UINT Dimension);
+
+/* Mask with the low Count components set */
+UINT
+HcLinkLowMask(
+    _In_ UINT Count);
+
+struct HC_LINK_OPND;
+
+/* One operand index; a relative part is a nested operand */
+struct HC_LINK_INDEX
+{
+    UINT Representation = D3D10_SB_OPERAND_INDEX_IMMEDIATE32;
+    UINT64 Value = 0;
+    std::shared_ptr<HC_LINK_OPND> Relative;
+};
+
+/* Decoded operand that can be written back token for token */
+struct HC_LINK_OPND
+{
+    UINT Type = 0;
+    UINT Components = D3D10_SB_OPERAND_4_COMPONENT;
+    UINT Selection = D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE;
+    UINT Mask = 0;
+    UCHAR Swizzle[4] = {};
+    UINT Select = 0;
+    BOOL Extended = FALSE;
+    UINT ExtendedToken = 0;
+    UINT IndexCount = 0;
+    HC_LINK_INDEX Index[3];
+    UINT ImmediateCount = 0;
+    UINT Immediate[8] = {};
+
+    UINT GetMinPrecision(VOID) const { return Extended ? (ExtendedToken >> 14) & 7 : 0; }
+    VOID SetMinPrecision(_In_ UINT Precision);
+};
+
+/* Decoded executable instruction */
+struct HC_LINK_SM4
+{
+    UINT Opcode = 0;
+    /* Opcode token bits 11 to 23 */
+    UINT Controls = 0;
+    std::vector<UINT> Extended;
+    /* Dwords between the opcode and the operands, such as an interface call's table index */
+    std::vector<UINT> Prefix;
+    std::vector<HC_LINK_OPND> Operands;
+};
+
+HRESULT
+HcLinkDecode(
+    _In_reads_(Length) const UINT* Tokens,
+    _In_ UINT Length,
+    _Out_ HC_LINK_SM4* Instruction);
+
+VOID
+HcLinkEncode(
+    _In_ const HC_LINK_SM4& Instruction,
+    _Inout_ std::vector<UINT>* Code);
+
+VOID
+HcLinkEncodeOperand(
+    _In_ const HC_LINK_OPND& Operand,
+    _Inout_ std::vector<UINT>* Code);
 
 /* Token level view of one shader model 4 or 5 instruction */
 struct HC_LINK_OPERAND
@@ -191,3 +287,9 @@ HcLinkParseInstruction(
 BOOL
 HcLinkIsDeclaration(
     _In_ UINT Opcode);
+
+/* Links the function linking graph entry of Linker */
+HRESULT
+HcLinkGraph(
+    _Inout_ HcFunctionLinker* Linker,
+    _Inout_ HcContainerWriter* Writer);
