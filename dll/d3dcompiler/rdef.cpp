@@ -15,6 +15,9 @@
 #define HC_RDEF_SM4_HEADER 28
 #define HC_RDEF_SM5_HEADER 60
 
+/* Deeper type nesting than this only comes from offsets that loop back on themselves */
+#define HC_RDEF_MAX_NESTING 256
+
 /* Record strides and the chunk all RDEF offsets are relative to */
 struct HC_RDEF_VIEW
 {
@@ -94,6 +97,7 @@ HcReadType(
     _In_ HcShaderReflection* Reflection,
     _In_ const HC_RDEF_VIEW* View,
     _In_ UINT Offset,
+    _In_ UINT Nesting,
     _Outptr_ HcReflectionType** Result);
 
 static HRESULT
@@ -101,6 +105,7 @@ HcReadMembers(
     _In_ HcShaderReflection* Reflection,
     _In_ const HC_RDEF_VIEW* View,
     _In_ UINT ListOffset,
+    _In_ UINT Nesting,
     _Inout_ HcReflectionType* Type)
 {
     HcReflectionType* Member;
@@ -121,7 +126,7 @@ HcReadMembers(
         if (FAILED(hr))
             return hr;
 
-        hr = HcReadType(Reflection, View, Fields[1], &Member);
+        hr = HcReadType(Reflection, View, Fields[1], Nesting, &Member);
         if (FAILED(hr))
             return hr;
 
@@ -138,6 +143,7 @@ HcReadType(
     _In_ HcShaderReflection* Reflection,
     _In_ const HC_RDEF_VIEW* View,
     _In_ UINT Offset,
+    _In_ UINT Nesting,
     _Outptr_ HcReflectionType** Result)
 {
     HcReflectionType* Type;
@@ -147,6 +153,8 @@ HcReadType(
     UINT Target;
     HRESULT hr;
 
+    if (Nesting >= HC_RDEF_MAX_NESTING)
+        return E_FAIL;
     if (!HcRecordFits(View, Offset, View->TypeStride) || !HcFetch(View->Chunk + Offset, View->Limit, 3, Shape))
         return E_FAIL;
 
@@ -169,7 +177,7 @@ HcReadType(
         if (!HcFetch(View->Chunk + Offset, View->Limit, 4, Shape))
             return E_FAIL;
 
-        hr = HcReadMembers(Reflection, View, Shape[3], Type);
+        hr = HcReadMembers(Reflection, View, Shape[3], Nesting + 1, Type);
         if (FAILED(hr))
             return hr;
     }
@@ -183,7 +191,7 @@ HcReadType(
 
     if (Extra[0] != 0)
     {
-        hr = HcReadType(Reflection, View, Extra[0], &Linked);
+        hr = HcReadType(Reflection, View, Extra[0], Nesting + 1, &Linked);
         if (FAILED(hr))
             return hr;
 
@@ -192,7 +200,7 @@ HcReadType(
 
     if (Extra[1] != 0)
     {
-        hr = HcReadType(Reflection, View, Extra[1], &Linked);
+        hr = HcReadType(Reflection, View, Extra[1], Nesting + 1, &Linked);
         if (FAILED(hr))
             return hr;
 
@@ -204,7 +212,7 @@ HcReadType(
         if (!HcFetch(View->Chunk + (UINT)(Extra[3] + Index * sizeof(UINT)), View->Limit, 1, &Target))
             return E_FAIL;
 
-        hr = HcReadType(Reflection, View, Target, &Linked);
+        hr = HcReadType(Reflection, View, Target, Nesting + 1, &Linked);
         if (FAILED(hr))
             return hr;
 
@@ -276,7 +284,7 @@ HcReadVariable(
         Variable->Desc.StartSampler = MAXUINT;
     }
 
-    return HcReadType(Reflection, View, Fields[4], &Variable->Type);
+    return HcReadType(Reflection, View, Fields[4], 0, &Variable->Type);
 }
 
 static HRESULT
@@ -287,6 +295,7 @@ HcReadBuffer(
 {
     HcReflectionBuffer* Buffer;
     UINT Fields[6];
+    UINT64 Last;
     HRESULT hr;
 
     if (!HcRecordFits(View, Offset, View->BufferStride) || !HcFetch(View->Chunk + Offset, View->Limit, 6, Fields))
@@ -306,6 +315,11 @@ HcReadBuffer(
     Buffer->Desc.Variables = Fields[1];
     Buffer->Desc.Size = Fields[3];
     Buffer->Desc.uFlags = Fields[4] & D3D_CBF_USERPACKED;
+
+    /* A variable list running past the container fails up front rather than record by record */
+    Last = Fields[2] + (UINT64)View->VariableStride * (Fields[1] - 1);
+    if (Fields[1] != 0 && !HcRecordFits(View, Last, View->VariableStride))
+        return E_FAIL;
 
     for (UINT Index = 0; Index < Fields[1]; Index++)
     {
