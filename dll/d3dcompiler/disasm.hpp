@@ -1,0 +1,176 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Shared declarations for the shader disassembler
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#pragma once
+
+#include "sm4code.hpp"
+
+#include <stdarg.h>
+
+enum HC_TEXT_COLOR
+{
+    HcColorComment,
+    HcColorKeyword,
+    HcColorCode,
+    HcColorLiteral,
+};
+
+/* Growing text buffer with the column and color handling the listings need */
+class HcDisasmText
+{
+public:
+    VOID Printf(_In_z_ _Printf_format_string_ const char* Format, ...);
+    VOID Append(_In_z_ const char* Text);
+    VOID Align(_In_ UINT Column);
+    VOID SetColor(_In_ HC_TEXT_COLOR Color);
+    VOID UnsetColor(VOID);
+
+    const std::string& GetText(VOID) const { return Text; }
+
+    BOOL Html = FALSE;
+    BOOL Numbering = FALSE;
+    BOOL Cycles = FALSE;
+    BOOL Offsets = FALSE;
+    BOOL NoDebugInfo = FALSE;
+    BOOL InstructionOnly = FALSE;
+    BOOL DefaultValues = FALSE;
+    BOOL HexLiterals = FALSE;
+    /* Shader model 5.1 spells resource registers in upper case */
+    BOOL RangeRegisters = FALSE;
+
+private:
+    std::string Text;
+};
+
+/* A type from the resource definition chunk */
+struct HC_RDEF_TYPE
+{
+    UINT Class;
+    UINT Type;
+    UINT Rows;
+    UINT Columns;
+    UINT Elements;
+    UINT MemberCount;
+    UINT Offset;
+    const char* Name;
+    std::vector<const char*> MemberNames;
+    std::vector<HC_RDEF_TYPE> Members;
+};
+
+struct HC_RDEF_VARIABLE
+{
+    const char* Name;
+    UINT StartOffset;
+    UINT Size;
+    UINT Flags;
+    const BYTE* DefaultValue;
+    UINT StartTexture;
+    UINT TextureSize;
+    UINT StartSampler;
+    UINT SamplerSize;
+    HC_RDEF_TYPE Type;
+};
+
+struct HC_RDEF_BUFFER
+{
+    const char* Name;
+    UINT Type;
+    UINT VariableCount;
+    UINT Size;
+    UINT Flags;
+    std::vector<HC_RDEF_VARIABLE> Variables;
+};
+
+struct HC_RDEF_BINDING
+{
+    const char* Name;
+    UINT Type;
+    UINT BindPoint;
+    UINT BindCount;
+    UINT Flags;
+    UINT ReturnType;
+    UINT Dimension;
+    UINT NumSamples;
+    UINT Space;
+    UINT Id;
+};
+
+struct HC_SIGNATURE_ELEMENT
+{
+    const char* Name;
+    UINT SemanticIndex;
+    UINT Register;
+    UINT SystemValue;
+    UINT ComponentType;
+    UINT Mask;
+    UINT ReadWrite;
+    UINT Stream;
+    UINT MinPrecision;
+};
+
+/* What the listing header needs to know about a shader */
+struct HC_SHADER_SUMMARY
+{
+    UINT Version;
+    const char* Creator;
+    UINT64 RequiresFlags;
+    std::vector<HC_RDEF_BUFFER> Buffers;
+    std::vector<HC_RDEF_BINDING> Bindings;
+    std::vector<HC_SIGNATURE_ELEMENT> Inputs;
+    std::vector<HC_SIGNATURE_ELEMENT> Outputs;
+    std::vector<HC_SIGNATURE_ELEMENT> PatchConstants;
+    UINT InstructionCount;
+    UINT ControlPoints;
+    UINT OutputPrimitive;
+    UINT Partitioning;
+    UINT Domain;
+    BOOL SampleFrequency;
+};
+
+/* Mirrors the checks D3DReflect makes; fails when the reflection data is unusable */
+HRESULT
+HcSummarizeShader(
+    _In_ const HcContainer& Container,
+    _Out_ HC_SHADER_SUMMARY* Summary);
+
+/* Per call state of a disassembly */
+struct HC_DISASM_JOB
+{
+    HcContainer Container;
+    BOOL IsContainer;
+    BOOL DebugHash;
+    const char* Comments;
+    SIZE_T StartOffset;
+    SIZE_T InstructionLimit;
+    UINT StartPosition;
+    UINT FinishPosition;
+    const BYTE* Code;
+    UINT CodeSize;
+    BOOL Sm51;
+    BOOL HaveSummary;
+    HC_SHADER_SUMMARY Summary;
+    UINT Indent;
+};
+
+HRESULT
+HcDisassembleSm4(
+    _Inout_ HcDisasmText* Out,
+    _Inout_ HC_DISASM_JOB* Job);
+
+HRESULT
+HcDisassembleSm2(
+    _Inout_ HcDisasmText* Out,
+    _In_opt_z_ const char* Comments,
+    _In_ BOOL Standalone,
+    _In_reads_(Count) const UINT* Tokens,
+    _In_ UINT Count);
+
+VOID
+HcPrintLegacyMapping(
+    _Inout_ HcDisasmText* Out,
+    _In_reads_bytes_(Size) const BYTE* Chunk,
+    _In_ UINT Size);

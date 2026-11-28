@@ -136,35 +136,6 @@ D3DReflectLibrary(
 extern "C"
 HRESULT
 WINAPI
-D3DDisassemble(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_ UINT Flags,
-    _In_opt_ LPCSTR szComments,
-    _Out_ ID3DBlob** ppDisassembly)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
-D3DDisassembleRegion(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_ UINT Flags,
-    _In_opt_ LPCSTR szComments,
-    _In_ SIZE_T StartByteOffset,
-    _In_ SIZE_T NumInsts,
-    _Out_opt_ SIZE_T* pFinishByteOffset,
-    _Out_ ID3DBlob** ppDisassembly)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DDisassemble10Effect(
     _In_ ID3D10Effect* pEffect,
     _In_ UINT Flags,
@@ -184,21 +155,6 @@ D3DDisassemble11Trace(
     _In_ UINT NumSteps,
     _In_ UINT Flags,
     _Out_ ID3DBlob** ppDisassembly)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
-D3DGetTraceInstructionOffsets(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_ UINT Flags,
-    _In_ SIZE_T StartInstIndex,
-    _In_ SIZE_T NumInsts,
-    _Out_opt_ SIZE_T* pOffsets,
-    _Out_opt_ SIZE_T* pTotalInsts)
 {
     return E_NOTIMPL;
 }
