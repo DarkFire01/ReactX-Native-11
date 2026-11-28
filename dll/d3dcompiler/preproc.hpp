@@ -17,7 +17,6 @@
 
 /* Lexer modes */
 #define HC_LEX_HLSL 0x01
-#define HC_LEX_ASSEMBLY 0x02
 #define HC_LEX_DIRECTIVE 0x04
 #define HC_LEX_ANGLE_STRING 0x08
 #define HC_LEX_MACRO_BODY 0x10
@@ -92,7 +91,7 @@ public:
     UINT TokenColumn = 0;
 
 private:
-    BOOL SkipBlank(_In_ HcPreprocessor& Owner, _In_ UINT Flags);
+    BOOL SkipBlank(_In_ HcPreprocessor& Owner);
     UINT ScanNumber(_In_ HcPreprocessor& Owner, _In_ UINT Flags, _Inout_ HC_PP_TOKEN& Token);
     UINT ScanFloat(_In_ const CHAR* Start, _Out_ double* Value);
     UINT ScanCharacter(_In_ HcPreprocessor& Owner, _In_ UINT Flags, _In_ const CHAR* Start, _Out_ UINT* Value);

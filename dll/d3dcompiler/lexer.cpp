@@ -156,12 +156,9 @@ HcLexer::SkipLine(VOID)
 /* Skips blanks, comments and line splices; TRUE when a line break went by */
 BOOL
 HcLexer::SkipBlank(
-    _In_ HcPreprocessor& Owner,
-    _In_ UINT Flags)
+    _In_ HcPreprocessor& Owner)
 {
     BOOL SawLineBreak = FALSE;
-
-    UNREFERENCED_PARAMETER(Flags);
 
     while (Cursor < Limit)
     {
@@ -811,7 +808,7 @@ HcLexer::Next(
         Token.Column = TokenColumn;
         Token.EndColumn = TokenColumn;
 
-        if (Pass == 0 && SkipBlank(Owner, Flags))
+        if (Pass == 0 && SkipBlank(Owner))
         {
             Token.Kind = HcPpNewLine;
             Token.Text = Cursor;

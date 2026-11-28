@@ -15,7 +15,6 @@
 #define HC_ERROR_MACRO_EOF 1515
 #define HC_ERROR_MACRO_ARGUMENTS 1516
 #define HC_ERROR_MALFORMED_FULL_PATH 1521
-#define HC_ERROR_SYNTAX 1500
 #define HC_WARNING_REDEFINITION 1519
 
 #define HC_FULL_PATH_DIRECTIVE "#hlsl_full_path"
@@ -766,11 +765,12 @@ HcPreprocessor::ExpandMacro(
     _In_ const HC_PP_TOKEN& NameToken,
     _In_ const HC_PP_MACRO& Found)
 {
-    /* Arguments may run directives that change the table, so work on a copy */
+    /* The name may be the scratch token argument reading reuses and arguments may change the table */
+    HC_PP_TOKEN Call = NameToken;
     HC_PP_MACRO Macro = Found;
     std::vector<std::vector<HC_PP_TOKEN>> Arguments;
     std::vector<HC_PP_TOKEN> Output;
-    HC_PP_TOKEN Spot = NameToken;
+    HC_PP_TOKEN Spot = Call;
     HC_PP_TOKEN Hash;
     BOOL Stringize = FALSE;
     BOOL Charize = FALSE;
@@ -780,7 +780,7 @@ HcPreprocessor::ExpandMacro(
     {
         for (HC_PP_TOKEN Token : Macro.Body)
         {
-            HcMoveTo(Token, NameToken);
+            HcMoveTo(Token, Call);
             Output.push_back(Token);
         }
 
@@ -788,7 +788,7 @@ HcPreprocessor::ExpandMacro(
         return TRUE;
     }
 
-    if (!CollectArguments(NameToken, Spot, Arguments))
+    if (!CollectArguments(Call, Spot, Arguments))
         return FALSE;
 
     Short = Arguments.size() != Macro.Params.size();
@@ -799,7 +799,7 @@ HcPreprocessor::ExpandMacro(
     }
     if (Short)
     {
-        ErrorAt(NameToken, HC_ERROR_MACRO_ARGUMENTS, "not enough actual parameters for macro '%s'", NameToken.Name->c_str());
+        ErrorAt(Call, HC_ERROR_MACRO_ARGUMENTS, "not enough actual parameters for macro '%s'", Call.Name->c_str());
         return FALSE;
     }
 
@@ -1147,8 +1147,6 @@ HcPreprocessToTokens(
     hr = Preprocessor.Initialize(Input);
     if (FAILED(hr))
         return hr;
-    if (Diag.GetErrorCount() != 0)
-        return HC_E_COMPILE_FAILED;
 
     for (;;)
     {
