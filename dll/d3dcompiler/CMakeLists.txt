@@ -5,6 +5,7 @@ nt_add_usermode_dll(d3dcompiler_47
         checksum.cpp
         container.cpp
         parts.cpp
+        sm4decode.cpp
         stubs.cpp)
 
 target_link_libraries(d3dcompiler_47 PRIVATE dxguid uuid)
