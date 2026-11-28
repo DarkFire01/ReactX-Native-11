@@ -378,6 +378,7 @@ private:
     VOID EmitPositionOffset(_In_ const HC_LINK_REG& Source);
     VOID EmitLegacyInstruction(_In_ UINT Token, _In_reads_(Count) const UINT* Operands, _In_ UINT Count);
     VOID CheckLegacyRead(_In_ UINT Source, _In_ UINT Lanes);
+    VOID ValidateLegacy(_In_ UINT Token, _In_reads_(Count) const UINT* Operands, _In_ UINT Count);
     UINT LegacyReadLanes(_In_ UINT Token, _In_reads_(Index + 1) const UINT* Operands, _In_ UINT Index);
 
     HcFunctionLinker* Linker;
@@ -417,4 +418,6 @@ private:
     std::vector<UINT> LegacyCode;
     /* Temp components the level 9 code has written so far */
     std::vector<UCHAR> LegacyWritten;
+    /* Dependent texture read order of what each ps_2_0 temp holds */
+    std::vector<UCHAR> LegacyLevels;
 };

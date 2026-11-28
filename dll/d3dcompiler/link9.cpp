@@ -1054,12 +1054,102 @@ HcLegacyWritesFirst(
     return Opcode < D3DSIO_PHASE;
 }
 
+/* Checks the rules of the pixel shader validator that linked code can break, in the order it reports them */
+VOID
+HcGraphLinker::ValidateLegacy(
+    _In_ UINT Token,
+    _In_reads_(Count) const UINT* Operands,
+    _In_ UINT Count)
+{
+    UINT Opcode = Token & D3DSI_OPCODE_MASK;
+    UINT First = HcLegacyWritesFirst(Opcode) ? 1 : 0;
+    UINT Mask = Count != 0 ? (Operands[0] & D3DSP_WRITEMASK_ALL) >> HC_LEGACY_SWIZZLE_SHIFT : 0;
+
+    if (Profile->ProgramType != D3D10_SB_PIXEL_SHADER || Opcode == D3DSIO_DCL || Opcode == D3DSIO_DEF || Opcode == D3DSIO_DEFB ||
+        Opcode == D3DSIO_DEFI || Opcode == HC_LEGACY_OPCODE_COMMENT || Opcode == HC_LEGACY_OPCODE_END)
+    {
+        return;
+    }
+
+    if (Profile->Minor == 0)
+    {
+        for (UINT Operand = First; Operand < Count; Operand++)
+            CheckLegacyRead(Operands[Operand], LegacyReadLanes(Token, Operands, Operand));
+    }
+
+    if (First != 0 && Count != 0 && HcLegacyRegisterType(Operands[0]) == D3DSPR_COLOROUT)
+    {
+        for (UINT Operand = 1; Operand < Count; Operand++)
+        {
+            if (((Operands[Operand] & D3DVS_SWIZZLE_MASK) >> HC_LEGACY_SWIZZLE_SHIFT) != HC_LEGACY_IDENTITY_SWIZZLE)
+                Fail(HC_LINK_E_LEGACY_INVALID, HC_LINKER "validation error:  Source parameter for instruction writing to oCn cannot use swizzles.");
+        }
+        if (Mask != 0xF)
+        {
+            Fail(HC_LINK_E_LEGACY_INVALID,
+                 HC_LINKER "validation error:  Write to oCn register must use full writemask (equivalent to not specifying writemask at all).");
+        }
+    }
+
+    /*
+     * ps_2_0 texture reads may be dependent to the third order. A read is dependent when its
+     * coordinate is a temp or it overwrites a temp, one order past what those temps hold.
+     */
+    if (Profile->Minor != 0 || Count == 0 || (First == 0 && Opcode != D3DSIO_TEXKILL))
+        return;
+
+    if (Opcode == D3DSIO_TEX || Opcode == D3DSIO_TEXKILL)
+    {
+        UINT Coordinate = Opcode == D3DSIO_TEX ? Operands[1] : Operands[0];
+        BOOL Dependent = FALSE;
+        UCHAR Order = 0;
+
+        if (HcLegacyRegisterType(Coordinate) == D3DSPR_TEMP && (Coordinate & HC_LEGACY_INDEX_MASK) < LegacyLevels.size())
+        {
+            Dependent = TRUE;
+            Order = LegacyLevels[Coordinate & HC_LEGACY_INDEX_MASK];
+        }
+        if (Opcode == D3DSIO_TEX && HcLegacyRegisterType(Operands[0]) == D3DSPR_TEMP &&
+            (Operands[0] & HC_LEGACY_INDEX_MASK) < LegacyLevels.size() && LegacyWritten[Operands[0] & HC_LEGACY_INDEX_MASK] != 0)
+        {
+            Dependent = TRUE;
+            Order = std::max(Order, LegacyLevels[Operands[0] & HC_LEGACY_INDEX_MASK]);
+        }
+        if (Dependent)
+            Order++;
+
+        if (Order > 3)
+        {
+            Fail(HC_LINK_E_LEGACY_INVALID, HC_LINKER "validation error:  Shader uses texture addressing operations in a dependency chain "
+                                                     "that is too complex for the target shader model (ps_2_0) to handle.  ");
+        }
+        if (Opcode == D3DSIO_TEX && HcLegacyRegisterType(Operands[0]) == D3DSPR_TEMP && (Operands[0] & HC_LEGACY_INDEX_MASK) < LegacyLevels.size())
+            LegacyLevels[Operands[0] & HC_LEGACY_INDEX_MASK] = Order;
+        return;
+    }
+
+    if (HcLegacyRegisterType(Operands[0]) == D3DSPR_TEMP && (Operands[0] & HC_LEGACY_INDEX_MASK) < LegacyLevels.size())
+    {
+        UINT Register = Operands[0] & HC_LEGACY_INDEX_MASK;
+        UCHAR Order = LegacyLevels[Register];
+
+        /* The order a temp holds only grows, even when it is overwritten whole */
+        for (UINT Operand = 1; Operand < Count; Operand++)
+        {
+            if (HcLegacyRegisterType(Operands[Operand]) == D3DSPR_TEMP && (Operands[Operand] & HC_LEGACY_INDEX_MASK) < LegacyLevels.size())
+                Order = std::max(Order, LegacyLevels[Operands[Operand] & HC_LEGACY_INDEX_MASK]);
+        }
+        LegacyLevels[Register] = Order;
+    }
+}
+
 VOID
 HcGraphLinker::EmitLegacyInstruction(
     _In_ UINT Token,
     _In_reads_(Count) const UINT* Operands,
     _In_ UINT Count)
 {
+    ValidateLegacy(Token, Operands, Count);
     LegacyCode.push_back(Token);
     LegacyCode.insert(LegacyCode.end(), Operands, Operands + Count);
 
@@ -1070,7 +1160,7 @@ HcGraphLinker::EmitLegacyInstruction(
     }
 }
 
-/* The ps_2_0 validator refuses copies that read temp components nothing wrote; later models do not track this */
+/* Reports a read of temp components nothing wrote, which the ps_2_0 validator refuses */
 VOID
 HcGraphLinker::CheckLegacyRead(
     _In_ UINT Source,
@@ -1082,8 +1172,6 @@ HcGraphLinker::CheckLegacyRead(
     UINT Count = 0;
     std::string Detail;
 
-    if (Profile->ProgramType != D3D10_SB_PIXEL_SHADER || Profile->Minor != 0)
-        return;
     if (HcLegacyRegisterType(Source) != D3DSPR_TEMP || Register >= LegacyWritten.size())
         return;
 
@@ -1194,7 +1282,6 @@ HcGraphLinker::EmitLegacyMov(
     {
         Operands[0] = HcLegacyDestination(Destination.Index, DestinationType, Mask & 0xFF);
         Operands[1] = HcLegacySource(Source.Index, SourceType, HcLegacySwizzleByte(Read));
-        CheckLegacyRead(Operands[1], (Operands[0] & D3DSP_WRITEMASK_ALL) >> HC_LEGACY_SWIZZLE_SHIFT);
         EmitLegacyInstruction(Token, Operands, 2);
         return;
     }
@@ -1321,8 +1408,7 @@ HcGraphLinker::EmitLegacyMov(
         {
             Operands[0] = HcLegacyDestination(Destination.Index, DestinationType, Masks[Piece]);
             Operands[1] = HcLegacySource(Source.Index, SourceType, HcLegacySwizzleByte(HcPs20Swizzles[Choices[Piece]]));
-            CheckLegacyRead(Operands[1], (Operands[0] & D3DSP_WRITEMASK_ALL) >> HC_LEGACY_SWIZZLE_SHIFT);
-            EmitLegacyInstruction(Token, Operands, 2);
+                EmitLegacyInstruction(Token, Operands, 2);
         }
     }
 }
@@ -1339,13 +1425,10 @@ HcGraphLinker::EmitPositionOffset(
     Operands[1] = HcLegacySource(Source.Index, Type, 0xFF);
     Operands[2] = HcLegacySource(0, D3DSPR_CONST, HC_LEGACY_IDENTITY_SWIZZLE);
     Operands[3] = HcLegacySource(Source.Index, Type, HC_LEGACY_IDENTITY_SWIZZLE);
-    CheckLegacyRead(Operands[1], 0x3);
-    CheckLegacyRead(Operands[3], 0x3);
     EmitLegacyInstruction(D3DSIO_MAD | (4 << D3DSI_INSTLENGTH_SHIFT), Operands, 4);
 
     Operands[0] = HcLegacyDestination(0, D3DSPR_RASTOUT, 0xC);
     Operands[1] = HcLegacySource(Source.Index, Type, HC_LEGACY_IDENTITY_SWIZZLE);
-    CheckLegacyRead(Operands[1], 0xC);
     EmitLegacyInstruction(D3DSIO_MOV | (2 << D3DSI_INSTLENGTH_SHIFT), Operands, 2);
 }
 
@@ -1531,8 +1614,6 @@ HcGraphLinker::EmitLegacyFunction(
                 return hr;
         }
 
-        for (UINT Operand = HcLegacyWritesFirst(Cursor.Opcode) ? 1 : 0; Operand < Count; Operand++)
-            CheckLegacyRead(Cursor.Operands[Operand], LegacyReadLanes(Cursor.Token, Cursor.Operands, Operand));
         EmitLegacyInstruction(Cursor.Token, Cursor.Operands, Count);
     }
 
@@ -1691,6 +1772,7 @@ HcGraphLinker::EmitLegacyCode(VOID)
 
     LegacyCode.clear();
     LegacyWritten.assign(Profile->TempRegisters, 0);
+    LegacyLevels.assign(Profile->TempRegisters, 0);
     LegacyCode.push_back((Pixel ? 0xFFFF0000 : 0xFFFE0000) | (Profile->Major << 8) | Profile->Minor);
 
     hr = EmitLegacyDefinitions();
