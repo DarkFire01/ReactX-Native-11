@@ -35,6 +35,11 @@ enum HC_VKIND
     HcVContinueC,
     HcVOutput,
     HcVRet,
+    /* An interface call, and each class body that runs in its place, emitted after the program */
+    HcVCall,
+    HcVBody,
+    HcVBodyEnd,
+    HcVCallEnd,
 };
 
 struct HC_VINST
@@ -99,7 +104,9 @@ private:
     HC_LOC Where(_In_ UINT Value);
 
     /* Token emission */
-    VOID Emit(VOID);
+    VOID Emit(_In_ UINT First, _In_ UINT Last);
+    VOID EmitInterfaceDeclarations(VOID);
+    VOID ThisOperand(_In_ UINT Slot, _In_ UINT Component, _In_ UINT Index);
     VOID Begin(_In_ UINT Opcode);
     VOID End(VOID);
     VOID DestRegister(_In_ const HC_LOC& Location, _In_ UINT Mask);
@@ -156,6 +163,8 @@ private:
     std::vector<std::vector<UINT>> LoopBreakNodes;
     /* Groups whose lanes are double halves, low then high, that must start at x or z */
     std::set<UINT> Paired;
+    /* Function bodies met while emitting, as their id and range of linear code */
+    std::vector<std::array<UINT, 3>> Deferred;
 };
 
 static UINT
@@ -974,6 +983,29 @@ HcCodegen::AssignSlots(VOID)
     for (HC_IR_OUTPUT& Write : Ir.PatchWrites)
         NoteBuffer(Write.Value);
 
+    /* Class instances can be reached through any interface slot */
+    for (HC_VARIABLE* Variable : Program.Globals)
+    {
+        const HC_TYPE* Leaf = Variable->Type;
+
+        while (Leaf->Shape == HcShapeArray)
+            Leaf = Leaf->Element;
+        if (Variable->Buffer == nullptr || Leaf->Shape != HcShapeStruct ||
+            std::find(Ir.ClassTypes.begin(), Ir.ClassTypes.end(), Leaf->Struct) == Ir.ClassTypes.end())
+        {
+            continue;
+        }
+        for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+        {
+            if (Program.Buffers[Index] != Variable->Buffer)
+                continue;
+            if (Out.BufferSlot[Index] == HC_NONE)
+                Out.BufferSlot[Index] = 0;
+            Out.BufferRegisters[Index] = std::max(Out.BufferRegisters[Index], (Variable->Offset + Variable->Size + 15) / 16);
+            Out.UsedVariables.insert(Variable);
+        }
+    }
+
     for (UINT Index = 0; Index < Ir.Resources.size(); Index++)
         Ir.Resources[Index].Used = Used[Index];
 
@@ -1223,9 +1255,11 @@ HcCodegen::GatherOperands(
         }
 
         /* Relative indices have to come from a temp register */
-        if ((Ir.Insts[Index].Op == HcIrLoadCb || Ir.Insts[Index].Op == HcIrLoadIcb || Ir.Insts[Index].Op == HcIrLoadIndexable ||
-             Ir.Insts[Index].Op == HcIrStoreIndexable) &&
-            Operand == 0 && !Ir.IsConst(Ir.Insts[Index].Args[Start]))
+        if ((((Ir.Insts[Index].Op == HcIrLoadCb || Ir.Insts[Index].Op == HcIrLoadIcb || Ir.Insts[Index].Op == HcIrLoadIndexable ||
+               Ir.Insts[Index].Op == HcIrStoreIndexable || Ir.Insts[Index].Op == HcIrLoadThis) &&
+              Operand == 0) ||
+             Ir.Insts[Index].Op == HcIrLoadCbThis) &&
+            !Ir.IsConst(Ir.Insts[Index].Args[Start]))
         {
             HC_VALUE_KIND Kind = Ir.Values[Ir.Insts[Index].Args[Start]].Kind;
 
@@ -1617,6 +1651,51 @@ HcCodegen::LinearizeNodes(
                 Entry.Inst = Node.CaseValue;
                 Code.push_back(Entry);
                 break;
+
+            case HcNodeCall:
+            {
+                /* The bodies are laid out one after the other so registers live across the call stay put */
+                UINT Index = Node.Condition != HC_NONE ? Ir.Resolve(Node.Condition) : HC_NONE;
+                UINT First = Ir.Interfaces[Node.Inst].Sites[Node.Edge];
+                UINT CallId = NodeId;
+
+                if (Index != HC_NONE && Ir.Values[Index].Kind != HcValueInst && Ir.Values[Index].Kind != HcValuePhi)
+                {
+                    HC_VINST Move;
+                    UINT Temp = NewTemp();
+
+                    Group[Temp] = (UINT)Groups.size();
+                    Groups.emplace_back(std::vector<UINT>{ Temp });
+                    Move.Kind = HcVMove;
+                    Move.Dest.push_back(Temp);
+                    Move.Src.push_back(Index);
+                    Code.push_back(Move);
+                    Index = Temp;
+                }
+
+                Entry.Kind = HcVCall;
+                Entry.Inst = CallId;
+                if (Index != HC_NONE)
+                    Entry.Src.push_back(Index);
+                Code.push_back(Entry);
+                for (UINT Class = 0; Class < Ir.Nodes[CallId].Bodies.size(); Class++)
+                {
+                    HC_VINST Mark;
+
+                    Mark.Kind = HcVBody;
+                    Mark.Inst = First + Class;
+                    Code.push_back(Mark);
+                    Linearize(Ir.Nodes[CallId].Bodies[Class]);
+                    EmitPhiMoves(Ir.Nodes[CallId].Phis, Class);
+                    Mark = HC_VINST();
+                    Mark.Kind = HcVBodyEnd;
+                    Code.push_back(Mark);
+                }
+                Entry = HC_VINST();
+                Entry.Kind = HcVCallEnd;
+                Code.push_back(Entry);
+                break;
+            }
 
             case HcNodeBreakIf:
                 LoopEdgeMoves(Node.Loop, Node.Edge, TRUE);
@@ -2306,6 +2385,62 @@ HcCodegen::ResourceOperand(
     Instruction.push_back(Slot);
 }
 
+/* this[Slot] or this[Index + Slot], one component */
+VOID
+HcCodegen::ThisOperand(
+    _In_ UINT Slot,
+    _In_ UINT Component,
+    _In_ UINT Index)
+{
+    Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_THIS_POINTER, D3D10_SB_OPERAND_INDEX_1D) |
+                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Component) |
+                          ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+                              0, Index != HC_NONE ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE : D3D10_SB_OPERAND_INDEX_IMMEDIATE32));
+    Instruction.push_back(Slot);
+    if (Index != HC_NONE)
+        RelativeIndex(Index);
+}
+
+/* Function bodies, the function table of each class behind an interface variable, and the interfaces */
+VOID
+HcCodegen::EmitInterfaceDeclarations(VOID)
+{
+    for (UINT Id = 0; Id < Ir.FunctionBodies; Id++)
+    {
+        Begin(D3D11_SB_OPCODE_DCL_FUNCTION_BODY);
+        Instruction.push_back(Id);
+        End();
+    }
+
+    for (const HC_IR_INTERFACE& Interface : Ir.Interfaces)
+    {
+        for (UINT Class = 0; Class < Interface.Classes.size(); Class++)
+        {
+            Begin(D3D11_SB_OPCODE_DCL_FUNCTION_TABLE);
+            Instruction.push_back(Interface.FirstTable + Class);
+            Instruction.push_back((UINT)Interface.Sites.size());
+            for (UINT Site : Interface.Sites)
+                Instruction.push_back(Site + Class);
+            End();
+        }
+    }
+
+    for (const HC_IR_INTERFACE& Interface : Ir.Interfaces)
+    {
+        Begin(D3D11_SB_OPCODE_DCL_INTERFACE);
+        if (Interface.Dynamic)
+            Instruction.back() |= ENCODE_D3D11_SB_INTERFACE_INDEXED_BIT(1);
+        Instruction.push_back(Interface.Variable->Offset);
+        Instruction.push_back((UINT)Interface.Sites.size());
+        Instruction.push_back((Interface.Variable->Size << 16) | (UINT)Interface.Classes.size());
+        for (UINT Class = 0; Class < Interface.Classes.size(); Class++)
+            Instruction.push_back(Interface.FirstTable + Class);
+        End();
+    }
+}
+
 /* Lane ops split into one instruction per set of lanes that read the same registers */
 VOID
 HcCodegen::EmitLaneOp(
@@ -2955,6 +3090,34 @@ HcCodegen::EmitOp(
             End();
             return;
 
+        case HcIrLoadThis:
+            if (Lanes.empty())
+                return;
+            Begin(D3D10_SB_OPCODE_MOV);
+            DestRegister(DestLoc, Mask);
+            ThisOperand(Inst.Aux, Inst.Aux2, Inst.ArgCount != 0 ? Inst.Args[0] : HC_NONE);
+            End();
+            return;
+
+        case HcIrLoadCbThis:
+            if (Lanes.empty())
+                return;
+            Begin(D3D10_SB_OPCODE_MOV);
+            DestRegister(DestLoc, Mask);
+            Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, D3D10_SB_OPERAND_INDEX_2D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]) |
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, D3D10_SB_OPERAND_INDEX_RELATIVE) |
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+                                      1, Inst.Aux2 != 0 ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE : D3D10_SB_OPERAND_INDEX_RELATIVE));
+            RelativeIndex(Inst.Args[1]);
+            if (Inst.Aux2 != 0)
+                Instruction.push_back(Inst.Aux2);
+            RelativeIndex(Inst.Args[0]);
+            End();
+            return;
+
         case HcIrLoadCb:
         {
             UINT Slot = Out.BufferSlot[Inst.Aux];
@@ -3560,6 +3723,8 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         End();
     }
 
+    if (!Ir.Interfaces.empty())
+        EmitInterfaceDeclarations();
 }
 
 /* Tessellator declarations that come before the global flags */
@@ -3923,12 +4088,56 @@ HcCodegen::EmitDeclarations(VOID)
 }
 
 VOID
-HcCodegen::Emit(VOID)
+HcCodegen::Emit(
+    _In_ UINT First,
+    _In_ UINT Last)
 {
-    for (const HC_VINST& Entry : Code)
+    for (UINT Position = First; Position < Last; Position++)
     {
+        const HC_VINST& Entry = Code[Position];
+
         switch (Entry.Kind)
         {
+            case HcVCall:
+            {
+                const HC_IR_NODE& Node = Ir.Nodes[Entry.Inst];
+
+                Begin(D3D11_SB_OPCODE_INTERFACE_CALL);
+                Instruction.push_back(Node.Edge);
+                Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_INTERFACE, D3D10_SB_OPERAND_INDEX_2D) |
+                                      ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT) |
+                                      ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, D3D10_SB_OPERAND_INDEX_IMMEDIATE32) |
+                                      ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+                                          1, Entry.Src.empty() ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32
+                                                               : D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE));
+                Instruction.push_back(Ir.Interfaces[Node.Inst].Variable->Offset);
+                Instruction.push_back(Node.CaseValue);
+                if (!Entry.Src.empty())
+                    RelativeIndex(Entry.Src[0]);
+                End();
+                break;
+            }
+            case HcVBody:
+            {
+                UINT End2 = Position + 1;
+                UINT Depth = 0;
+
+                /* Bodies come after the program; nested calls keep their own bodies inside */
+                while (End2 < Last && !(Code[End2].Kind == HcVBodyEnd && Depth == 0))
+                {
+                    if (Code[End2].Kind == HcVBody)
+                        Depth++;
+                    else if (Code[End2].Kind == HcVBodyEnd)
+                        Depth--;
+                    End2++;
+                }
+                Deferred.push_back({ Entry.Inst, Position + 1, End2 });
+                Position = End2;
+                break;
+            }
+            case HcVBodyEnd:
+            case HcVCallEnd:
+                break;
             case HcVOp:
                 EmitOp(Entry.Inst);
                 break;
@@ -4234,9 +4443,25 @@ HcCodegen::BuildPhase(
     }
 
     EmitDeclarations();
-    Emit();
+    Deferred.clear();
+    Emit(0, (UINT)Code.size());
     Begin(D3D10_SB_OPCODE_RET);
     End();
+
+    /* Function bodies follow the program, each a label up to its own ret */
+    for (size_t Index = 0; Index < Deferred.size(); Index++)
+    {
+        std::array<UINT, 3> Range = Deferred[Index];
+
+        Begin(D3D10_SB_OPCODE_LABEL);
+        Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_FUNCTION_BODY, D3D10_SB_OPERAND_INDEX_1D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+        Instruction.push_back(Range[0]);
+        End();
+        Emit(Range[1], Range[2]);
+        Begin(D3D10_SB_OPCODE_RET);
+        End();
+    }
 
     Out.TempCount = std::max(Out.TempCount, Temps);
 }

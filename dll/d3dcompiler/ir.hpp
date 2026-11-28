@@ -139,6 +139,10 @@ enum HC_IR_OP
     HcIrSamplePos,
     HcIrLoadCb,
     HcIrLoadIcb,
+    /* this[Aux].component Aux2 of an interface slot, Args[0] an index when the slot is picked at run time */
+    HcIrLoadThis,
+    /* cb[Args[1]][Args[0] + Aux2].Swizzle[0]: class instance data found through a this pointer */
+    HcIrLoadCbThis,
     HcIrLoadIndexable,
     /* Instructions with side effects */
     HcIrStoreIndexable,
@@ -243,6 +247,8 @@ enum HC_NODE_KIND
     HcNodeReturn,
     /* A case or default label inside a switch body */
     HcNodeCase,
+    /* An interface call: one body per class; Inst is the interface, Edge the call site, Condition a run time index */
+    HcNodeCall,
 };
 
 struct HC_IR_PHI
@@ -277,6 +283,8 @@ struct HC_IR_NODE
     BOOL Switch = FALSE;
     UINT CaseValue = 0;
     BOOL CaseDefault = FALSE;
+    /* Interface calls: the block of each class, in function table order */
+    std::vector<UINT> Bodies;
 };
 
 struct HC_IR_BLOCK
@@ -343,6 +351,17 @@ HcIsUavType(
            Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
 }
 
+/* An interface variable: the classes behind its function tables and the first function body of each call site */
+struct HC_IR_INTERFACE
+{
+    HC_VARIABLE* Variable = nullptr;
+    std::vector<UINT> Classes;
+    std::vector<UINT> Sites;
+    UINT FirstTable = 0;
+    BOOL Dynamic = FALSE;
+    BOOL Used = FALSE;
+};
+
 /* A value written to an output component when the shader returns */
 struct HC_IR_OUTPUT
 {
@@ -408,6 +427,11 @@ public:
 
     std::unordered_map<UINT, UINT> ConstantMap;
     std::unordered_map<UINT64, UINT> WideConstantMap;
+    /* Dynamic linkage: classes by type id, interface variables in slot order, function bodies made */
+    std::vector<HC_STRUCT*> ClassTypes;
+    std::vector<HC_IR_INTERFACE> Interfaces;
+    UINT FunctionBodies = 0;
+
     /* Set by HcSplitDoubles: double ops are used, and ones from the 11.1 double extensions */
     BOOL Doubles = FALSE;
     BOOL DoubleExtensions = FALSE;

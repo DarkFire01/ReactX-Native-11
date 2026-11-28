@@ -1045,11 +1045,10 @@ HcParser::MakeCall(
     _In_ const HC_LOCATION& NameLocation)
 {
     HC_SYMBOL* Symbol = Lookup(Name);
-    HC_FUNCTION* Best = nullptr;
-    UINT BestCost = HC_COST_INVALID;
-    BOOL Ambiguous = FALSE;
     HC_EXPR* Expr;
     BOOL Found;
+
+    UNREFERENCED_PARAMETER(NameLocation);
 
     for (HC_EXPR* Arg : Args)
     {
@@ -1068,7 +1067,60 @@ HcParser::MakeCall(
         return MakeError(Location);
     }
 
-    for (HC_FUNCTION* Candidate : Symbol->Functions)
+    return ResolveCall(Symbol->Functions, Name, Args, Location, nullptr);
+}
+
+/* Methods of a class or interface by name, base classes included; returns the first or NULL */
+HC_FUNCTION*
+HcParser::FindMethods(
+    _In_ HC_STRUCT* Struct,
+    _In_ const std::string& Name,
+    _Out_ std::vector<HC_FUNCTION*>& Found)
+{
+    Found.clear();
+    for (HC_FUNCTION* Method : Struct->Methods)
+    {
+        if (Method->Name == Name)
+            Found.push_back(Method);
+    }
+    for (HC_STRUCT* Base : Struct->Bases)
+    {
+        std::vector<HC_FUNCTION*> Inherited;
+
+        if (Found.empty() && FindMethods(Base, Name, Inherited) != nullptr)
+            Found = Inherited;
+    }
+    return Found.empty() ? nullptr : Found[0];
+}
+
+BOOL
+HcParser::HasField(
+    _In_ HC_STRUCT* Struct,
+    _In_ const std::string& Name)
+{
+    for (const HC_FIELD& Field : Struct->Fields)
+    {
+        if (Field.Name == Name)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* Picks the overload that fits the arguments best and builds the call; Object makes it a method call */
+HC_EXPR*
+HcParser::ResolveCall(
+    _In_ const std::vector<HC_FUNCTION*>& Candidates,
+    _In_ const std::string& Name,
+    _In_ std::vector<HC_EXPR*>& Args,
+    _In_ const HC_LOCATION& Location,
+    _In_opt_ HC_EXPR* Object)
+{
+    HC_FUNCTION* Best = nullptr;
+    UINT BestCost = HC_COST_INVALID;
+    BOOL Ambiguous = FALSE;
+    HC_EXPR* Expr;
+
+    for (HC_FUNCTION* Candidate : Candidates)
     {
         UINT Cost = 0;
         UINT Required = 0;
@@ -1128,6 +1180,11 @@ HcParser::MakeCall(
     Expr = Program.NewExpr(HcExprCall, Location);
     Expr->Function = Best;
     Expr->Type = Best->ReturnType;
+    if (Object != nullptr)
+    {
+        Expr->ThisCall = TRUE;
+        Expr->Args.push_back(Object);
+    }
     for (size_t Index = 0; Index < Best->Parameters.size(); Index++)
     {
         HC_VARIABLE* Parameter = Best->Parameters[Index];

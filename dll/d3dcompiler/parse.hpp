@@ -78,7 +78,7 @@ public:
     VOID ParseTopLevel(VOID);
     BOOL ParseDeclSpec(_Out_ HC_DECL_SPEC& Spec, _In_ BOOL Required);
     const HC_TYPE* ParseType(VOID);
-    const HC_TYPE* ParseStructBody(_In_ const std::string& Name, _In_ const HC_LOCATION& Location);
+    const HC_TYPE* ParseStructBody(_In_ const std::string& Name, _In_ const HC_LOCATION& Location, _In_ UINT Kind);
     VOID ParseBuffer(_In_ BOOL Texture);
     VOID ParseTypedef(VOID);
     VOID ParseDeclarators(_In_ const HC_DECL_SPEC& Spec, _In_ HC_VAR_KIND Kind, _Inout_opt_ HC_STMT* Into,
@@ -128,6 +128,10 @@ public:
                       _In_ const HC_LOCATION& NameLocation);
     HC_EXPR* MakeMethod(_In_ HC_EXPR* Object, _In_ const std::string& Name, _In_ std::vector<HC_EXPR*>& Args,
                         _In_ const HC_LOCATION& Location);
+    HC_EXPR* ResolveCall(_In_ const std::vector<HC_FUNCTION*>& Candidates, _In_ const std::string& Name,
+                         _In_ std::vector<HC_EXPR*>& Args, _In_ const HC_LOCATION& Location, _In_opt_ HC_EXPR* Object);
+    HC_FUNCTION* FindMethods(_In_ HC_STRUCT* Struct, _In_ const std::string& Name, _Out_ std::vector<HC_FUNCTION*>& Found);
+    BOOL HasField(_In_ HC_STRUCT* Struct, _In_ const std::string& Name);
     HC_EXPR* MakeIntrinsic(_In_ const std::string& Name, _In_ std::vector<HC_EXPR*>& Args, _In_ const HC_LOCATION& Location,
                            _Out_ BOOL* Found);
     HC_EXPR* MakeComma(_In_ HC_EXPR* Left, _In_ HC_EXPR* Right, _In_ const HC_LOCATION& Location);
@@ -160,6 +164,8 @@ public:
 
     std::vector<std::unordered_map<std::string, HC_SYMBOL>> Scopes;
     HC_FUNCTION* CurrentFunction = nullptr;
+    /* The class or interface whose body is being parsed */
+    HC_STRUCT* CurrentClass = nullptr;
     UINT LoopDepth = 0;
     UINT SwitchDepth = 0;
     UINT GlobalOrder = 0;

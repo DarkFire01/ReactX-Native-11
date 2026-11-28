@@ -31,6 +31,11 @@ HcWalkBlock(
         {
             HcWalkBlock(Ir, Entry.Body, Visit);
         }
+        else if (Entry.Kind == HcNodeCall)
+        {
+            for (UINT Body : std::vector<UINT>(Entry.Bodies))
+                HcWalkBlock(Ir, Body, Visit);
+        }
     }
 }
 
@@ -156,6 +161,11 @@ HcRemoveDeadCode(
             else if (Entry.Kind == HcNodeLoop)
             {
                 Link(Entry.Body, Node);
+            }
+            else if (Entry.Kind == HcNodeCall)
+            {
+                for (UINT Body : std::vector<UINT>(Entry.Bodies))
+                    Link(Body, Node);
             }
         }
     };
@@ -455,6 +465,14 @@ HcNumberBlock(
         {
             HcNumberBlock(Ir, Entry.Then, InstPos, ValuePos, Next);
             HcNumberBlock(Ir, Entry.Else, InstPos, ValuePos, Next);
+            for (HC_IR_PHI& Phi : Entry.Phis)
+                ValuePos[Phi.Result] = Next;
+            Next++;
+        }
+        else if (Entry.Kind == HcNodeCall)
+        {
+            for (UINT Body : std::vector<UINT>(Entry.Bodies))
+                HcNumberBlock(Ir, Body, InstPos, ValuePos, Next);
             for (HC_IR_PHI& Phi : Entry.Phis)
                 ValuePos[Phi.Result] = Next;
             Next++;

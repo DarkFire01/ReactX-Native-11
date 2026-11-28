@@ -415,8 +415,9 @@ HcParser::IsTypeStart(
     if (Token.Kind != HcTokenIdentifier)
         return FALSE;
 
-    if (Token.Text == "struct" || Token.Text == "unsigned" || Token.Text == "const" || Token.Text == "row_major" ||
-        Token.Text == "column_major" || Token.Text == "snorm" || Token.Text == "unorm")
+    if (Token.Text == "struct" || Token.Text == "class" || Token.Text == "interface" || Token.Text == "unsigned" ||
+        Token.Text == "const" || Token.Text == "row_major" || Token.Text == "column_major" || Token.Text == "snorm" ||
+        Token.Text == "unorm")
     {
         return TRUE;
     }
@@ -590,10 +591,11 @@ HcParser::ParseType(VOID)
         return nullptr;
     }
 
-    if (Token.Text == "struct")
+    if (Token.Text == "struct" || Token.Text == "class" || Token.Text == "interface")
     {
         std::string Name;
         HC_LOCATION Where = Token.Location;
+        UINT Kind = Token.Text == "class" ? 1 : Token.Text == "interface" ? 2 : 0;
 
         Advance();
         if (Peek().Kind == HcTokenIdentifier)
@@ -603,8 +605,8 @@ HcParser::ParseType(VOID)
             Advance();
         }
 
-        if (IsPunct("{"))
-            return ParseStructBody(Name, Where);
+        if (IsPunct("{") || (Kind == 1 && IsPunct(":")))
+            return ParseStructBody(Name, Where, Kind);
 
         Symbol = Lookup(Name);
         if (Symbol == nullptr || Symbol->Type == nullptr || Symbol->Type->Shape != HcShapeStruct)
@@ -763,18 +765,41 @@ HcParser::ParseType(VOID)
 const HC_TYPE*
 HcParser::ParseStructBody(
     _In_ const std::string& Name,
-    _In_ const HC_LOCATION& Location)
+    _In_ const HC_LOCATION& Location,
+    _In_ UINT Kind)
 {
     HC_STRUCT* Struct = Program.NewStruct();
     const HC_TYPE* Type;
 
     Struct->Name = Name;
     Struct->Location = Location;
+    Struct->Class = Kind == 1;
+    Struct->Interface = Kind == 2;
     Type = Program.StructType(Struct);
+    if (Kind != 0)
+        Program.Classes.push_back(Struct);
 
     /* The name is usable inside its own body, for error messages at least */
     if (!Name.empty())
         Declare(Name).Type = Type;
+
+    /* A class lists the interfaces it implements */
+    if (Kind == 1 && AcceptPunct(":"))
+    {
+        do
+        {
+            HC_SYMBOL* Base = Peek().Kind == HcTokenIdentifier ? Lookup(Peek().Text) : nullptr;
+
+            if (Base == nullptr || Base->Type == nullptr || Base->Type->Shape != HcShapeStruct ||
+                !(Base->Type->Struct->Interface || Base->Type->Struct->Class))
+            {
+                SyntaxError();
+                return nullptr;
+            }
+            Struct->Bases.push_back(Base->Type->Struct);
+            Advance();
+        } while (AcceptPunct(","));
+    }
 
     if (!ExpectPunct("{"))
         return nullptr;
@@ -785,6 +810,21 @@ HcParser::ParseStructBody(
 
         if (!ParseDeclSpec(Spec, TRUE))
             return nullptr;
+
+        /* Methods of classes and interfaces */
+        if (Kind != 0 && Peek().Kind == HcTokenIdentifier && IsPunct("(", 1))
+        {
+            std::vector<HC_ATTRIBUTE> None;
+            HC_STRUCT* Outer = CurrentClass;
+            std::string Method = Peek().Text;
+            HC_LOCATION Where = Peek().Location;
+
+            Advance();
+            CurrentClass = Struct;
+            ParseFunction(Spec, Method, Where, None);
+            CurrentClass = Outer;
+            continue;
+        }
 
         for (;;)
         {
@@ -1381,6 +1421,17 @@ HcParser::FinishGlobal(
     if (Leaf->Shape == HcShapeVoid)
         return;
 
+    if (Leaf->Shape == HcShapeStruct && Leaf->Struct->Interface)
+    {
+        Variable->Offset = Program.InterfaceSlots;
+        Variable->Size = Type->Shape == HcShapeArray ? Type->Count : 1;
+        Program.InterfaceSlots += Variable->Size;
+        Program.InterfaceVariables.push_back(Variable);
+        return;
+    }
+    if (Leaf->Shape == HcShapeStruct && Leaf->Struct->Class && HcBufferSize(Leaf) == 0)
+        return;
+
     /* Everything else is a uniform in a constant buffer */
     if (Buffer == nullptr)
     {
@@ -1485,6 +1536,15 @@ HcParser::ParseFunction(
     Function->ReturnType = Spec.Type;
     Function->NameLocation = NameLocation;
     Function->Location = Spec.Location;
+    if (CurrentClass != nullptr)
+    {
+        Function->Owner = CurrentClass;
+        Function->This = Program.NewVariable();
+        Function->This->Name = "this";
+        Function->This->Kind = HcVarParameter;
+        Function->This->Type = Program.StructType(CurrentClass);
+        Function->This->Location = NameLocation;
+    }
 
     Advance();
     PushScope();
@@ -1581,8 +1641,10 @@ HcParser::ParseFunction(
         }
     }
 
-    /* Link to an earlier prototype with the same parameters */
-    Symbol = Scopes.size() >= 2 ? &Scopes[0][Name] : nullptr;
+    /* Link to an earlier prototype with the same parameters; methods belong to their class */
+    Symbol = Scopes.size() >= 2 && CurrentClass == nullptr ? &Scopes[0][Name] : nullptr;
+    if (CurrentClass != nullptr)
+        CurrentClass->Methods.push_back(Function);
     if (Symbol != nullptr)
     {
         for (HC_FUNCTION* Known : Symbol->Functions)
@@ -2573,10 +2635,32 @@ HcParser::ParsePrimary(VOID)
     {
         std::vector<HC_EXPR*> Args;
         HC_LOCATION NameLocation = Token.Location;
+        std::vector<HC_FUNCTION*> Methods;
 
         if (!ParseArguments(Args))
             return nullptr;
+        if (CurrentFunction != nullptr && CurrentFunction->This != nullptr &&
+            FindMethods(CurrentFunction->Owner, Token.Text, Methods) != nullptr)
+        {
+            return ResolveCall(Methods, Token.Text, Args, SpanFrom(Start), MakeVariable(CurrentFunction->This, Token.Location));
+        }
         return MakeCall(Token.Text, Args, SpanFrom(Start), NameLocation);
+    }
+
+    /* Inside a method, members of the class come before globals */
+    if (CurrentFunction != nullptr && CurrentFunction->This != nullptr && HasField(CurrentFunction->Owner, Token.Text))
+    {
+        HC_SYMBOL* Inner = nullptr;
+
+        for (size_t Index = Scopes.size(); Index-- > 1 && Inner == nullptr;)
+        {
+            auto Found = Scopes[Index].find(Token.Text);
+
+            if (Found != Scopes[Index].end() && Found->second.Variable != nullptr)
+                Inner = &Found->second;
+        }
+        if (Inner == nullptr)
+            return MakeMember(MakeVariable(CurrentFunction->This, Token.Location), Token.Text, Token.Location);
     }
 
     Symbol = Lookup(Token.Text);

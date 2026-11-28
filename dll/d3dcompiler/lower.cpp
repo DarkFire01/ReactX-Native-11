@@ -168,7 +168,13 @@ private:
     VOID Return(_In_ HC_STMT* Stmt);
     VOID Switch(_In_ HC_STMT* Stmt);
     UINT ReturnedValue(VOID);
-    HC_VALUES Inline(_In_ HC_FUNCTION* Function, _In_ std::vector<HC_EXPR*>& Args);
+    HC_VALUES Inline(_In_ HC_FUNCTION* Function, _In_ std::vector<HC_EXPR*>& Args, _In_opt_ const HC_VALUES* This = nullptr,
+                     _In_opt_ const std::vector<HC_VALUES>* Evaluated = nullptr);
+    HC_VALUES MethodCall(_In_ HC_EXPR* Node);
+    HC_VALUES InterfaceCall(_In_ HC_EXPR* Node, _In_ std::vector<HC_EXPR*>& Args);
+    HC_VALUES ThisValues(_In_ HC_STRUCT* Class, _In_ UINT Slot, _In_ UINT Index);
+    BOOL IsUniform(_In_ UINT Value, _In_ UINT Depth);
+    VOID AssignClassTypes(VOID);
 
     /* Analysis of syntax trees */
     BOOL HasHeavyWork(_In_opt_ HC_STMT* Stmt);
@@ -2892,13 +2898,358 @@ HcLowerer::Call(
     _In_ HC_EXPR* Node)
 {
     CallLocation = Node->Location;
+    if (Node->ThisCall)
+        return MethodCall(Node);
     return Inline(Node->Function, Node->Args);
+}
+
+/* Type ids: the classes behind each interface variable in slot order, later declarations first */
+VOID
+HcLowerer::AssignClassTypes(VOID)
+{
+    std::function<BOOL(HC_STRUCT*, HC_STRUCT*)> Implements = [&](HC_STRUCT* Class, HC_STRUCT* Interface) -> BOOL {
+        for (HC_STRUCT* Base : Class->Bases)
+        {
+            if (Base == Interface || Implements(Base, Interface))
+                return TRUE;
+        }
+        return FALSE;
+    };
+    UINT Tables = 0;
+
+    for (HC_VARIABLE* Variable : Program.InterfaceVariables)
+    {
+        const HC_TYPE* Leaf = Variable->Type;
+        HC_IR_INTERFACE Info;
+
+        while (Leaf->Shape == HcShapeArray)
+            Leaf = Leaf->Element;
+        Info.Variable = Variable;
+        for (size_t Index = Program.Classes.size(); Index-- > 0;)
+        {
+            HC_STRUCT* Class = Program.Classes[Index];
+
+            if (!Class->Class || !Implements(Class, Leaf->Struct))
+                continue;
+            auto Found = std::find(Ir.ClassTypes.begin(), Ir.ClassTypes.end(), Class);
+
+            if (Found == Ir.ClassTypes.end())
+            {
+                Ir.ClassTypes.push_back(Class);
+                Found = Ir.ClassTypes.end() - 1;
+            }
+            Info.Classes.push_back((UINT)(Found - Ir.ClassTypes.begin()));
+        }
+        std::sort(Info.Classes.begin(), Info.Classes.end());
+        Info.FirstTable = Tables;
+        Tables += (UINT)Info.Classes.size();
+        Ir.Interfaces.push_back(Info);
+    }
+}
+
+/* Values that are the same for every invocation: constants and constant buffer data */
+BOOL
+HcLowerer::IsUniform(
+    _In_ UINT Value,
+    _In_ UINT Depth)
+{
+    const HC_IR_VALUE& Info = Ir.Values[Ir.Resolve(Value)];
+
+    if (Info.Kind == HcValueConst || Info.Kind == HcValueBuffer)
+        return TRUE;
+    if (Info.Kind != HcValueInst || Depth > 16 || !HcIsLaneOp(Ir.Insts[Info.Inst].Op))
+        return FALSE;
+    for (UINT Arg : Ir.Insts[Info.Inst].Args)
+    {
+        if (!IsUniform(Arg, Depth + 1))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* The members of a class instance reached through this[Slot], read from whichever buffer it points at */
+HC_VALUES
+HcLowerer::ThisValues(
+    _In_ HC_STRUCT* Class,
+    _In_ UINT Slot,
+    _In_ UINT Index)
+{
+    const HC_TYPE* Type = Program.StructType(Class);
+    UINT Pointer[2];
+    HC_VALUES Values;
+
+    for (UINT Component = 0; Component < 2; Component++)
+    {
+        HC_IR_INST Load;
+
+        Load.Op = HcIrLoadThis;
+        Load.Width = 1;
+        Load.Aux = Slot;
+        Load.Aux2 = Component;
+        if (Index != HC_NONE)
+        {
+            Load.ArgCount = 1;
+            Load.ArgWidth[0] = 1;
+            Load.Args.push_back(Index);
+        }
+        Pointer[Component] = Ir.Insts[Emit(Load)].Result[0];
+    }
+
+    /* One load per register of the instance */
+    Values.assign(HcComponentCount(Type), Ir.Constant(0));
+    for (UINT Component = 0; Component < HcComponentCount(Type);)
+    {
+        UINT Register = HcBufferComponentOffset(Type, Component) / 16;
+        std::vector<UINT> Members;
+        HC_IR_INST Load;
+        UINT Id;
+
+        while (Component < HcComponentCount(Type) && HcBufferComponentOffset(Type, Component) / 16 == Register)
+        {
+            HC_BASE Base = HcComponentBase(Type, Component);
+
+            if (Base != HcBaseVoid && Base != HcBaseDouble && Members.size() < 4)
+                Members.push_back(Component);
+            Component++;
+        }
+        if (Members.empty())
+            continue;
+
+        Load.Op = HcIrLoadCbThis;
+        Load.Width = (UINT)Members.size();
+        Load.ArgCount = 2;
+        Load.ArgWidth[0] = 1;
+        Load.ArgWidth[1] = 1;
+        Load.Args.push_back(Pointer[1]);
+        Load.Args.push_back(Pointer[0]);
+        Load.Aux2 = Register;
+        for (size_t Lane = 0; Lane < Members.size(); Lane++)
+            Load.Swizzle[Lane] = (UCHAR)((HcBufferComponentOffset(Type, Members[Lane]) / 4) & 3);
+        Id = Emit(Load);
+        for (size_t Lane = 0; Lane < Members.size(); Lane++)
+        {
+            UINT Value = Ir.Insts[Id].Result[Lane];
+
+            if (HcComponentBase(Type, Members[Lane]) == HcBaseBool)
+                Value = Op2(HcIrINe, Value, Ir.Constant(0));
+            Values[Members[Lane]] = Value;
+        }
+    }
+    return Values;
+}
+
+/* Methods of classes inline with this bound to the object; interface methods dispatch on the slot */
+HC_VALUES
+HcLowerer::MethodCall(
+    _In_ HC_EXPR* Node)
+{
+    HC_EXPR* Object = Node->Args[0];
+    std::vector<HC_EXPR*> Args(Node->Args.begin() + 1, Node->Args.end());
+    const HC_TYPE* Type = Object->Type;
+
+    if (Type->Shape == HcShapeStruct && Type->Struct->Interface)
+        return InterfaceCall(Node, Args);
+
+    HC_VALUES This = Expr(Object);
+
+    return Inline(Node->Function, Args, &This);
+}
+
+HC_VALUES
+HcLowerer::InterfaceCall(
+    _In_ HC_EXPR* Node,
+    _In_ std::vector<HC_EXPR*>& Args)
+{
+    HC_EXPR* Root = Node->Args[0];
+    HC_EXPR* IndexExpr = nullptr;
+    UINT Interface = HC_NONE;
+    UINT Element = 0;
+    UINT Dynamic = HC_NONE;
+    std::vector<HC_FUNCTION*> Methods;
+    std::vector<HC_VALUES> Inputs;
+    std::vector<HC_STATE> States;
+    std::vector<HC_VALUES> Results;
+    HC_STATE Saved;
+    UINT Outer = Block;
+    UINT NodeId;
+    UINT Site;
+
+    if (Root->Kind == HcExprIndex)
+    {
+        IndexExpr = Root->Args[1];
+        Root = Root->Args[0];
+    }
+    for (UINT Index = 0; Index < Ir.Interfaces.size(); Index++)
+    {
+        if (Root->Kind == HcExprVariable && Ir.Interfaces[Index].Variable == Root->Variable)
+            Interface = Index;
+    }
+    if (Interface == HC_NONE)
+    {
+        Diag.Error(&Node->Location, 4532, "interface method calls must name an interface variable");
+        Failed = TRUE;
+        return Zeroes(Node->Type);
+    }
+
+    if (IndexExpr != nullptr)
+    {
+        HC_VALUES Index = Expr(IndexExpr);
+
+        if (Ir.IsConst(Index[0]))
+        {
+            Element = std::min(Ir.ConstBits(Index[0]), Ir.Interfaces[Interface].Variable->Size - 1);
+        }
+        else if (!IsUniform(Index[0], 0))
+        {
+            Diag.Error(&Node->Location, 4603, "interface calls cannot be indexed with varying values");
+            Failed = TRUE;
+            return Zeroes(Node->Type);
+        }
+        else
+        {
+            Dynamic = Index[0];
+            Ir.Interfaces[Interface].Dynamic = TRUE;
+        }
+    }
+    Ir.Interfaces[Interface].Used = TRUE;
+
+    /* The implementation of each class, in table order */
+    for (UINT Class : Ir.Interfaces[Interface].Classes)
+    {
+        HC_FUNCTION* Match = nullptr;
+
+        for (HC_FUNCTION* Method : Ir.ClassTypes[Class]->Methods)
+        {
+            BOOL Same = Method->Name == Node->Function->Name && Method->Parameters.size() == Node->Function->Parameters.size();
+
+            for (size_t Index = 0; Same && Index < Method->Parameters.size(); Index++)
+            {
+                if (!HcSameType(Method->Parameters[Index]->Type, Node->Function->Parameters[Index]->Type))
+                    Same = FALSE;
+            }
+            if (Same && Match == nullptr)
+                Match = Method;
+        }
+        if (Match == nullptr)
+        {
+            Diag.Error(&Node->Location, 3510, "function '%s' missing implementation", Node->Function->Name.c_str());
+            Failed = TRUE;
+            return Zeroes(Node->Type);
+        }
+        Methods.push_back(Match);
+    }
+
+    /* Arguments are evaluated once, before the call */
+    for (size_t Index = 0; Index < Node->Function->Parameters.size(); Index++)
+    {
+        HC_VARIABLE* Parameter = Node->Function->Parameters[Index];
+
+        if ((Parameter->Storage & HC_STORE_IN) || !(Parameter->Storage & HC_STORE_OUT))
+            Inputs.push_back(Expr(Args[Index]));
+        else
+            Inputs.push_back(Undefined(Parameter->Type));
+    }
+
+    UINT Slot = Ir.Interfaces[Interface].Variable->Offset + Element;
+
+    /* A single class needs no function table */
+    if (Methods.size() == 1)
+    {
+        HC_VALUES This = ThisValues(Ir.ClassTypes[Ir.Interfaces[Interface].Classes[0]], Slot, Dynamic);
+
+        return Inline(Methods[0], Args, &This, &Inputs);
+    }
+
+    Site = (UINT)Ir.Interfaces[Interface].Sites.size();
+    Ir.Interfaces[Interface].Sites.push_back(Ir.FunctionBodies);
+    Ir.FunctionBodies += (UINT)Methods.size();
+
+    NodeId = Ir.NewNode(HcNodeCall);
+    Ir.Nodes[NodeId].Inst = Interface;
+    Ir.Nodes[NodeId].Edge = Site;
+    Ir.Nodes[NodeId].CaseValue = Element;
+    Ir.Nodes[NodeId].Condition = Dynamic;
+    Ir.Append(Block, NodeId);
+
+    Saved = State;
+    for (size_t Index = 0; Index < Methods.size(); Index++)
+    {
+        UINT Body = Ir.NewBlock();
+        HC_VALUES This;
+
+        Ir.Nodes[NodeId].Bodies.push_back(Body);
+        Block = Body;
+        State = Saved;
+        PushCse();
+        This = ThisValues(Ir.ClassTypes[Ir.Interfaces[Interface].Classes[Index]], Slot, Dynamic);
+        Results.push_back(Inline(Methods[Index], Args, &This, &Inputs));
+        PopCse();
+        States.push_back(State);
+    }
+    Block = Outer;
+
+    /* Whatever the bodies leave different meets in phis on the call node */
+    auto Join = [&](const std::vector<HC_VALUES*>& Lists) -> HC_VALUES {
+        HC_VALUES Joined = *Lists[0];
+
+        for (size_t Lane = 0; Lane < Joined.size(); Lane++)
+        {
+            BOOL Same = TRUE;
+
+            for (HC_VALUES* List : Lists)
+            {
+                if (Lane >= List->size() || Ir.Resolve((*List)[Lane]) != Ir.Resolve(Joined[Lane]))
+                    Same = FALSE;
+            }
+            if (Same)
+                continue;
+
+            HC_IR_PHI Phi;
+
+            Phi.Result = Ir.NewValue(HcValuePhi);
+            Ir.Values[Phi.Result].Node = NodeId;
+            Ir.Values[Phi.Result].Wide = Ir.Values[Ir.Resolve(Joined[Lane])].Wide;
+            for (HC_VALUES* List : Lists)
+                Phi.Inputs.push_back(Lane < List->size() ? Ir.Resolve((*List)[Lane]) : Ir.Resolve(Joined[Lane]));
+            Ir.Nodes[NodeId].Phis.push_back(Phi);
+            Joined[Lane] = Phi.Result;
+        }
+        return Joined;
+    };
+
+    HC_ENV Joined;
+
+    for (auto& Entry : States[0].Env)
+    {
+        std::vector<HC_VALUES*> Lists;
+
+        for (HC_STATE& Each : States)
+        {
+            auto Found = Each.Env.find(Entry.first);
+
+            if (Found != Each.Env.end())
+                Lists.push_back(&Found->second);
+        }
+        if (Lists.size() == States.size())
+            Joined[Entry.first] = Join(Lists);
+    }
+
+    State.Env = Joined;
+    State.Reachable = TRUE;
+
+    std::vector<HC_VALUES*> Returned;
+
+    for (HC_VALUES& Result : Results)
+        Returned.push_back(&Result);
+    return Join(Returned);
 }
 
 HC_VALUES
 HcLowerer::Inline(
     _In_ HC_FUNCTION* Function,
-    _In_ std::vector<HC_EXPR*>& Args)
+    _In_ std::vector<HC_EXPR*>& Args,
+    _In_opt_ const HC_VALUES* This,
+    _In_opt_ const std::vector<HC_VALUES>* Evaluated)
 {
     HC_FRAME Frame;
     HC_VALUES Result;
@@ -2934,6 +3285,11 @@ HcLowerer::Inline(
     {
         HC_VARIABLE* Parameter = Function->Parameters[Index];
 
+        if (Evaluated != nullptr)
+        {
+            Inputs.push_back((*Evaluated)[Index]);
+            continue;
+        }
         if ((Parameter->Storage & HC_STORE_IN) || !(Parameter->Storage & HC_STORE_OUT))
         {
             HC_VALUES Value = Expr(Args[Index]);
@@ -2955,6 +3311,8 @@ HcLowerer::Inline(
 
     for (size_t Index = 0; Index < Function->Parameters.size(); Index++)
         State.Env[Function->Parameters[Index]] = Inputs[Index];
+    if (Function->This != nullptr)
+        State.Env[Function->This] = This != nullptr ? *This : Zeroes(Function->This->Type);
     State.Env[ReturnedKey] = HC_VALUES{ Ir.Constant(0) };
     State.Env[ValueKey] = Zeroes(Function->ReturnType);
 
@@ -2990,6 +3348,8 @@ HcLowerer::Inline(
 
     for (HC_VARIABLE* Parameter : Function->Parameters)
         State.Env.erase(Parameter);
+    if (Function->This != nullptr)
+        State.Env.erase(Function->This);
     State.Env.erase(ReturnedKey);
     State.Env.erase(ValueKey);
     return Result;
@@ -6263,6 +6623,8 @@ HcLowerer::Run(
         Ir.MaxTessFactor = Attributes.MaxTessFactor;
         Ir.HasMaxTessFactor = Attributes.HasMaxTessFactor;
     }
+
+    AssignClassTypes();
 
     /* Before shader model 5 a double variable is an error by itself */
     if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0)

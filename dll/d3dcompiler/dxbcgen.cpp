@@ -112,6 +112,9 @@ public:
 private:
     UINT TypeName(_In_ const HC_TYPE* Type);
     UINT EmitType(_In_ const HC_TYPE* Type, _In_ BOOL Member);
+    UINT EmitInterface(_In_ HC_STRUCT* Interface);
+    UINT EmitPointer(_In_ HC_VARIABLE* Variable);
+    VOID EmitThisPointers(_In_ UINT Record);
     UINT SharedString(_In_ const std::string& Text);
 
     HcProgram& Program;
@@ -122,7 +125,93 @@ private:
     std::map<const HC_TYPE*, UINT> TopTypes;
     std::map<const HC_TYPE*, UINT> MemberTypes;
     std::map<std::string, UINT> Strings;
+    std::map<HC_STRUCT*, UINT> InterfaceTypes;
 };
+
+/* An interface describes itself as an interface class with no members */
+UINT
+HcRdefWriter::EmitInterface(
+    _In_ HC_STRUCT* Interface)
+{
+    auto Found = InterfaceTypes.find(Interface);
+    UINT Offset;
+
+    if (Found != InterfaceTypes.end())
+        return Found->second;
+
+    Chunk.Align();
+    Offset = Chunk.Reserve(36);
+    Chunk.PutWords(Offset, D3D_SVC_INTERFACE_CLASS, D3D_SVT_VOID);
+    Chunk.PutWords(Offset + 4, 1, 0);
+    Chunk.Put(Offset + 12, Offset);
+    Chunk.Put(Offset + 32, SharedString(Interface->Name));
+    InterfaceTypes[Interface] = Offset;
+    return Offset;
+}
+
+/* The type of an interface variable: a pointer whose sub type is the interface */
+UINT
+HcRdefWriter::EmitPointer(
+    _In_ HC_VARIABLE* Variable)
+{
+    const HC_TYPE* Leaf = Variable->Type;
+    UINT Sub;
+    UINT Offset;
+
+    while (Leaf->Shape == HcShapeArray)
+        Leaf = Leaf->Element;
+    Sub = EmitInterface(Leaf->Struct);
+    Chunk.Align();
+    Offset = Chunk.Reserve(36);
+    Chunk.PutWords(Offset, D3D_SVC_INTERFACE_POINTER, D3D_SVT_INTERFACE_POINTER);
+    Chunk.PutWords(Offset + 4, 1, 4);
+    Chunk.PutWords(Offset + 8, Variable->Type->Shape == HcShapeArray ? Variable->Type->Count : 0, 0);
+    Chunk.Put(Offset + 16, Sub);
+    Chunk.Put(Offset + 32, SharedString(Leaf->Struct->Name));
+    return Offset;
+}
+
+/* The $ThisPointer buffer lists interface variables by slot */
+VOID
+HcRdefWriter::EmitThisPointers(
+    _In_ UINT Record)
+{
+    UINT List;
+
+    Chunk.Put(Record, SharedString("$ThisPointer"));
+    Chunk.Put(Record + 4, (UINT)Program.InterfaceVariables.size());
+    Chunk.Put(Record + 12, ((Program.InterfaceSlots + 3) / 4) * 16);
+    Chunk.Put(Record + 16, 0);
+    Chunk.Put(Record + 20, D3D_CT_INTERFACE_POINTERS);
+
+    Chunk.Align();
+    List = Chunk.Reserve((UINT)Program.InterfaceVariables.size() * 40);
+    Chunk.Put(Record + 8, List);
+    for (size_t Item = 0; Item < Program.InterfaceVariables.size(); Item++)
+    {
+        HC_VARIABLE* Variable = Program.InterfaceVariables[Item];
+        UINT Entry = List + (UINT)Item * 40;
+        UINT Name = Chunk.String(Variable->Name);
+        UINT Type = EmitPointer(Variable);
+        UINT Flags = D3D_SVF_INTERFACE_POINTER;
+
+        for (const HC_IR_INTERFACE& Interface : Ir.Interfaces)
+        {
+            if (Interface.Variable == Variable && Interface.Used)
+                Flags |= D3D_SVF_USED;
+        }
+        Chunk.Put(Entry, Name);
+        Chunk.Put(Entry + 4, Variable->Offset);
+        Chunk.Put(Entry + 8, Variable->Size);
+        Chunk.Put(Entry + 12, Flags);
+        Chunk.Put(Entry + 16, Type);
+        Chunk.Put(Entry + 20, 0);
+        Chunk.Put(Entry + 24, 0xFFFFFFFFu);
+        Chunk.Put(Entry + 28, 0);
+        Chunk.Put(Entry + 32, 0xFFFFFFFFu);
+        Chunk.Put(Entry + 36, 0);
+    }
+}
 
 UINT
 HcRdefWriter::SharedString(
@@ -246,6 +335,27 @@ HcRdefWriter::EmitType(
             break;
     }
 
+    std::vector<UINT> Implemented;
+
+    if (Sm5 && Leaf->Shape == HcShapeStruct && Leaf->Struct->Class)
+    {
+        for (HC_STRUCT* Base : Leaf->Struct->Bases)
+        {
+            if (Base->Interface)
+                Implemented.push_back(EmitInterface(Base));
+        }
+    }
+
+    UINT InterfaceList = 0;
+
+    if (!Implemented.empty())
+    {
+        Chunk.Align();
+        InterfaceList = Chunk.Reserve((UINT)Implemented.size() * 4);
+        for (size_t Index = 0; Index < Implemented.size(); Index++)
+            Chunk.Put(InterfaceList + (UINT)Index * 4, Implemented[Index]);
+    }
+
     Chunk.Align();
     Offset = Chunk.Reserve(Sm5 ? 36 : 16);
     Chunk.PutWords(Offset, Class, Leaf->Shape == HcShapeStruct ? D3D_SVT_VOID : HcVariableType(Leaf->Base));
@@ -253,7 +363,11 @@ HcRdefWriter::EmitType(
     Chunk.PutWords(Offset + 8, Elements, Members);
     Chunk.Put(Offset + 12, MemberOffset);
     if (Sm5)
+    {
+        Chunk.Put(Offset + 24, (UINT)Implemented.size());
+        Chunk.Put(Offset + 28, InterfaceList);
         Chunk.Put(Offset + 32, NameOffset);
+    }
 
     if (Type->Shape != HcShapeArray)
         Cache[Type] = Offset;
@@ -383,17 +497,27 @@ HcRdefWriter::Build(VOID)
         return Left->Slot < Right->Slot;
     });
 
-    UINT BufferCount = (UINT)(Buffers.size() + Structured.size());
+    UINT Pointers = Sm5 && !Program.InterfaceVariables.empty() ? 1 : 0;
+    UINT PointerAt = !Buffers.empty() && Program.Buffers[Buffers[0]] == Program.GlobalBuffer ? 1 : 0;
+    UINT BufferCount = (UINT)(Buffers.size() + Structured.size()) + Pointers;
 
     if (BufferCount != 0)
         Chunk.Align();
     BufferOffset = Chunk.Reserve(BufferCount * 24);
+    if (Pointers != 0)
+    {
+        EmitThisPointers(BufferOffset + PointerAt * 24);
+        Buffers.insert(Buffers.begin() + PointerAt, HC_NONE);
+    }
     for (UINT Index = 0; Index < BufferCount; Index++)
     {
         UINT Record = BufferOffset + Index * 24;
         UINT VariableSize = Sm5 ? 40 : 24;
         UINT List;
         UINT Flags = 0;
+
+        if (Index < Buffers.size() && Buffers[Index] == HC_NONE)
+            continue;
 
         if (Index >= Buffers.size())
         {
@@ -506,7 +630,109 @@ HcRdefWriter::Build(VOID)
         Chunk.Put(44, 40);
         Chunk.Put(48, 36);
         Chunk.Put(52, 12);
-        Chunk.Put(56, 0);
+        Chunk.Put(56, Program.InterfaceSlots);
+    }
+}
+
+/* Class types, class instances and what may sit in each interface slot, for dynamic linkage */
+static VOID
+HcWriteInterfaces(
+    _In_ HcProgram& Program,
+    _In_ HcIr& Ir,
+    _In_ const HC_SHADER_CODE& Code,
+    _Inout_ HcChunkBuilder& Chunk)
+{
+    struct HC_INSTANCE
+    {
+        HC_VARIABLE* Variable;
+        UINT Type;
+        UINT Count;
+        UINT Buffer;
+    };
+    std::vector<HC_INSTANCE> Instances;
+    std::vector<UINT> Names;
+    UINT InstanceRecords;
+    UINT Types;
+    UINT Records;
+
+    for (HC_VARIABLE* Variable : Program.Globals)
+    {
+        const HC_TYPE* Leaf = Variable->Type;
+        HC_INSTANCE Instance;
+
+        while (Leaf->Shape == HcShapeArray)
+            Leaf = Leaf->Element;
+        if (Variable->Buffer == nullptr || Leaf->Shape != HcShapeStruct)
+            continue;
+        auto Found = std::find(Ir.ClassTypes.begin(), Ir.ClassTypes.end(), Leaf->Struct);
+
+        if (Found == Ir.ClassTypes.end())
+            continue;
+        Instance.Variable = Variable;
+        Instance.Type = (UINT)(Found - Ir.ClassTypes.begin());
+        Instance.Count = Variable->Type->Shape == HcShapeArray ? Variable->Type->Count : 1;
+        Instance.Buffer = 0;
+        for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+        {
+            if (Program.Buffers[Index] == Variable->Buffer && Code.BufferSlot[Index] != HC_NONE)
+                Instance.Buffer = Code.BufferSlot[Index];
+        }
+        Instances.push_back(Instance);
+    }
+
+    Chunk.Reserve(36);
+    Records = Chunk.Reserve((UINT)Ir.Interfaces.size() * 16);
+    Types = Chunk.Reserve((UINT)Ir.ClassTypes.size() * 12);
+    InstanceRecords = Chunk.Reserve((UINT)Instances.size() * 16);
+    Chunk.Put(0, (UINT)Instances.size());
+    Chunk.Put(4, (UINT)Ir.ClassTypes.size());
+    Chunk.Put(8, (UINT)Ir.Interfaces.size());
+    Chunk.Put(12, Program.InterfaceSlots);
+    Chunk.Put(16, InstanceRecords);
+    Chunk.Put(20, Types);
+    Chunk.Put(24, Records);
+
+    for (size_t Index = 0; Index < Ir.Interfaces.size(); Index++)
+    {
+        const HC_IR_INTERFACE& Interface = Ir.Interfaces[Index];
+        UINT Record = Records + (UINT)Index * 16;
+        UINT Ids = Chunk.Reserve((UINT)Interface.Classes.size() * 2);
+        UINT Tables;
+
+        Chunk.Align();
+        Tables = Chunk.Reserve((UINT)Interface.Classes.size() * 4);
+        for (size_t Class = 0; Class < Interface.Classes.size(); Class++)
+        {
+            USHORT Id = (USHORT)Interface.Classes[Class];
+
+            memcpy(&Chunk.Data[Ids + Class * 2], &Id, sizeof(Id));
+            Chunk.Put(Tables + (UINT)Class * 4, Interface.FirstTable + (UINT)Class);
+        }
+        Chunk.Put(Record, Interface.Variable->Size);
+        Chunk.Put(Record + 4, (UINT)Interface.Classes.size());
+        Chunk.Put(Record + 8, Ids);
+        Chunk.Put(Record + 12, Tables);
+    }
+
+    for (size_t Index = 0; Index < Instances.size(); Index++)
+    {
+        UINT Record = InstanceRecords + (UINT)Index * 16;
+
+        Chunk.Put(Record, Chunk.String(Instances[Index].Variable->Name));
+        Chunk.Align();
+        Chunk.PutWords(Record + 4, Instances[Index].Type, Instances[Index].Count);
+        Chunk.PutWords(Record + 8, Instances[Index].Buffer, Instances[Index].Variable->Offset / 16);
+        Chunk.PutWords(Record + 12, 0xFFFF, 0xFFFF);
+    }
+
+    for (size_t Index = 0; Index < Ir.ClassTypes.size(); Index++)
+    {
+        UINT Record = Types + (UINT)Index * 12;
+
+        Chunk.Put(Record, Chunk.String(Ir.ClassTypes[Index]->Name));
+        Chunk.Align();
+        Chunk.PutWords(Record + 4, (UINT)Index, (HcBufferSize(Program.StructType(Ir.ClassTypes[Index])) + 15) / 16);
+        Chunk.PutWords(Record + 8, 0, 0);
     }
 }
 
@@ -663,6 +889,13 @@ HcBuildContainer(
         hr = Writer.Add(Target.Stage == 'g' && Target.Major >= 5 ? HC_TAG_OSG5 : HC_TAG_OSGN, Outputs.Data.data(), Outputs.Size());
     if (SUCCEEDED(hr) && Target.Stage == 'h')
         hr = Writer.Add(HC_TAG_PCSG, Patch.Data.data(), Patch.Size());
+    if (SUCCEEDED(hr) && !Ir.Interfaces.empty())
+    {
+        HcChunkBuilder Interfaces;
+
+        HcWriteInterfaces(Program, Ir, Code, Interfaces);
+        hr = Writer.Add(HC_TAG_IFCE, Interfaces.Data.data(), Interfaces.Size());
+    }
     if (SUCCEEDED(hr))
         hr = Writer.Add(Target.Major >= 5 ? HC_TAG_SHEX : HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
     if (SUCCEEDED(hr) && Code.Requires != 0)

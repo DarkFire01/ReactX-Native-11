@@ -878,6 +878,21 @@ HcParser::MakeMethod(
     const HC_TYPE* Element;
     const HC_TYPE* FloatCoordinates;
     const HC_TYPE* IntOffset;
+    const HC_TYPE* Leaf = Type;
+
+    while (Leaf != nullptr && Leaf->Shape == HcShapeArray)
+        Leaf = Leaf->Element;
+    if (Leaf != nullptr && Leaf->Shape == HcShapeStruct && (Leaf->Struct->Class || Leaf->Struct->Interface))
+    {
+        std::vector<HC_FUNCTION*> Methods;
+
+        if (FindMethods(Leaf->Struct, Name, Methods) == nullptr)
+        {
+            Diag.Error(&Location, 3018, "invalid subscript '%s'", Name.c_str());
+            return MakeError(Location);
+        }
+        return ResolveCall(Methods, Name, Args, Location, Object);
+    }
 
     if (Type == nullptr || Type->Shape == HcShapeVoid)
         return MakeError(Location);

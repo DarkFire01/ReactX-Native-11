@@ -143,11 +143,18 @@ struct HC_FIELD
     HC_LOCATION Location;
 };
 
+struct HC_FUNCTION;
+
 struct HC_STRUCT
 {
     std::string Name;
     std::vector<HC_FIELD> Fields;
     HC_LOCATION Location;
+    /* Classes and interfaces: the interfaces a class implements and the methods it declares */
+    BOOL Class = FALSE;
+    BOOL Interface = FALSE;
+    std::vector<HC_STRUCT*> Bases;
+    std::vector<HC_FUNCTION*> Methods;
 };
 
 /* Storage and parameter qualifiers on HC_VARIABLE::Storage and HC_FIELD::Storage */
@@ -308,6 +315,8 @@ struct HC_EXPR
     BOOL LValue = FALSE;
     /* An identifier that did not resolve, which leaves a return without a value */
     BOOL Undeclared = FALSE;
+    /* A method call: Args[0] is the object the method runs on */
+    BOOL ThisCall = FALSE;
 };
 
 enum HC_STMT_KIND
@@ -397,6 +406,9 @@ struct HC_FUNCTION
     HC_FUNCTION* Definition = nullptr;
     BOOL Defined = FALSE;
     BOOL Visiting = FALSE;
+    /* Methods: the class or interface and the variable that stands for this */
+    HC_STRUCT* Owner = nullptr;
+    HC_VARIABLE* This = nullptr;
 };
 
 /* Front end options taken from the compile flags */
@@ -442,6 +454,10 @@ public:
     std::vector<HC_FUNCTION*> Functions;
     std::vector<HC_BUFFER*> Buffers;
     HC_BUFFER* GlobalBuffer = nullptr;
+    /* Classes in declaration order, and interface variables with their first slot in Offset and count in Size */
+    std::vector<HC_STRUCT*> Classes;
+    std::vector<HC_VARIABLE*> InterfaceVariables;
+    UINT InterfaceSlots = 0;
     HC_FRONT_OPTIONS Options;
 
 private:

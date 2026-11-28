@@ -221,6 +221,11 @@ HcVectorizer::Block(
         {
             Block(Entry.Body);
         }
+        else if (Entry.Kind == HcNodeCall)
+        {
+            for (UINT Body : std::vector<UINT>(Entry.Bodies))
+                Block(Body);
+        }
     }
 }
 
