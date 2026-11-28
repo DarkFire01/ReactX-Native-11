@@ -1353,6 +1353,10 @@ HcCodegen::Allocate(VOID)
 
         for (UINT Value : Entry.Src)
             Touch(Value, Position, FALSE);
+
+        /* Output writes list write numbers, not values */
+        if (Entry.Kind == HcVOutput)
+            continue;
         for (UINT Value : Entry.Dest)
             Touch(Value, Position, TRUE);
     }
@@ -3270,25 +3274,56 @@ HcCodegen::BuildPhase(
     LoopRanges.clear();
     Temps = 0;
 
-    Linearize(EntryBlock);
+    /* Outputs copied straight from inputs or constants are written first, the rest at the end */
+    HC_VINST Early;
 
+    Early.Kind = HcVOutput;
     Final.Kind = HcVOutput;
-    for (UINT Index = 0; Index < WriteList->size(); Index++)
     {
-        Final.Dest.push_back(Index);
-        Final.Src.push_back((*WriteList)[Index].Value);
+        /* Outputs are written in register order, so only a leading run of plain copies moves up */
+        std::vector<UINT> Order;
+        BOOL Leading = TRUE;
+
+        for (UINT Index = 0; Index < WriteList->size(); Index++)
+            Order.push_back(Index);
+        std::stable_sort(Order.begin(), Order.end(), [&](UINT Left, UINT Right) {
+            const HC_IR_ELEMENT& A = (*OutList)[(*WriteList)[Left].Element];
+            const HC_IR_ELEMENT& B = (*OutList)[(*WriteList)[Right].Element];
+
+            if (A.Register != B.Register)
+                return A.Register < B.Register;
+            return A.FirstComponent + (*WriteList)[Left].Component < B.FirstComponent + (*WriteList)[Right].Component;
+        });
+
+        for (UINT Index : Order)
+        {
+            UINT Value = (*WriteList)[Index].Value;
+            HC_VALUE_KIND Kind = Ir.Values[Value].Kind;
+
+            if (!(Kind == HcValueInput || Kind == HcValueConst || Kind == HcValueBuffer))
+                Leading = FALSE;
+            if (Leading)
+            {
+                Early.Dest.push_back(Index);
+                Early.Src.push_back(Value);
+            }
+        }
+
+        for (UINT Index = 0; Index < WriteList->size(); Index++)
+        {
+            if (std::find(Early.Dest.begin(), Early.Dest.end(), Index) != Early.Dest.end())
+                continue;
+            Final.Dest.push_back(Index);
+            Final.Src.push_back((*WriteList)[Index].Value);
+        }
     }
+    if (!Early.Src.empty())
+        Code.push_back(Early);
+
+    Linearize(EntryBlock);
     Code.push_back(Final);
 
-    {
-        /* Output writes count as uses but define nothing allocatable */
-        HC_VINST& Last = Code.back();
-        std::vector<UINT> Saved = Last.Dest;
-
-        Last.Dest.clear();
-        Allocate();
-        Last.Dest = Saved;
-    }
+    Allocate();
 
     /* Components this phase reads and writes */
     PhaseInputs.assign(Ir.Inputs.size(), 0);

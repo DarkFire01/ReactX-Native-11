@@ -756,7 +756,7 @@ HcLowerer::LaneOp(
                 Zero = FALSE;
         }
         if (Zero)
-            return Lanes(HcIrAnd, *Operands[0], *Operands[1]);
+            return Lanes(HcIrAnd, *Operands[1], *Operands[0]);
     }
 
     /* Constants go last in commutative ops, the way the reference compiler orders them */
