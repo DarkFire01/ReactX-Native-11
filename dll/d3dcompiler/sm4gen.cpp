@@ -4229,7 +4229,11 @@ HcCodegen::EmitOp(
         case HcIrDiscard:
             Begin(D3D10_SB_OPCODE_DISCARD);
             Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_NONZERO);
-            SourceScalar(Inst.Args[0]);
+            /* Shader models 1 to 3 hand clip() its whole value, read as a swizzle for the translation */
+            if (Inst.Aux == 1)
+                Source(Inst.Args, Linear((UINT)Inst.Args.size()), 0, FALSE);
+            else
+                SourceScalar(Inst.Args[0]);
             End();
             return;
 

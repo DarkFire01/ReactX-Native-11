@@ -4498,10 +4498,22 @@ HcLowerer::Intrinsic(
             return Lanes(HcIrF16ToF32, Args[0]);
         case HcIntrinsicClip:
         {
-            HC_VALUES Negative = Lanes(HcIrLt, Args[0], HC_VALUES{ Ir.Float(0.0f) });
-            UINT Any = Negative[0];
             HC_VALUES Ignored;
+            HC_VALUES Negative;
+            UINT Any;
 
+            /* texkill tests every component itself */
+            if (Model.LegacyMajor != 0)
+            {
+                UINT Id = ResourceInst(HcIrDiscard, 0, HC_NONE, HC_NONE, { Args[0] }, Ignored);
+
+                if (Id != HC_NONE)
+                    Ir.Insts[Id].Aux = 1;
+                return HC_VALUES();
+            }
+
+            Negative = Lanes(HcIrLt, Args[0], HC_VALUES{ Ir.Float(0.0f) });
+            Any = Negative[0];
             for (size_t Index = 1; Index < Negative.size(); Index++)
                 Any = Op2(HcIrOr, Any, Negative[Index]);
             ResourceInst(HcIrDiscard, 0, HC_NONE, HC_NONE, { HC_VALUES{ Any } }, Ignored);
