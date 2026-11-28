@@ -166,8 +166,8 @@ HcDisassembleSm2(
     _Inout_ HcDisasmText* Out,
     _In_opt_z_ const char* Comments,
     _In_ BOOL Standalone,
-    _In_reads_(Count) const UINT* Tokens,
-    _In_ UINT Count);
+    _In_reads_bytes_(Bytes) const BYTE* Data,
+    _In_ SIZE_T Bytes);
 
 VOID
 HcPrintLegacyMapping(

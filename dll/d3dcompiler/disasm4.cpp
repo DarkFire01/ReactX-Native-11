@@ -2117,12 +2117,15 @@ HcPrintSecondaryShaders(
         HcPrintLegacyMapping(Out, Chunk, Size);
         Out->UnsetColor();
 
-        Start = HcReadUint(Chunk + 12);
+        Start = Size >= 16 ? HcReadUint(Chunk + 12) : MAXUINT;
+        if (Start > Size)
+            return E_FAIL;
+
         Out->SetColor(HcColorComment);
         Out->Printf("//\n");
         Out->Printf("// %s shader bytecode:\n", Title);
         Out->Printf("//\n");
-        hr = HcDisassembleSm2(Out, nullptr, FALSE, reinterpret_cast<const UINT*>(Chunk + Start), (Size - Start + 3) / 4);
+        hr = HcDisassembleSm2(Out, nullptr, FALSE, Chunk + Start, Size - Start);
         if (FAILED(hr))
             return hr;
         Out->UnsetColor();

@@ -80,7 +80,7 @@ HcDisassembleShader(
             goto Exit;
         }
 
-        hr = HcDisassembleSm2(Out, Comments, TRUE, reinterpret_cast<const UINT*>(Data), (UINT)((Size + 3) / 4));
+        hr = HcDisassembleSm2(Out, Comments, TRUE, Data, Size);
     }
     else
     {
