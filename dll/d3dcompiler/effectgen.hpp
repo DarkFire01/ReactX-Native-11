@@ -76,6 +76,7 @@
 #define HC_FX_CONSTANT_BOOL 4
 
 struct HC_FX_TYPE;
+struct HC_FX_SIGNATURES;
 
 struct HC_FX_MEMBER
 {
@@ -115,6 +116,11 @@ struct HC_FX_SHADER
     std::vector<BYTE> Code;
     BOOL StreamOut = FALSE;
     std::string Decl;
+    /* fx_5_0 form: one declaration per stream, how many slots it gave and the rasterized stream */
+    std::string Decls[4];
+    BOOL HasDecl[4] = {};
+    UINT Streams = 0;
+    UINT Stream = 0;
 };
 
 struct HC_FX_OUT_ASSIGN
@@ -148,6 +154,8 @@ struct HC_FX_VAR
     std::vector<HC_FX_OUT_BLOCK> Blocks;
     std::vector<std::string> Strings;
     std::vector<HC_FX_SHADER> Shaders;
+    /* Initializers the declaration gave */
+    UINT Initialized = 0;
 };
 
 struct HC_FX_CBUFFER
@@ -214,6 +222,15 @@ private:
     BOOL Evaluate(_In_ const HC_FX_STATE* State, _In_ const HC_FX_VALUE* Value,
                   _Out_ std::vector<std::pair<UINT, UINT>>& Constants);
     BOOL Error(_In_ const HC_LOCATION& Location, _In_z_ _Printf_format_string_ PCSTR Format, ...);
+
+    /* effectlink.cpp */
+    BOOL SignaturesLink(_In_ const HC_FX_SIGNATURES& From, _In_ const HC_FX_SIGNATURES& To, _In_ UINT Link,
+                        _Out_ BOOL* Compatible);
+    BOOL StagesLink(_In_ const std::vector<HC_FX_SIGNATURES>& From, _In_ const std::vector<HC_FX_SIGNATURES>& To,
+                    _In_ UINT Link, _Out_ UINT* Linkage);
+    BOOL StageCandidates(_In_ const HC_FX_OUT_ASSIGN& Assign, _Out_ std::vector<const HC_FX_SHADER*>& Candidates,
+                         _Out_ BOOL* Shared);
+    BOOL CheckLinkage(_In_ const std::string& Technique, _In_ const std::string& Pass, _In_ const HC_FX_OUT_BLOCK& Assigns);
 
     HcDiagnostics& Diag;
     const HcPreprocessor& Pp;

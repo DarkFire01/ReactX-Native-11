@@ -6918,6 +6918,15 @@ HcLowerer::Run(
 
         if ((Parameter->Storage & HC_STORE_IN) || !(Parameter->Storage & HC_STORE_OUT))
         {
+            if ((Parameter->Storage & HC_STORE_UNIFORM) && Model.Uniforms != nullptr &&
+                Model.Uniforms->count(Parameter) != 0)
+            {
+                for (const HC_SCALAR& Value : Model.Uniforms->at(Parameter))
+                    Values.push_back(Ir.Constant(Value.Uint));
+                State.Env[Parameter] = Values;
+                continue;
+            }
+
             if (Parameter->Storage & HC_STORE_UNIFORM)
             {
                 Diag.Error(&Parameter->Location, 4500, "uniform entry point parameters are not supported yet");

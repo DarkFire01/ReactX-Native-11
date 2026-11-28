@@ -40,6 +40,8 @@ struct HC_FX_VALUE
     /* Compiles: the entry point and the values of its uniform parameters */
     std::string Entry;
     std::vector<HC_EXPR*> CallArgs;
+    std::vector<std::vector<HC_SCALAR>> ArgValues;
+    std::vector<BOOL> ArgConstant;
     /* Strings */
     std::string Text;
     /* Unary and binary operators by spelling */

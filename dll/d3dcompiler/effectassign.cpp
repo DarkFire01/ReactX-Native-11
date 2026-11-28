@@ -337,8 +337,10 @@ HcFxBuilder::CompileValue(
 
         if (HcFxIsShaderState(State) && (Value->Kind == HcFxValueCompile || Value->Kind == HcFxValueStreamOut))
         {
-            Out.Rhs = HC_FX_RHS_INLINE_SHADER;
-            return CompileShaderValue(Value, 0, Out.Shader);
+            if (!CompileShaderValue(Value, 0, Out.Shader))
+                return FALSE;
+            Out.Rhs = Out.Shader.Streams != 0 ? HC_FX_RHS_INLINE_SHADER_5 : HC_FX_RHS_INLINE_SHADER;
+            return TRUE;
         }
 
         if (!Evaluate(State, Value, Out.Constants))

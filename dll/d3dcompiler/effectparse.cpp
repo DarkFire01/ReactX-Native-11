@@ -160,6 +160,8 @@ HcFxParseCompile(
         if (Arg == nullptr)
             return nullptr;
         Value->CallArgs.push_back(Arg);
+        Value->ArgValues.emplace_back();
+        Value->ArgConstant.push_back(P.Evaluate(Arg, Value->ArgValues.back()));
         if (!P.AcceptPunct(","))
             break;
     }

@@ -91,6 +91,7 @@ public:
     VOID Put(_In_ UINT Value);
     VOID Annotations(_In_ const HC_FX_OUT_ANNOTATIONS& List);
     VOID Assign(_In_ const HC_FX_OUT_ASSIGN& Assign);
+    UINT Shader5(_In_opt_ const HC_FX_SHADER* Shader, _In_ BOOL Inline);
 
     BOOL Fx5;
     std::vector<BYTE> Unstructured;
@@ -234,6 +235,30 @@ HcFxWriter::Annotations(
     }
 }
 
+/* Shader record of fx_5_0: code, four stream out declarations, stream counts and interface bindings */
+UINT
+HcFxWriter::Shader5(
+    _In_opt_ const HC_FX_SHADER* Shader,
+    _In_ BOOL Inline)
+{
+    UINT Record[9] = {};
+
+    if (Shader != nullptr && Shader->Present)
+    {
+        Record[0] = Block(Shader->Code);
+        for (UINT Index = 0; Index < 4; Index++)
+            Record[1 + Index] = String(Shader->Decls[Index], Shader->HasDecl[Index]);
+        Record[5] = Shader->Streams;
+        Record[6] = Shader->Stream;
+    }
+
+    if (Inline)
+        return Data(Record, sizeof(Record));
+    for (UINT Value : Record)
+        Put(Value);
+    return 0;
+}
+
 VOID
 HcFxWriter::Assign(
     _In_ const HC_FX_OUT_ASSIGN& Assign)
@@ -289,6 +314,10 @@ HcFxWriter::Assign(
             Offset = Data(Pair, sizeof(Pair));
             break;
         }
+
+        case HC_FX_RHS_INLINE_SHADER_5:
+            Offset = Shader5(&Assign.Shader, TRUE);
+            break;
 
         default:
             break;
@@ -394,6 +423,11 @@ HcFxBuilder::Write(
                 Out.Put(Code);
                 Out.Put(Decl);
             }
+        }
+        else if (Kind >= HC_FX_PIXEL_SHADER_5 && Kind <= HC_FX_DOMAIN_SHADER)
+        {
+            for (UINT Index = 0; Index < Count; Index++)
+                Out.Shader5(Index < Var.Shaders.size() ? &Var.Shaders[Index] : nullptr, FALSE);
         }
         else if (Kind == HC_FX_STRING)
         {

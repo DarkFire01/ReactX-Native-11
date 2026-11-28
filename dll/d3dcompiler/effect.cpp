@@ -474,12 +474,15 @@ HcFxBuilder::AddEffectObject(
     }
     else if (Kind != HC_FX_RENDER_TARGET_VIEW && Kind != HC_FX_DEPTH_STENCIL_VIEW)
     {
+        Var.Initialized = (UINT)Decl.Shaders.size();
         Var.Shaders.resize(Count);
         for (UINT Index = 0; Index < Decl.Shaders.size() && Index < Count; Index++)
         {
             if (!CompileShaderValue(Decl.Shaders[Index], Kind, Var.Shaders[Index]))
                 return FALSE;
-            if (Var.Shaders[Index].StreamOut)
+            if (Var.Shaders[Index].Streams)
+                Kind = HC_FX_GEOMETRY_SHADER_5;
+            else if (Var.Shaders[Index].StreamOut && Kind != HC_FX_GEOMETRY_SHADER_5)
                 Kind = HC_FX_GEOMETRY_SHADER_SO;
         }
     }
@@ -487,6 +490,27 @@ HcFxBuilder::AddEffectObject(
     Var.Type = ObjectType(Kind, Name, Decl.Array ? Decl.Count : 0);
     (Var.Shared ? SharedObjects : Objects).push_back(Var);
     return TRUE;
+}
+
+/* Converts a folded scalar between HLSL component types */
+static HC_SCALAR
+HcFxConvertScalar(
+    _In_ HC_SCALAR In,
+    _In_ HC_BASE From,
+    _In_ HC_BASE To)
+{
+    HC_SCALAR Out;
+    BOOL FromFloat = HcIsFloatBase(From);
+
+    if (HcIsFloatBase(To))
+        Out.Float = FromFloat ? In.Float : From == HcBaseUint ? (float)In.Uint : (float)In.Int;
+    else if (To == HcBaseBool)
+        Out.Uint = (FromFloat ? In.Float != 0.0f : In.Uint != 0) ? 1 : 0;
+    else if (To == HcBaseUint)
+        Out.Uint = FromFloat ? (UINT)In.Float : In.Uint;
+    else
+        Out.Int = FromFloat ? (INT)In.Float : In.Int;
+    return Out;
 }
 
 /* Finds the entry point and compiles it for the profile a compile value names */
@@ -500,6 +524,7 @@ HcFxBuilder::CompileShaderValue(
     HC_TARGET Target;
     HC_FUNCTION* Entry = nullptr;
     ID3DBlob* Blob = nullptr;
+    std::map<const HC_VARIABLE*, std::vector<HC_SCALAR>> Uniforms;
     HRESULT hr;
 
     UNREFERENCED_PARAMETER(Kind);
@@ -512,7 +537,7 @@ HcFxBuilder::CompileShaderValue(
 
     if (Value->Kind == HcFxValueStreamOut)
     {
-        if (Value->Args.size() < 2 || Value->Args[0]->Kind != HcFxValueCompile || Value->Args[1]->Kind != HcFxValueString)
+        if ((Value->Args.size() != 2 && (Value->Args.size() != 6 || !Fx5)) || Value->Args[0]->Kind != HcFxValueCompile)
         {
             Diag.Error(&Value->Location, 0, "Invalid StreamOut decl");
             Failed = TRUE;
@@ -520,7 +545,41 @@ HcFxBuilder::CompileShaderValue(
         }
         Compile = Value->Args[0];
         Shader.StreamOut = TRUE;
-        Shader.Decl = Value->Args[1]->Text;
+
+        /* Four declarations and the rasterized stream in the fx_5_0 form */
+        for (size_t Index = 1; Index < Value->Args.size() && Index <= 4; Index++)
+        {
+            const HC_FX_VALUE* Decl = Value->Args[Index];
+
+            if (Decl->Kind == HcFxValueString)
+            {
+                Shader.Decls[Index - 1] = Decl->Text;
+                Shader.HasDecl[Index - 1] = TRUE;
+            }
+            else if (Decl->Kind != HcFxValueName || Decl->Name != "NULL")
+            {
+                Diag.Error(&Decl->Location, 0, "StreamOut declarations must be a literal string");
+                Failed = TRUE;
+                return FALSE;
+            }
+        }
+        Shader.Decl = Shader.Decls[0];
+        if (Value->Args.size() == 6)
+        {
+            const HC_FX_VALUE* Stream = Value->Args[5];
+
+            if (Stream->Kind == HcFxValueUnary && Stream->Op == "-" && Stream->Args[0]->Kind == HcFxValueNumber)
+                Shader.Stream = (UINT)-(INT)Stream->Args[0]->Number.Uint;
+            else if (Stream->Kind == HcFxValueNumber)
+                Shader.Stream = Stream->Number.Uint;
+            else
+            {
+                Diag.Error(&Stream->Location, 0, "StreamOut rasterization stream index must be a literal");
+                Failed = TRUE;
+                return FALSE;
+            }
+            Shader.Streams = 4;
+        }
     }
 
     if (Compile->Kind != HcFxValueCompile)
@@ -539,7 +598,13 @@ HcFxBuilder::CompileShaderValue(
 
     for (HC_FUNCTION* Function : Program.Functions)
     {
-        if (Function->Name == Compile->Entry && Function->Defined)
+        size_t Uniform = 0;
+
+        if (Function->Name != Compile->Entry || !Function->Defined)
+            continue;
+        for (const HC_VARIABLE* Parameter : Function->Parameters)
+            Uniform += (Parameter->Storage & HC_STORE_UNIFORM) != 0;
+        if (Uniform == Compile->CallArgs.size())
         {
             Entry = Function;
             break;
@@ -547,19 +612,40 @@ HcFxBuilder::CompileShaderValue(
     }
     if (Entry == nullptr)
     {
-        Diag.Error(&Compile->Location, 3501, "'%s': entrypoint not found", Compile->Entry.c_str());
-        Failed = TRUE;
-        return FALSE;
-    }
-    if (!Compile->CallArgs.empty())
-    {
-        Diag.Error(&Compile->Location, 4500, "uniform entry point arguments are not supported yet");
+        Diag.Error(&Compile->Location, 3013, "'%s': no matching %u parameter function", Compile->Entry.c_str(),
+                   (UINT)Compile->CallArgs.size());
         Failed = TRUE;
         return FALSE;
     }
 
+    /* The call arguments give the uniform parameters their values, in order */
+    for (const HC_VARIABLE* Parameter : Entry->Parameters)
+    {
+        size_t Arg = Uniforms.size();
+        std::vector<HC_SCALAR> Values;
+        UINT Count = HcComponentCount(Parameter->Type);
+
+        if ((Parameter->Storage & HC_STORE_UNIFORM) == 0)
+            continue;
+        if (!Compile->ArgConstant[Arg])
+        {
+            Diag.Error(&Compile->CallArgs[Arg]->Location, 3011, "value cannot be used as a uniform input");
+            Failed = TRUE;
+            return FALSE;
+        }
+        for (UINT Index = 0; Index < Count; Index++)
+        {
+            const std::vector<HC_SCALAR>& Given = Compile->ArgValues[Arg];
+            HC_SCALAR In = Given.empty() ? HC_SCALAR() : Given[Given.size() == 1 ? 0 : std::min<size_t>(Index, Given.size() - 1)];
+
+            Values.push_back(HcFxConvertScalar(In, Compile->CallArgs[Arg]->Type->Base, HcFxElementType(Parameter->Type)->Base));
+        }
+        Uniforms[Parameter] = Values;
+    }
+
     Target.Flags1 = Flags1;
     Target.Flags2 = 0;
+    Target.Uniforms = &Uniforms;
     hr = HcBuildShader(Pp, Program, Entry, Target, Diag, &Blob);
     if (FAILED(hr))
     {
@@ -600,6 +686,8 @@ HcFxBuilder::AddGroup(
             OutPass.Name = Pass.Name;
             ConvertAnnotations(&Pass.Annotations, OutPass.Annotations);
             if (!CompileBlock(Pass.Assigns, HcFxBlockPass, OutPass.Assigns))
+                return FALSE;
+            if (!CheckLinkage(Technique.Name.empty() ? "(null)" : Technique.Name, Pass.Name, OutPass.Assigns))
                 return FALSE;
             Tech.Passes.push_back(OutPass);
         }

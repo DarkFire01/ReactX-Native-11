@@ -492,6 +492,8 @@ struct HC_TARGET
     UINT LegacyMajor = 0;
     UINT Flags1 = 0;
     UINT Flags2 = 0;
+    /* Values effects give uniform entry point parameters, one scalar per component */
+    const std::map<const HC_VARIABLE*, std::vector<HC_SCALAR>>* Uniforms = nullptr;
 };
 
 /* Makes the statement the source of what lowering emits until the scope ends */
