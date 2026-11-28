@@ -6782,6 +6782,13 @@ HcLowerer::Run(
 
     AssignClassTypes();
 
+    /* The reference compiler gives up on interfaces in shader model 5.1 */
+    if (!Program.InterfaceVariables.empty() && Model.Major == 5 && Model.Minor == 1)
+    {
+        Diag.AddRaw("internal error: compilation aborted unexpectedly\n");
+        return FALSE;
+    }
+
     /* Before shader model 5 a double variable is an error by itself */
     if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0)
     {
