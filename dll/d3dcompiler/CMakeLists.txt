@@ -4,6 +4,7 @@ nt_add_usermode_dll(d3dcompiler_47
         blob.cpp
         checksum.cpp
         container.cpp
+        diag.cpp
         disasm.cpp
         disasm4.cpp
         disasm9.cpp
