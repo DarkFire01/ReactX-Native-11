@@ -76,34 +76,6 @@ D3DDisassemble11Trace(
 extern "C"
 HRESULT
 WINAPI
-D3DCompressShaders(
-    _In_ UINT uNumShaders,
-    _In_reads_(uNumShaders) D3D_SHADER_DATA* pShaderData,
-    _In_ UINT uFlags,
-    _Out_ ID3DBlob** ppCompressedData)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
-D3DDecompressShaders(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_ UINT uNumShaders,
-    _In_ UINT uStartIndex,
-    _In_reads_opt_(uNumShaders) UINT* pIndices,
-    _In_ UINT uFlags,
-    _Out_writes_(uNumShaders) ID3DBlob** ppShaders,
-    _Out_opt_ UINT* pTotalShaders)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DCreateLinker(
     _Out_ ID3D11Linker** ppLinker)
 {
