@@ -2095,7 +2095,9 @@ HcLowerer::UniformAccess(
             /* Vector element */
             if (Element != HC_NONE)
             {
-                Components = std::vector<UINT>{ Components[Element] };
+                /* The scalar keeps no layout of its own, so its place goes into the offset */
+                Offset += HcBufferComponentOffset(Type, Components[std::min<UINT>(Element, (UINT)Components.size() - 1)]);
+                Components = std::vector<UINT>{ 0 };
                 Type = Program.Scalar(Type->Base);
                 continue;
             }
