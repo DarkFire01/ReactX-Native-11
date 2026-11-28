@@ -115,12 +115,31 @@ public:
     VOID
     ReleaseInternalRef()
     {
-        if (--InternalCount == 0 && PublicCount == 0)
+        if (--InternalCount != 0 || PublicCount != 0)
+            return;
+
+        if (Owner.ContextCallDepth != 0)
+            Owner.RetireChild(this);
+        else
+            delete this;
+    }
+
+    /* Called once the context call that let go of it is over; it may have been bound again since */
+    VOID
+    DestroyRetired()
+    {
+        IsRetired = FALSE;
+        NextRetired = nullptr;
+        if (InternalCount == 0 && PublicCount == 0)
             delete this;
     }
 
     /* Made by RxQueryD3D10Face when a Direct3D 10 caller first asks for it */
     RxD3D10FaceBase* D3D10Face = nullptr;
+
+    /* On the device's list of children waiting for a context call to end */
+    BOOLEAN IsRetired = FALSE;
+    RxChildLifetime* NextRetired = nullptr;
 
 private:
     RxDevice& Owner;

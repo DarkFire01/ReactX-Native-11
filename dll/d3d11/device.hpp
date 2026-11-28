@@ -17,6 +17,7 @@
 #include "sharedrecord.hpp"
 
 class RxDevice;
+class RxChildLifetime;
 
 /* How a resource is shared, which picks the flags its kernel resource is created with */
 enum class RxShareKind : UCHAR
@@ -1116,6 +1117,19 @@ public:
     /* The lock ID3D10Multithread and ID3D11Multithread hand out */
     CRITICAL_SECTION ThreadLock;
     BOOL IsThreadProtected = FALSE;
+
+    /* Context calls under way. A child whose last reference goes during one waits for the call to end,
+       as the driver keeps it bound until the call has sent what replaces it */
+    volatile LONG ContextCallDepth = 0;
+    SRWLOCK RetiredLock = SRWLOCK_INIT;
+    RxChildLifetime* RetiredChildren = nullptr;
+
+    VOID
+    RetireChild(
+        _In_ RxChildLifetime* Child);
+
+    VOID
+    EndContextCall();
 };
 
 /* Holds the device lock for one immediate context call while multithread protection is on */
@@ -1124,14 +1138,17 @@ class RxContextGuard final
 public:
     explicit RxContextGuard(
         _In_ RxDevice& Device)
-        : Lock(Device.IsThreadProtected ? &Device.ThreadLock : nullptr)
+        : Device(Device),
+          Lock(Device.IsThreadProtected ? &Device.ThreadLock : nullptr)
     {
         if (Lock != nullptr)
             EnterCriticalSection(Lock);
+        InterlockedIncrement(&Device.ContextCallDepth);
     }
 
     ~RxContextGuard()
     {
+        Device.EndContextCall();
         if (Lock != nullptr)
             LeaveCriticalSection(Lock);
     }
@@ -1140,6 +1157,7 @@ public:
     RxContextGuard& operator=(const RxContextGuard&) = delete;
 
 private:
+    RxDevice& Device;
     CRITICAL_SECTION* Lock;
 };
 

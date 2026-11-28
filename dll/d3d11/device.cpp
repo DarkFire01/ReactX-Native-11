@@ -44,6 +44,43 @@ RxDevice::RxDevice(
     InitializeCriticalSection(&ThreadLock);
 }
 
+VOID
+RxDevice::RetireChild(
+    _In_ RxChildLifetime* Child)
+{
+    AcquireSRWLockExclusive(&RetiredLock);
+    if (!Child->IsRetired)
+    {
+        Child->IsRetired = TRUE;
+        Child->NextRetired = RetiredChildren;
+        RetiredChildren = Child;
+    }
+    ReleaseSRWLockExclusive(&RetiredLock);
+}
+
+/* The last context call to end destroys what the calls let go of, now that the driver has its new state */
+VOID
+RxDevice::EndContextCall()
+{
+    RxChildLifetime* Child;
+    RxChildLifetime* Next;
+
+    if (InterlockedDecrement(&ContextCallDepth) != 0)
+        return;
+
+    AcquireSRWLockExclusive(&RetiredLock);
+    Child = RetiredChildren;
+    RetiredChildren = nullptr;
+    ReleaseSRWLockExclusive(&RetiredLock);
+
+    /* One going may let go of others, which no longer wait as no call is under way */
+    for (; Child != nullptr; Child = Next)
+    {
+        Next = Child->NextRetired;
+        Child->DestroyRetired();
+    }
+}
+
 RxDevice::~RxDevice()
 {
     D3DKMT_DESTROYDEVICE Destroy;
