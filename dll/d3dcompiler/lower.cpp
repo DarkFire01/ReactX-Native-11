@@ -817,6 +817,27 @@ HcLowerer::LaneOp(
     for (const HC_VALUES* Operand : Operands)
         Width = std::max<UINT>(Width, (UINT)Operand->size());
 
+    /* Unsigned division and remainder by a power of two become a shift and a mask */
+    if ((Op == HcIrUDiv || Op == HcIrURem) && Operands.size() == 2 && !Operands[1]->empty())
+    {
+        UINT Divisor = Ir.Resolve((*Operands[1])[0]);
+        BOOL Same = Ir.IsConst(Divisor) && Ir.ConstBits(Divisor) != 0 && (Ir.ConstBits(Divisor) & (Ir.ConstBits(Divisor) - 1)) == 0;
+
+        for (UINT Lane : *Operands[1])
+            Same = Same && Ir.Resolve(Lane) == Divisor;
+        if (Same)
+        {
+            UINT Bits = Ir.ConstBits(Divisor);
+            UINT Shift = 0;
+
+            while ((1u << Shift) != Bits)
+                Shift++;
+            HC_VALUES Mask{ Ir.Constant(Op == HcIrURem ? Bits - 1 : Shift) };
+
+            return LaneOp(Op == HcIrURem ? HcIrAnd : HcIrUShr, { Operands[0], &Mask });
+        }
+    }
+
     /* Selects and copies of doubles */
     if ((Op == HcIrMovc && Operands.size() == 3) || (Op == HcIrMov && Operands.size() == 1))
     {
@@ -874,22 +895,27 @@ HcLowerer::LaneOp(
             return TRUE;
         };
 
-        /* Computed values first, then inputs, then constant buffers, each by position */
+        /* Computed values first, then inputs, then constant buffers, each by register; reads of one register
+           keep their order, which code generation turns around */
         auto Rank = [&](const HC_VALUES* Operand) -> UINT64 {
-            const HC_IR_VALUE& Value = Ir.Values[Ir.Resolve((*Operand)[0])];
+            UINT Leaf = Ir.Resolve((*Operand)[0]);
+
+            /* A negated or absolute operand ranks as what it modifies */
+            while (Ir.Values[Leaf].Kind == HcValueInst &&
+                   (Ir.Insts[Ir.Values[Leaf].Inst].Op == HcIrNeg || Ir.Insts[Ir.Values[Leaf].Inst].Op == HcIrAbs))
+            {
+                Leaf = Ir.Resolve(Ir.Insts[Ir.Values[Leaf].Inst].Args[Ir.Values[Leaf].Lane]);
+            }
+
+            const HC_IR_VALUE& Value = Ir.Values[Leaf];
 
             switch (Value.Kind)
             {
                 case HcValueInput:
-                    /* Control points picked at run time come after buffers, computed indices first */
-                    if (Value.Index != HC_NONE)
-                    {
-                        return (3ull << 60) | ((UINT64)(Ir.Values[Value.Index].Kind == HcValueInput) << 56) |
-                               ((UINT64)Value.Space << 48) | ((UINT64)Value.Element << 16) | Value.Offset;
-                    }
-                    return (1ull << 60) | ((UINT64)Value.Space << 48) | ((UINT64)Value.Element << 16) | Value.Offset;
+                    /* Control points picked at run time come after buffers */
+                    return ((Value.Index != HC_NONE ? 3ull : 1ull) << 60) | ((UINT64)Value.Space << 48) | ((UINT64)Value.Element << 16);
                 case HcValueBuffer:
-                    return (2ull << 60) | ((UINT64)Value.Element << 32) | Value.Offset;
+                    return (2ull << 60) | ((UINT64)Value.Element << 32) | (Value.Offset / 16);
                 default:
                     return 0;
             }

@@ -94,6 +94,7 @@ public:
 
 private:
     VOID FoldModifiers(VOID);
+    VOID SwapSameRegister(VOID);
     VOID NegatedMads(VOID);
     VOID WidenOutputs(VOID);
     VOID AssignSlots(VOID);
@@ -703,6 +704,93 @@ HcCodegen::FoldModifiers(VOID)
             Kept.push_back(Node);
         }
         Block.Nodes = Kept;
+    }
+}
+
+/* Commutative ops reading two parts of one register take them the other way round, as the reference does */
+VOID
+HcCodegen::SwapSameRegister(VOID)
+{
+    auto Register = [&](UINT Value) -> UINT64 {
+        /* Negation and absolute value end up as modifiers on the operand */
+        while (Ir.Values[Value].Kind == HcValueInst && (Ir.Insts[Ir.Values[Value].Inst].Op == HcIrNeg ||
+                                                        Ir.Insts[Ir.Values[Value].Inst].Op == HcIrAbs))
+        {
+            Value = Ir.Resolve(Ir.Insts[Ir.Values[Value].Inst].Args[Ir.Values[Value].Lane]);
+        }
+
+        const HC_IR_VALUE& Info = Ir.Values[Value];
+
+        if (Info.Kind == HcValueBuffer)
+            return (1ull << 60) | ((UINT64)Info.Element << 32) | (Info.Offset / 16);
+        if (Info.Kind != HcValueInput || Info.Space == HC_SPACE_ICB)
+            return 0;
+
+        const HC_IR_ELEMENT& Element = Info.Space == HC_SPACE_PATCH         ? Ir.Patch[Info.Element]
+                                       : Info.Space == HC_SPACE_CONTROL_OUT ? Ir.Outputs[Info.Element]
+                                                                            : Ir.Inputs[Info.Element];
+
+        if (Element.Special)
+            return 0;
+        return (2ull << 60) | ((UINT64)Info.Space << 32) | Element.Register;
+    };
+
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        BOOL Swap = Inst.ArgCount == 2 && !Inst.Dead;
+
+        switch (Inst.Op)
+        {
+            case HcIrAdd:
+            case HcIrMul:
+            case HcIrMin:
+            case HcIrMax:
+            case HcIrEq:
+            case HcIrNe:
+            case HcIrIAdd:
+            case HcIrIMul:
+            case HcIrIMin:
+            case HcIrIMax:
+            case HcIrUMin:
+            case HcIrUMax:
+            case HcIrAnd:
+            case HcIrOr:
+            case HcIrXor:
+            case HcIrIEq:
+            case HcIrINe:
+                break;
+            default:
+                Swap = FALSE;
+                break;
+        }
+        /* A literal goes before a read through a relative index or a patch constant */
+        BOOL Literal = Swap;
+        for (UINT Lane = 0; Literal && Lane < Inst.Width; Lane++)
+        {
+            const HC_IR_VALUE& Left = Ir.Values[Ir.Resolve(Inst.Args[Lane])];
+
+            if (!Ir.IsConst(Inst.Args[Inst.Width + Lane]) ||
+                !(Left.Index != HC_NONE || (Left.Kind == HcValueInput && Left.Space == HC_SPACE_PATCH)))
+            {
+                Literal = FALSE;
+            }
+        }
+
+        for (UINT Lane = 0; Swap && !Literal && Lane < Inst.Width; Lane++)
+        {
+            UINT64 Left = Register(Ir.Resolve(Inst.Args[Lane]));
+
+            if (Left == 0 || Left != Register(Ir.Resolve(Inst.Args[Inst.Width + Lane])))
+                Swap = FALSE;
+        }
+        if (!Swap)
+            continue;
+        for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+        {
+            std::swap(Inst.Args[Lane], Inst.Args[Inst.Width + Lane]);
+            if (Inst.Mods.size() >= 2 * Inst.Width)
+                std::swap(Inst.Mods[Lane], Inst.Mods[Inst.Width + Lane]);
+        }
     }
 }
 
@@ -2268,7 +2356,7 @@ HcCodegen::Allocate(VOID)
         if (Info.Kind != HcValueInst || Info.Inst >= Ir.Insts.size())
             return FALSE;
         Inst = &Ir.Insts[Info.Inst];
-        if (Inst->Op == HcIrSin || Inst->Op == HcIrCos || Inst->Op == HcIrUDiv || Inst->Op == HcIrURem || Inst->Op == HcIrIMul)
+        if (Inst->Op == HcIrSin || Inst->Op == HcIrCos || Inst->Op == HcIrIMul)
             return FALSE;
         if (!HcIsLaneOp(Inst->Op))
             return Inst->Op >= HcIrDp2 && Inst->Op <= HcIrLoadIndexable;
@@ -4933,9 +5021,25 @@ HcCodegen::BuildPhase(
     Early.Site = Ir.ReturnSite;
     Final.Site = Ir.ReturnSite;
     {
-        /* Outputs are written in register order, so only a leading run of plain copies moves up */
+        /* Outputs are written in register order, so only leading registers that are plain copies move up */
         std::vector<UINT> Order;
+        std::set<UINT> Computed;
         BOOL Leading = TRUE;
+
+        auto Copy = [&](UINT Index) -> BOOL {
+            UINT Value = (*WriteList)[Index].Value;
+            HC_VALUE_KIND Kind = Ir.Values[Value].Kind;
+
+            /* A read through a computed index waits for its index */
+            if (Ir.Values[Value].Index != HC_NONE && Allocatable(Ir.Resolve(Ir.Values[Value].Index)))
+                return FALSE;
+            return (Kind == HcValueInput || Kind == HcValueConst || Kind == HcValueBuffer) && (*WriteList)[Index].Index == HC_NONE;
+        };
+        for (UINT Index = 0; Index < WriteList->size(); Index++)
+        {
+            if (!Copy(Index))
+                Computed.insert((*OutList)[(*WriteList)[Index].Element].Register);
+        }
 
         for (UINT Index = 0; Index < WriteList->size(); Index++)
             Order.push_back(Index);
@@ -4951,13 +5055,9 @@ HcCodegen::BuildPhase(
         for (UINT Index : Order)
         {
             UINT Value = (*WriteList)[Index].Value;
-            HC_VALUE_KIND Kind = Ir.Values[Value].Kind;
 
-            if (!(Kind == HcValueInput || Kind == HcValueConst || Kind == HcValueBuffer) || Ir.Values[Value].Index != HC_NONE ||
-                (*WriteList)[Index].Index != HC_NONE)
-            {
+            if (Computed.count((*OutList)[(*WriteList)[Index].Element].Register))
                 Leading = FALSE;
-            }
             if (Leading)
             {
                 Early.Dest.push_back(Index);
@@ -4973,10 +5073,11 @@ HcCodegen::BuildPhase(
             Final.Src.push_back((*WriteList)[Index].Value);
         }
     }
+    GatherScopes.emplace_back();
+    for (UINT& Value : Early.Src)
+        Value = LocalPoint(Value);
     if (!Early.Src.empty())
         Code.push_back(Early);
-
-    GatherScopes.emplace_back();
     LinearizeNodes(EntryBlock);
     for (UINT& Value : Final.Src)
         Value = LocalPoint(Value);
@@ -5106,6 +5207,8 @@ HcCodegen::Run(VOID)
     PackSignature(Ir.Inputs, Target.Stage == 'v', FALSE);
     PackSignature(Ir.Outputs, FALSE, Target.Stage == 'p');
     PackSignature(Ir.Patch, FALSE, FALSE);
+    if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
+        SwapSameRegister();
 
     BuildGroups();
 
