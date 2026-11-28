@@ -553,7 +553,6 @@ private:
     HRESULT PrepareNodes(VOID);
     HRESULT CheckPrototypes(VOID);
     HRESULT CollectBindings(VOID);
-    HRESULT AddBinding(_In_ const HC_LINK_BINDING& Binding);
     HRESULT FinalizeSignature(_In_ BOOL Input);
     HRESULT PackSignature(_In_ HC_LINK_NODE* Node, _In_ BOOL Input, _In_ UINT Limit, _In_ BOOL Share);
     HRESULT AnalyzeFunctions(VOID);
@@ -612,7 +611,6 @@ private:
     UINT Calls = 0;
     UINT TempCount = 0;
     UINT ArrayRegisters = 0;
-    UINT Declarations = 0;
     std::vector<UINT> Code;
 };
 
@@ -833,14 +831,6 @@ HcGraphLinker::CheckPrototypes(VOID)
     return S_OK;
 }
 
-HRESULT
-HcGraphLinker::AddBinding(
-    _In_ const HC_LINK_BINDING& Binding)
-{
-    Bindings.push_back(Binding);
-    return S_OK;
-}
-
 /* Name of a binding of a node's RDEF */
 static const char*
 HcLinkBindingName(
@@ -963,7 +953,7 @@ HcGraphLinker::CollectBindings(VOID)
                 Binding.Count = 1;
                 Binding.Offset = 16 * Remap->Offset;
                 Binding.Kind = HcViewBuffer;
-                AddBinding(Binding);
+                Bindings.push_back(Binding);
                 continue;
             }
 
@@ -985,7 +975,7 @@ HcGraphLinker::CollectBindings(VOID)
                     Binding.Count = Count;
                     Binding.AsUav = Instance->Resources[Point].AsUav;
                     Binding.Kind = Binding.AsUav ? HcViewUav : HcViewResource;
-                    AddBinding(Binding);
+                    Bindings.push_back(Binding);
                     break;
                 case D3D_SIT_SAMPLER:
                     if (Point + Count >= Instance->Samplers.size())
@@ -999,7 +989,7 @@ HcGraphLinker::CollectBindings(VOID)
                     Binding.Slot = Instance->Samplers[Point].Slot;
                     Binding.Count = Count;
                     Binding.Kind = HcViewSampler;
-                    AddBinding(Binding);
+                    Bindings.push_back(Binding);
                     break;
                 case D3D_SIT_UAV_RWTYPED:
                 case D3D_SIT_UAV_RWSTRUCTURED:
@@ -1018,7 +1008,7 @@ HcGraphLinker::CollectBindings(VOID)
                     Binding.Slot = Instance->Uavs[Point].Slot;
                     Binding.Count = Count;
                     Binding.Kind = HcViewUav;
-                    AddBinding(Binding);
+                    Bindings.push_back(Binding);
                     break;
             }
         }
@@ -2884,7 +2874,6 @@ HcGraphLinker::EmitDeclarations(VOID)
                     }
                     break;
             }
-            Declarations++;
         }
     }
 
@@ -2939,7 +2928,6 @@ HcGraphLinker::EmitDeclarations(VOID)
                     HcLinkEmitDeclaration(&Code, D3D10_SB_OPCODE_DCL_OUTPUT, HcLinkMaskOperand(D3D10_SB_OPERAND_TYPE_OUTPUT, Reg.Index, Mask, Precision), 0, FALSE);
                     break;
             }
-            Declarations++;
         }
     }
 
