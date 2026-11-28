@@ -64,6 +64,18 @@ HcClassifyTarget(
     if (Text.compare(0, 4, "lib_") == 0)
         return HcTargetLibrary;
 
+    /* Vertex and pixel shaders for feature levels 9_1 and 9_3 */
+    if (Text.size() == 16 && (Text[0] == 'v' || Text[0] == 'p') && Text.compare(1, 14, "s_4_0_level_9_") == 0 &&
+        (Text[15] == '1' || Text[15] == '3'))
+    {
+        Target->Stage = Text[0];
+        Target->Major = 4;
+        Target->Minor = 0;
+        Target->Level9 = TRUE;
+        Target->LegacyMinor = Text[15] - '0';
+        return HcTargetShader;
+    }
+
     /* What this compiler generates so far: every SM4 and SM5 stage */
     if (Text.size() != 6 || Text[1] != 's' || Text[2] != '_' || Text[4] != '_')
         return HcTargetOther;
@@ -140,6 +152,7 @@ HcCompileShader(
     HC_FUNCTION* Entry = nullptr;
     HcIr Ir;
     HC_SHADER_CODE Code;
+    std::vector<BYTE> Legacy;
     ID3DBlob* Blob = nullptr;
     BOOL Ok = FALSE;
     HRESULT hr;
@@ -213,9 +226,12 @@ HcCompileShader(
             Ok = HcGenerateCode(Program, Ir, Entry, Target, Diag, Code);
         }
 
+        if (Ok && Target.Level9)
+            Ok = HcBuildLevel9(Program, Entry, Target, Diag, Legacy);
+
         if (Ok)
         {
-            hr = HcBuildContainer(Program, Ir, Code, Target, &Blob);
+            hr = HcBuildContainer(Program, Ir, Code, Target, Legacy, &Blob);
             if (FAILED(hr))
                 Ok = FALSE;
         }

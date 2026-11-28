@@ -604,6 +604,7 @@ HcBuildContainer(
     _In_ HcIr& Ir,
     _In_ const HC_SHADER_CODE& Code,
     _In_ const HC_TARGET& Target,
+    _In_ const std::vector<BYTE>& Legacy,
     _Outptr_ ID3DBlob** Blob)
 {
     HcContainerWriter Writer;
@@ -633,6 +634,25 @@ HcBuildContainer(
     Stat.assign(Target.Major >= 5 ? 37 : 29, 0);
     for (UINT Index = 0; Index < Stat.size() && Index < HcStatFieldCount; Index++)
         Stat[Index] = Code.Stat[Index];
+
+    /* Feature level 9 shaders lead with the legacy program and put the reflection chunks last */
+    if (!Legacy.empty())
+    {
+        hr = Writer.Add(HC_TAG_AON9, Legacy.data(), (UINT)Legacy.size());
+        if (SUCCEEDED(hr))
+            hr = Writer.Add(HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
+        if (SUCCEEDED(hr))
+            hr = Writer.Add(HC_TAG_STAT, Stat.data(), (UINT)Stat.size() * sizeof(UINT));
+        if (SUCCEEDED(hr))
+            hr = Writer.Add(HC_TAG_RDEF, Rdef.Chunk.Data.data(), Rdef.Chunk.Size());
+        if (SUCCEEDED(hr))
+            hr = Writer.Add(HC_TAG_ISGN, Inputs.Data.data(), Inputs.Size());
+        if (SUCCEEDED(hr))
+            hr = Writer.Add(HC_TAG_OSGN, Outputs.Data.data(), Outputs.Size());
+        if (FAILED(hr))
+            return hr;
+        return Writer.ToBlob(HcHashRetailData, Blob);
+    }
 
     hr = Writer.Add(HC_TAG_RDEF, Rdef.Chunk.Data.data(), Rdef.Chunk.Size());
     if (SUCCEEDED(hr))

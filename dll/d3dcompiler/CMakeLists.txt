@@ -26,6 +26,7 @@ nt_add_usermode_dll(d3dcompiler_47
         rdef.cpp
         reflect.cpp
         sema.cpp
+        sm2gen.cpp
         sm4decode.cpp
         sm4gen.cpp
         stubs.cpp

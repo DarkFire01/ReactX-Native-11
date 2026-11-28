@@ -37,11 +37,21 @@ HcGenerateCode(
     _Inout_ HcDiagnostics& Diag,
     _Out_ HC_SHADER_CODE& Code);
 
-/* Builds the DXBC container with RDEF, signatures, code and STAT */
+/* Compiles the shader model 2 version of a feature level 9 shader into an Aon9 chunk */
+BOOL
+HcBuildLevel9(
+    _Inout_ HcProgram& Program,
+    _In_ HC_FUNCTION* Entry,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag,
+    _Out_ std::vector<BYTE>& Chunk);
+
+/* Builds the DXBC container with RDEF, signatures, code and STAT, and Aon9 when Legacy has one */
 HRESULT
 HcBuildContainer(
     _In_ HcProgram& Program,
     _In_ HcIr& Ir,
     _In_ const HC_SHADER_CODE& Code,
     _In_ const HC_TARGET& Target,
+    _In_ const std::vector<BYTE>& Legacy,
     _Outptr_ ID3DBlob** Blob);

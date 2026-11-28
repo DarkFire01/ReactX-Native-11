@@ -375,6 +375,8 @@ struct HC_TARGET
     UINT Major = 4;
     UINT Minor = 0;
     BOOL Level9 = FALSE;
+    /* Feature level 9 targets: the minor level, 1 or 3 */
+    UINT LegacyMinor = 0;
     UINT Flags1 = 0;
     UINT Flags2 = 0;
 };
