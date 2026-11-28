@@ -357,7 +357,8 @@ HcFxBuilder::AddObject(
     Var.Type = ConvertType(Variable->Type, Variable->Location, &Offset, FALSE);
     if (Var.Type == nullptr)
         return !Failed;
-    Var.Bind = Variable->Binding.HasRegister ? Variable->Binding.Index : MAXUINT;
+    /* Registers of objects are left to the shaders, the record keeps none */
+    Var.Bind = MAXUINT;
     Var.Shared = (Variable->Storage & HC_STORE_SHARED) != 0 && Child;
     Count = Var.Type->Elements != 0 ? Var.Type->Elements : 1;
 
@@ -458,7 +459,7 @@ HcFxBuilder::AddEffectObject(
 
     Var.Name = Decl.Name;
     Var.Semantic = Decl.Semantic.Text;
-    Var.Bind = Decl.Binding.HasRegister ? Decl.Binding.Index : MAXUINT;
+    Var.Bind = MAXUINT;
     Var.Shared = (Decl.Storage & HC_STORE_SHARED) != 0 && Child;
     ConvertAnnotations(&Decl.Annotations, Var.Annotations);
 
