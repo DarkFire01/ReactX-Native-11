@@ -1,0 +1,2843 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Register allocation and SM4/SM5 token emission
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#include "gen.hpp"
+
+#include "sm4code.hpp"
+#include <array>
+#include <functional>
+#include <map>
+
+/* oStencilRef, newer than the SDK header this builds with */
+#define HC_OPERAND_STENCIL_REF ((D3D10_SB_OPERAND_TYPE)41)
+
+/* Linear instruction kinds before registers are known */
+enum HC_VKIND
+{
+    HcVOp,
+    HcVMove,
+    HcVIf,
+    HcVElse,
+    HcVEndIf,
+    HcVLoop,
+    HcVEndLoop,
+    HcVBreak,
+    HcVBreakC,
+    HcVContinue,
+    HcVContinueC,
+    HcVOutput,
+    HcVRet,
+};
+
+struct HC_VINST
+{
+    HC_VKIND Kind = HcVOp;
+    UINT Inst = HC_NONE;
+    std::vector<UINT> Dest;
+    std::vector<UINT> Src;
+    BOOL OnZero = FALSE;
+};
+
+/* Where one scalar lives */
+struct HC_LOC
+{
+    D3D10_SB_OPERAND_TYPE File = D3D10_SB_OPERAND_TYPE_IMMEDIATE32;
+    UINT Index = 0;
+    UINT Register = 0;
+    UINT Component = 0;
+    UINT Bits = 0;
+    /* Dynamic constant buffer reads keep the index value and the base register */
+    BOOL Relative = FALSE;
+};
+
+/* Operand token builders */
+
+static UINT
+HcOperandToken(
+    _In_ D3D10_SB_OPERAND_TYPE Type,
+    _In_ UINT Dimension)
+{
+    return ENCODE_D3D10_SB_OPERAND_TYPE(Type) | ENCODE_D3D10_SB_OPERAND_INDEX_DIMENSION((D3D10_SB_OPERAND_INDEX_DIMENSION)Dimension);
+}
+
+class HcCodegen
+{
+public:
+    HcCodegen(_Inout_ HcProgram& Prog, _Inout_ HcIr& Code, _In_ HC_FUNCTION* Function, _In_ const HC_TARGET& Tgt,
+              _Inout_ HcDiagnostics& Diagnostics, _Out_ HC_SHADER_CODE& Result)
+        : Program(Prog), Ir(Code), EntryPoint(Function), Target(Tgt), Diag(Diagnostics), Out(Result)
+    {
+    }
+
+    BOOL Run(VOID);
+
+private:
+    VOID FoldModifiers(VOID);
+    VOID AssignSlots(VOID);
+    VOID PackSignature(_Inout_ std::vector<HC_IR_ELEMENT>& Elements, _In_ BOOL PerRegister, _In_ BOOL Targets);
+    VOID Linearize(_In_ UINT Block);
+    VOID EmitPhiMoves(_In_ const std::vector<HC_IR_PHI>& Phis, _In_ UINT Input);
+    VOID LoopEdgeMoves(_In_ UINT LoopNode, _In_ UINT Edge, _In_ BOOL Exit);
+    UINT NewTemp(VOID);
+    VOID GatherOperands(_In_ UINT Inst);
+    UINT SourceKey(_In_ UINT Value);
+    BOOL Allocatable(_In_ UINT Value);
+    VOID Allocate(VOID);
+    HC_LOC Where(_In_ UINT Value);
+
+    /* Token emission */
+    VOID Emit(VOID);
+    VOID Begin(_In_ UINT Opcode);
+    VOID End(VOID);
+    VOID DestRegister(_In_ const HC_LOC& Location, _In_ UINT Mask);
+    VOID DestNull(VOID);
+    VOID Source(_In_ const std::vector<UINT>& Values, _In_ const std::vector<UINT>& DestComponents, _In_ UCHAR Modifier,
+                _In_ BOOL ScalarSelect);
+    VOID SourceScalar(_In_ UINT Value);
+    VOID ImmediateScalar(_In_ UINT Bits);
+    VOID ResourceOperand(_In_ D3D10_SB_OPERAND_TYPE Type, _In_ UINT Slot, _In_opt_ const UCHAR* Swizzle);
+    VOID EmitOp(_In_ UINT Inst);
+    VOID EmitLaneOp(_In_ UINT Inst, _In_ UINT Opcode);
+    VOID EmitMove(_In_ const std::vector<UINT>& Dest, _In_ const std::vector<UINT>& Src);
+    VOID EmitDeclarations(VOID);
+    VOID CountStat(_In_ UINT Opcode);
+
+    HcProgram& Program;
+    HcIr& Ir;
+    HC_FUNCTION* EntryPoint;
+    const HC_TARGET& Target;
+    HcDiagnostics& Diag;
+    HC_SHADER_CODE& Out;
+
+    std::vector<HC_VINST> Code;
+    std::vector<UINT> Group;
+    std::vector<std::vector<UINT>> Groups;
+    std::vector<HC_LOC> Location;
+    std::vector<BOOL> Placed;
+    std::vector<UINT> Uses;
+    std::vector<std::pair<UINT, UINT>> LoopRanges;
+    std::vector<UINT> Body;
+    std::vector<UINT> Instruction;
+    std::vector<UINT> Stack;
+    UINT Temps = 0;
+    BOOL Sm5 = FALSE;
+    std::vector<std::vector<UINT>> LoopBreakNodes;
+};
+
+static UINT
+HcOpcodeOf(
+    _In_ HC_IR_OP Op)
+{
+    switch (Op)
+    {
+        case HcIrMov:
+        case HcIrNeg:
+        case HcIrAbs:
+        case HcIrSat:
+            return D3D10_SB_OPCODE_MOV;
+        case HcIrAdd:
+            return D3D10_SB_OPCODE_ADD;
+        case HcIrMul:
+            return D3D10_SB_OPCODE_MUL;
+        case HcIrMad:
+            return D3D10_SB_OPCODE_MAD;
+        case HcIrDiv:
+            return D3D10_SB_OPCODE_DIV;
+        case HcIrMin:
+            return D3D10_SB_OPCODE_MIN;
+        case HcIrMax:
+            return D3D10_SB_OPCODE_MAX;
+        case HcIrFrc:
+            return D3D10_SB_OPCODE_FRC;
+        case HcIrRoundNi:
+            return D3D10_SB_OPCODE_ROUND_NI;
+        case HcIrRoundPi:
+            return D3D10_SB_OPCODE_ROUND_PI;
+        case HcIrRoundNe:
+            return D3D10_SB_OPCODE_ROUND_NE;
+        case HcIrRoundZ:
+            return D3D10_SB_OPCODE_ROUND_Z;
+        case HcIrSqrt:
+            return D3D10_SB_OPCODE_SQRT;
+        case HcIrRsq:
+            return D3D10_SB_OPCODE_RSQ;
+        case HcIrRcp:
+            return D3D11_SB_OPCODE_RCP;
+        case HcIrExp:
+            return D3D10_SB_OPCODE_EXP;
+        case HcIrLog:
+            return D3D10_SB_OPCODE_LOG;
+        case HcIrSin:
+        case HcIrCos:
+            return D3D10_SB_OPCODE_SINCOS;
+        case HcIrDerivRtx:
+            return D3D10_SB_OPCODE_DERIV_RTX;
+        case HcIrDerivRty:
+            return D3D10_SB_OPCODE_DERIV_RTY;
+        case HcIrDerivRtxCoarse:
+            return D3D11_SB_OPCODE_DERIV_RTX_COARSE;
+        case HcIrDerivRtyCoarse:
+            return D3D11_SB_OPCODE_DERIV_RTY_COARSE;
+        case HcIrDerivRtxFine:
+            return D3D11_SB_OPCODE_DERIV_RTX_FINE;
+        case HcIrDerivRtyFine:
+            return D3D11_SB_OPCODE_DERIV_RTY_FINE;
+        case HcIrEq:
+            return D3D10_SB_OPCODE_EQ;
+        case HcIrNe:
+            return D3D10_SB_OPCODE_NE;
+        case HcIrLt:
+            return D3D10_SB_OPCODE_LT;
+        case HcIrGe:
+            return D3D10_SB_OPCODE_GE;
+        case HcIrIAdd:
+        case HcIrINeg:
+            return Op == HcIrINeg ? D3D10_SB_OPCODE_INEG : D3D10_SB_OPCODE_IADD;
+        case HcIrIMul:
+            return D3D10_SB_OPCODE_IMUL;
+        case HcIrIMad:
+            return D3D10_SB_OPCODE_IMAD;
+        case HcIrIMin:
+            return D3D10_SB_OPCODE_IMIN;
+        case HcIrIMax:
+            return D3D10_SB_OPCODE_IMAX;
+        case HcIrUMin:
+            return D3D10_SB_OPCODE_UMIN;
+        case HcIrUMax:
+            return D3D10_SB_OPCODE_UMAX;
+        case HcIrUDiv:
+        case HcIrURem:
+            return D3D10_SB_OPCODE_UDIV;
+        case HcIrIShl:
+            return D3D10_SB_OPCODE_ISHL;
+        case HcIrIShr:
+            return D3D10_SB_OPCODE_ISHR;
+        case HcIrUShr:
+            return D3D10_SB_OPCODE_USHR;
+        case HcIrAnd:
+            return D3D10_SB_OPCODE_AND;
+        case HcIrOr:
+            return D3D10_SB_OPCODE_OR;
+        case HcIrXor:
+            return D3D10_SB_OPCODE_XOR;
+        case HcIrNot:
+            return D3D10_SB_OPCODE_NOT;
+        case HcIrIEq:
+            return D3D10_SB_OPCODE_IEQ;
+        case HcIrINe:
+            return D3D10_SB_OPCODE_INE;
+        case HcIrILt:
+            return D3D10_SB_OPCODE_ILT;
+        case HcIrIGe:
+            return D3D10_SB_OPCODE_IGE;
+        case HcIrULt:
+            return D3D10_SB_OPCODE_ULT;
+        case HcIrUGe:
+            return D3D10_SB_OPCODE_UGE;
+        case HcIrFtoI:
+            return D3D10_SB_OPCODE_FTOI;
+        case HcIrFtoU:
+            return D3D10_SB_OPCODE_FTOU;
+        case HcIrItoF:
+            return D3D10_SB_OPCODE_ITOF;
+        case HcIrUtoF:
+            return D3D10_SB_OPCODE_UTOF;
+        case HcIrF32ToF16:
+            return D3D11_SB_OPCODE_F32TOF16;
+        case HcIrF16ToF32:
+            return D3D11_SB_OPCODE_F16TOF32;
+        case HcIrCountBits:
+            return D3D11_SB_OPCODE_COUNTBITS;
+        case HcIrFirstBitHi:
+            return D3D11_SB_OPCODE_FIRSTBIT_HI;
+        case HcIrFirstBitShi:
+            return D3D11_SB_OPCODE_FIRSTBIT_SHI;
+        case HcIrFirstBitLo:
+            return D3D11_SB_OPCODE_FIRSTBIT_LO;
+        case HcIrBfRev:
+            return D3D11_SB_OPCODE_BFREV;
+        case HcIrMovc:
+            return D3D10_SB_OPCODE_MOVC;
+        default:
+            return D3D10_SB_OPCODE_NOP;
+    }
+}
+
+/* Float ops whose sources take neg and abs modifiers */
+static BOOL
+HcTakesFloatModifiers(
+    _In_ HC_IR_OP Op)
+{
+    switch (Op)
+    {
+        case HcIrMov:
+        case HcIrAdd:
+        case HcIrMul:
+        case HcIrMad:
+        case HcIrDiv:
+        case HcIrMin:
+        case HcIrMax:
+        case HcIrSat:
+        case HcIrFrc:
+        case HcIrRoundNi:
+        case HcIrRoundPi:
+        case HcIrRoundNe:
+        case HcIrRoundZ:
+        case HcIrSqrt:
+        case HcIrRsq:
+        case HcIrRcp:
+        case HcIrExp:
+        case HcIrLog:
+        case HcIrSin:
+        case HcIrCos:
+        case HcIrDerivRtx:
+        case HcIrDerivRty:
+        case HcIrEq:
+        case HcIrNe:
+        case HcIrLt:
+        case HcIrGe:
+        case HcIrFtoI:
+        case HcIrFtoU:
+        case HcIrDp2:
+        case HcIrDp3:
+        case HcIrDp4:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+static BOOL
+HcIsFloatArithmetic(
+    _In_ HC_IR_OP Op)
+{
+    switch (Op)
+    {
+        case HcIrAdd:
+        case HcIrMul:
+        case HcIrMad:
+        case HcIrDiv:
+        case HcIrMin:
+        case HcIrMax:
+        case HcIrFrc:
+        case HcIrRoundNi:
+        case HcIrRoundPi:
+        case HcIrRoundNe:
+        case HcIrRoundZ:
+        case HcIrSqrt:
+        case HcIrRsq:
+        case HcIrRcp:
+        case HcIrExp:
+        case HcIrLog:
+        case HcIrDp2:
+        case HcIrDp3:
+        case HcIrDp4:
+        case HcIrMov:
+        case HcIrSample:
+        case HcIrSampleL:
+        case HcIrSampleB:
+        case HcIrSampleD:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* Neg, abs and saturate move into the instructions that use or make the value */
+VOID
+HcCodegen::FoldModifiers(VOID)
+{
+    std::vector<UINT> Count(Ir.Values.size(), 0);
+
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        Inst.Mods.assign(Inst.Args.size(), 0);
+        if (Inst.Dead)
+            continue;
+        for (UINT Arg : Inst.Args)
+            Count[Arg]++;
+    }
+    for (HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            Count[Node.Condition]++;
+        for (HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+        for (HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+    }
+    for (HC_IR_OUTPUT& Write : Ir.Writes)
+        Count[Write.Value]++;
+
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead || !HcTakesFloatModifiers(Inst.Op))
+            continue;
+
+        for (size_t Index = 0; Index < Inst.Args.size(); Index++)
+        {
+            for (UINT Round = 0; Round < 2; Round++)
+            {
+                UINT Value = Inst.Args[Index];
+                const HC_IR_VALUE& Info = Ir.Values[Value];
+                HC_IR_INST* Source;
+
+                if (Info.Kind != HcValueInst)
+                    break;
+                Source = &Ir.Insts[Info.Inst];
+                if (Source->Dead)
+                    break;
+
+                if ((Source->Op != HcIrNeg && Source->Op != HcIrAbs) || Source->Saturate)
+                    break;
+
+                /* Compose outer(op(inner(x))) into one neg/abs pair applied to x */
+                {
+                    UCHAR Inner = Source->Mods.size() > Info.Lane ? Source->Mods[Info.Lane] : 0;
+                    UCHAR Outer = Inst.Mods[Index];
+                    BOOL Abs = (Inner & HC_MOD_ABS) != 0;
+                    BOOL Neg = (Inner & HC_MOD_NEG) != 0;
+
+                    if (Source->Op == HcIrNeg)
+                    {
+                        Neg = !Neg;
+                    }
+                    else
+                    {
+                        Abs = TRUE;
+                        Neg = FALSE;
+                    }
+
+                    if (Outer & HC_MOD_ABS)
+                    {
+                        Abs = TRUE;
+                        Neg = FALSE;
+                    }
+                    if (Outer & HC_MOD_NEG)
+                        Neg = !Neg;
+
+                    Inst.Mods[Index] = (UCHAR)((Abs ? HC_MOD_ABS : 0) | (Neg ? HC_MOD_NEG : 0));
+                }
+
+                Count[Value]--;
+                Inst.Args[Index] = Source->Args[Info.Lane];
+                Count[Inst.Args[Index]]++;
+            }
+        }
+    }
+
+    /* Saturate on a value made by a single use float instruction becomes _sat there */
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        BOOL Fold = TRUE;
+
+        if (Inst.Dead || Inst.Op != HcIrSat)
+            continue;
+
+        for (UINT Lane = 0; Lane < Inst.Width && Fold; Lane++)
+        {
+            const HC_IR_VALUE& Info = Ir.Values[Inst.Args[Lane]];
+
+            if (Inst.Mods[Lane] != 0 || Info.Kind != HcValueInst || Count[Inst.Args[Lane]] != 1)
+                Fold = FALSE;
+            else if (!HcIsFloatArithmetic(Ir.Insts[Info.Inst].Op) || Ir.Insts[Info.Inst].Saturate ||
+                     Ir.Insts[Info.Inst].Dead)
+                Fold = FALSE;
+            else if (Ir.Values[Inst.Args[Lane]].Inst != Ir.Values[Inst.Args[0]].Inst)
+                Fold = FALSE;
+        }
+
+        if (!Fold)
+            continue;
+
+        /* Every live lane of the producer must flow into this saturate */
+        HC_IR_INST& Producer = Ir.Insts[Ir.Values[Inst.Args[0]].Inst];
+        UINT Covered = 0;
+
+        for (UINT Lane = 0; Lane < Producer.Width; Lane++)
+        {
+            for (UINT Mine = 0; Mine < Inst.Width; Mine++)
+            {
+                if (Inst.Args[Mine] == Producer.Result[Lane])
+                    Covered++;
+            }
+        }
+
+        if (Covered != Producer.Width)
+            continue;
+
+        Producer.Saturate = TRUE;
+        for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+            Ir.Replaced[Inst.Result[Lane]] = Inst.Args[Lane];
+        Inst.Dead = TRUE;
+    }
+
+    /* Apply the replacements and drop instructions nobody reads any more */
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        for (UINT& Arg : Inst.Args)
+            Arg = Ir.Resolve(Arg);
+    }
+    for (HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            Node.Condition = Ir.Resolve(Node.Condition);
+        for (HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT& Input : Phi.Inputs)
+                Input = Ir.Resolve(Input);
+        }
+        for (HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT& Input : Phi.Inputs)
+                Input = Ir.Resolve(Input);
+        }
+    }
+    for (HC_IR_OUTPUT& Write : Ir.Writes)
+        Write.Value = Ir.Resolve(Write.Value);
+
+    Count.assign(Ir.Values.size(), 0);
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead)
+            continue;
+        for (UINT Arg : Inst.Args)
+            Count[Arg]++;
+    }
+    for (HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            Count[Node.Condition]++;
+        for (HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+        for (HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Count[Input]++;
+        }
+    }
+    for (HC_IR_OUTPUT& Write : Ir.Writes)
+        Count[Write.Value]++;
+
+    /* Neg and abs instructions with no readers left are gone; repeat until stable */
+    for (BOOL Changed = TRUE; Changed;)
+    {
+        Changed = FALSE;
+        for (HC_IR_INST& Inst : Ir.Insts)
+        {
+            BOOL Used = FALSE;
+
+            if (Inst.Dead || (Inst.Flags & HC_INST_SIDE_EFFECT))
+                continue;
+            for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+            {
+                if (Inst.Result[Lane] != HC_NONE && Count[Inst.Result[Lane]] != 0)
+                    Used = TRUE;
+            }
+            if (Used)
+                continue;
+            Inst.Dead = TRUE;
+            for (UINT Arg : Inst.Args)
+                Count[Arg]--;
+            Changed = TRUE;
+        }
+    }
+
+    for (HC_IR_BLOCK& Block : Ir.Blocks)
+    {
+        std::vector<UINT> Kept;
+
+        for (UINT Node : Block.Nodes)
+        {
+            if (Ir.Nodes[Node].Kind == HcNodeInst && Ir.Insts[Ir.Nodes[Node].Inst].Dead)
+                continue;
+            Kept.push_back(Node);
+        }
+        Block.Nodes = Kept;
+    }
+}
+
+/* Slots for the resources and constant buffers the code still uses */
+VOID
+HcCodegen::AssignSlots(VOID)
+{
+    std::vector<BOOL> Used(Ir.Resources.size(), FALSE);
+    std::map<CHAR, std::set<UINT>> Taken;
+
+    Out.BufferSlot.assign(Program.Buffers.size(), HC_NONE);
+    Out.BufferRegisters.assign(Program.Buffers.size(), 0);
+    Out.BufferDynamic.assign(Program.Buffers.size(), FALSE);
+
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead)
+            continue;
+        if (Inst.Resource != HC_NONE)
+            Used[Inst.Resource] = TRUE;
+        if (Inst.Sampler != HC_NONE)
+            Used[Inst.Sampler] = TRUE;
+        if (Inst.Op == HcIrLoadCb)
+        {
+            HC_BUFFER* Buffer = Program.Buffers[Inst.Aux];
+
+            Out.BufferDynamic[Inst.Aux] = TRUE;
+            for (HC_VARIABLE* Variable : Buffer->Variables)
+            {
+                UINT Start = Variable->Offset / 16;
+                UINT End = (Variable->Offset + Variable->Size + 15) / 16;
+
+                if (Inst.Aux2 >= Start && Inst.Aux2 < End)
+                {
+                    Out.UsedVariables.insert(Variable);
+                    Out.BufferRegisters[Inst.Aux] = std::max(Out.BufferRegisters[Inst.Aux], End);
+                }
+            }
+            if (Out.BufferSlot[Inst.Aux] == HC_NONE)
+                Out.BufferSlot[Inst.Aux] = 0;
+        }
+
+        for (UINT Arg : Inst.Args)
+        {
+            const HC_IR_VALUE& Value = Ir.Values[Arg];
+
+            if (Value.Kind == HcValueBuffer)
+            {
+                HC_BUFFER* Buffer = Program.Buffers[Value.Element];
+
+                if (Out.BufferSlot[Value.Element] == HC_NONE)
+                    Out.BufferSlot[Value.Element] = 0;
+                Out.BufferRegisters[Value.Element] = std::max(Out.BufferRegisters[Value.Element], Value.Offset / 16 + 1);
+                for (HC_VARIABLE* Variable : Buffer->Variables)
+                {
+                    if (Value.Offset >= Variable->Offset && Value.Offset < Variable->Offset + Variable->Size)
+                        Out.UsedVariables.insert(Variable);
+                }
+            }
+        }
+    }
+
+    auto NoteBuffer = [&](UINT Arg) {
+        const HC_IR_VALUE& Value = Ir.Values[Arg];
+
+        if (Value.Kind != HcValueBuffer)
+            return;
+        HC_BUFFER* Buffer = Program.Buffers[Value.Element];
+
+        if (Out.BufferSlot[Value.Element] == HC_NONE)
+            Out.BufferSlot[Value.Element] = 0;
+        Out.BufferRegisters[Value.Element] = std::max(Out.BufferRegisters[Value.Element], Value.Offset / 16 + 1);
+        for (HC_VARIABLE* Variable : Buffer->Variables)
+        {
+            if (Value.Offset >= Variable->Offset && Value.Offset < Variable->Offset + Variable->Size)
+                Out.UsedVariables.insert(Variable);
+        }
+    };
+
+    for (HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            NoteBuffer(Node.Condition);
+        for (HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT Input : Phi.Inputs)
+                NoteBuffer(Input);
+        }
+        for (HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT Input : Phi.Inputs)
+                NoteBuffer(Input);
+        }
+    }
+    for (HC_IR_OUTPUT& Write : Ir.Writes)
+        NoteBuffer(Write.Value);
+
+    for (UINT Index = 0; Index < Ir.Resources.size(); Index++)
+        Ir.Resources[Index].Used = Used[Index];
+
+    auto KindOf = [](const HC_IR_RESOURCE& Resource) -> CHAR {
+        if (Resource.Type == D3D_SIT_SAMPLER)
+            return 's';
+        if (Resource.Type >= D3D_SIT_UAV_RWTYPED)
+            return 'u';
+        return 't';
+    };
+
+    /* Explicit registers first, then the rest in declaration order */
+    for (HC_IR_RESOURCE& Resource : Ir.Resources)
+    {
+        if (!Resource.Used || !Resource.Variable->Binding.HasRegister)
+            continue;
+        Resource.Slot = Resource.Variable->Binding.Index;
+        for (UINT Index = 0; Index < Resource.Count; Index++)
+            Taken[KindOf(Resource)].insert(Resource.Slot + Index);
+    }
+
+    std::vector<HC_IR_RESOURCE*> Order;
+    for (HC_IR_RESOURCE& Resource : Ir.Resources)
+    {
+        if (Resource.Used && !Resource.Variable->Binding.HasRegister)
+            Order.push_back(&Resource);
+    }
+    std::stable_sort(Order.begin(), Order.end(),
+                     [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) { return Left->Variable->Order < Right->Variable->Order; });
+
+    for (HC_IR_RESOURCE* Resource : Order)
+    {
+        std::set<UINT>& Slots = Taken[KindOf(*Resource)];
+        UINT Slot = 0;
+
+        for (;;)
+        {
+            BOOL Free = TRUE;
+
+            for (UINT Index = 0; Index < Resource->Count; Index++)
+            {
+                if (Slots.count(Slot + Index))
+                    Free = FALSE;
+            }
+            if (Free)
+                break;
+            Slot++;
+        }
+
+        Resource->Slot = Slot;
+        for (UINT Index = 0; Index < Resource->Count; Index++)
+            Slots.insert(Slot + Index);
+    }
+
+    std::set<UINT>& Banks = Taken['b'];
+    for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+    {
+        if (Out.BufferSlot[Index] != HC_NONE && Program.Buffers[Index]->Binding.HasRegister)
+        {
+            Out.BufferSlot[Index] = Program.Buffers[Index]->Binding.Index;
+            Banks.insert(Out.BufferSlot[Index]);
+        }
+    }
+    for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+    {
+        UINT Slot = 0;
+
+        if (Out.BufferSlot[Index] == HC_NONE || Program.Buffers[Index]->Binding.HasRegister)
+            continue;
+        while (Banks.count(Slot))
+            Slot++;
+        Out.BufferSlot[Index] = Slot;
+        Banks.insert(Slot);
+    }
+
+    /* Dynamic reads cover the whole variable they index */
+    for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+    {
+        if (!Out.BufferDynamic[Index])
+            continue;
+        for (const HC_VARIABLE* Variable : Out.UsedVariables)
+        {
+            if (Variable->Buffer == Program.Buffers[Index])
+                Out.BufferRegisters[Index] = std::max(Out.BufferRegisters[Index], (Variable->Offset + Variable->Size + 15) / 16);
+        }
+    }
+}
+
+/* Worst fit packing: each element goes to the compatible row with the most room */
+VOID
+HcCodegen::PackSignature(
+    _Inout_ std::vector<HC_IR_ELEMENT>& Elements,
+    _In_ BOOL PerRegister,
+    _In_ BOOL Targets)
+{
+    struct HC_ROW
+    {
+        UINT Used = 0;
+        UINT Key = 0;
+    };
+    std::vector<HC_ROW> Rows;
+
+    for (HC_IR_ELEMENT& Element : Elements)
+    {
+        UINT Key;
+        INT Best = -1;
+        UINT BestFree = 0;
+
+        if (Element.Special)
+            continue;
+
+        if (Targets)
+        {
+            if (Element.SystemValue == D3D_NAME_TARGET)
+            {
+                Element.Register = Element.Index;
+                Element.FirstComponent = 0;
+            }
+            else
+            {
+                Element.Register = HC_NONE;
+            }
+            continue;
+        }
+
+        if (PerRegister)
+        {
+            Element.Register = (UINT)Rows.size();
+            Element.FirstComponent = 0;
+            Rows.emplace_back();
+            Rows.back().Used = 4;
+            continue;
+        }
+
+        Key = Element.Interpolation;
+        if (Element.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32)
+            Key |= 0x80000000u;
+        if (Element.SystemValue != D3D_NAME_UNDEFINED)
+            Key |= 0x40000000u | (Element.SystemValue << 20);
+
+        for (UINT Row = 0; Row < Rows.size(); Row++)
+        {
+            UINT Free = 4 - Rows[Row].Used;
+
+            if (Rows[Row].Key != Key || Free < Element.Components)
+                continue;
+            if (Best < 0 || Free > BestFree)
+            {
+                Best = (INT)Row;
+                BestFree = Free;
+            }
+        }
+
+        if (Best < 0)
+        {
+            Rows.emplace_back();
+            Rows.back().Key = Key;
+            Best = (INT)Rows.size() - 1;
+        }
+
+        Element.Register = (UINT)Best;
+        Element.FirstComponent = Rows[Best].Used;
+        Rows[Best].Used += Element.Components;
+    }
+}
+
+/* Linearization */
+
+BOOL
+HcCodegen::Allocatable(
+    _In_ UINT Value)
+{
+    HC_VALUE_KIND Kind = Ir.Values[Value].Kind;
+
+    return Kind == HcValueInst || Kind == HcValuePhi || (Kind == HcValueUndef && Value < Group.size() && Group[Value] != HC_NONE);
+}
+
+UINT
+HcCodegen::NewTemp(VOID)
+{
+    UINT Value = Ir.NewValue(HcValueUndef);
+
+    Group.resize(Ir.Values.size(), HC_NONE);
+    return Value;
+}
+
+/* A key naming the register a value sits in before allocation */
+UINT
+HcCodegen::SourceKey(
+    _In_ UINT Value)
+{
+    const HC_IR_VALUE& Info = Ir.Values[Value];
+
+    switch (Info.Kind)
+    {
+        case HcValueConst:
+        case HcValueUndef:
+            if (Value < Group.size() && Group[Value] != HC_NONE)
+                return 0x10000000u | Group[Value];
+            return 0;
+        case HcValueInput:
+            if (Ir.Inputs[Info.Element].Special)
+                return 0x30000000u | Info.Element;
+            return 0x20000000u | Ir.Inputs[Info.Element].Register;
+        case HcValueBuffer:
+            return 0x40000000u | (Info.Element << 16) | (Info.Offset / 16);
+        default:
+            if (Value < Group.size() && Group[Value] != HC_NONE)
+                return 0x10000000u | Group[Value];
+            return 0x70000000u | Value;
+    }
+}
+
+/* Non lane instructions need each operand in one register */
+VOID
+HcCodegen::GatherOperands(
+    _In_ UINT Index)
+{
+    /* Instructions may be added below, so always index afresh */
+    UINT Start = 0;
+
+    for (UINT Operand = 0; Operand < Ir.Insts[Index].ArgCount; Operand++)
+    {
+        UINT Width = Ir.Insts[Index].ArgWidth[Operand];
+        UINT First = SourceKey(Ir.Insts[Index].Args[Start]);
+        BOOL Mixed = FALSE;
+        BOOL AllConstant = TRUE;
+
+        for (UINT Lane = 0; Lane < Width; Lane++)
+        {
+            UINT Value = Ir.Insts[Index].Args[Start + Lane];
+
+            if (SourceKey(Value) != First)
+                Mixed = TRUE;
+            if (Ir.Values[Value].Kind != HcValueConst)
+                AllConstant = FALSE;
+            if (Ir.Insts[Index].Mods.size() > Start + Lane && Ir.Insts[Index].Mods[Start + Lane] != Ir.Insts[Index].Mods[Start])
+                Mixed = TRUE;
+        }
+
+        if (Mixed && !AllConstant)
+        {
+            std::vector<UINT> Copies;
+            UINT GroupId = (UINT)Groups.size();
+            HC_VINST Move;
+
+            Groups.emplace_back();
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                UINT Temp = NewTemp();
+
+                Group[Temp] = GroupId;
+                Groups.back().push_back(Temp);
+                Copies.push_back(Temp);
+            }
+
+            Move.Kind = HcVMove;
+            Move.Dest = Copies;
+            for (UINT Lane = 0; Lane < Width; Lane++)
+                Move.Src.push_back(Ir.Insts[Index].Args[Start + Lane]);
+
+            /* Keep the modifiers on the move */
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                if (Ir.Insts[Index].Mods.size() > Start + Lane && Ir.Insts[Index].Mods[Start + Lane] != 0)
+                {
+                    UINT Value = Move.Src[Lane];
+                    HC_IR_INST Fix;
+                    UINT FixId;
+                    UINT Result;
+
+                    Fix.Op = (Ir.Insts[Index].Mods[Start + Lane] & HC_MOD_ABS) ? HcIrAbs : HcIrNeg;
+                    Fix.Width = 1;
+                    Fix.ArgCount = 1;
+                    Fix.ArgWidth[0] = 1;
+                    Fix.Args.push_back(Value);
+                    Fix.Mods.push_back((UCHAR)(Ir.Insts[Index].Mods[Start + Lane] & HC_MOD_NEG && Fix.Op == HcIrAbs ? HC_MOD_NEG : 0));
+                    FixId = (UINT)Ir.Insts.size();
+                    Ir.Insts.push_back(Fix);
+                    Result = Ir.NewValue(HcValueInst);
+                    Ir.Values[Result].Inst = FixId;
+                    Ir.Values[Result].Lane = 0;
+                    Ir.Insts[FixId].Result[0] = Result;
+                    Group.resize(Ir.Values.size(), HC_NONE);
+                    Group[Result] = (UINT)Groups.size();
+                    Groups.emplace_back(std::vector<UINT>{ Result });
+
+                    HC_VINST Pre;
+                    Pre.Kind = HcVOp;
+                    Pre.Inst = FixId;
+                    Code.push_back(Pre);
+                    Move.Src[Lane] = Result;
+                    Ir.Insts[Index].Mods[Start + Lane] = 0;
+                }
+            }
+
+            Code.push_back(Move);
+            for (UINT Lane = 0; Lane < Width; Lane++)
+                Ir.Insts[Index].Args[Start + Lane] = Copies[Lane];
+        }
+
+        Start += Width;
+    }
+}
+
+VOID
+HcCodegen::EmitPhiMoves(
+    _In_ const std::vector<HC_IR_PHI>& Phis,
+    _In_ UINT Input)
+{
+    HC_VINST Move;
+
+    for (const HC_IR_PHI& Phi : Phis)
+    {
+        if (Input >= Phi.Inputs.size())
+            continue;
+        if (Ir.Resolve(Phi.Inputs[Input]) == Phi.Result)
+            continue;
+        Move.Dest.push_back(Phi.Result);
+        Move.Src.push_back(Phi.Inputs[Input]);
+    }
+
+    if (Move.Dest.empty())
+        return;
+
+    /* Sources that are destinations of the same copy go through temps first */
+    std::set<UINT> Targets(Move.Dest.begin(), Move.Dest.end());
+    for (size_t Index = 0; Index < Move.Src.size(); Index++)
+    {
+        if (Targets.count(Move.Src[Index]) && Move.Src[Index] != Move.Dest[Index])
+        {
+            HC_VINST Save;
+            UINT Temp = NewTemp();
+
+            Group[Temp] = (UINT)Groups.size();
+            Groups.emplace_back(std::vector<UINT>{ Temp });
+            Save.Kind = HcVMove;
+            Save.Dest.push_back(Temp);
+            Save.Src.push_back(Move.Src[Index]);
+            Code.push_back(Save);
+            Move.Src[Index] = Temp;
+        }
+    }
+
+    Move.Kind = HcVMove;
+    Code.push_back(Move);
+}
+
+VOID
+HcCodegen::LoopEdgeMoves(
+    _In_ UINT LoopNode,
+    _In_ UINT Edge,
+    _In_ BOOL Exit)
+{
+    HC_IR_NODE& Loop = Ir.Nodes[LoopNode];
+
+    if (Exit)
+        EmitPhiMoves(Loop.ExitPhis, Edge);
+    else
+        EmitPhiMoves(Loop.Phis, Edge + 1);
+}
+
+VOID
+HcCodegen::Linearize(
+    _In_ UINT Block)
+{
+    for (UINT NodeId : Ir.Blocks[Block].Nodes)
+    {
+        HC_IR_NODE& Node = Ir.Nodes[NodeId];
+        HC_VINST Entry;
+
+        switch (Node.Kind)
+        {
+            case HcNodeInst:
+            {
+                HC_IR_INST& Inst = Ir.Insts[Node.Inst];
+
+                if (Inst.Dead)
+                    break;
+                if (!HcIsLaneOp(Inst.Op))
+                    GatherOperands(Node.Inst);
+                Entry.Kind = HcVOp;
+                Entry.Inst = Node.Inst;
+                Code.push_back(Entry);
+                break;
+            }
+
+            case HcNodeIf:
+            {
+                UINT Condition = Ir.Resolve(Node.Condition);
+
+                if (Ir.IsConst(Condition))
+                {
+                    BOOL Taken = (Ir.ConstBits(Condition) != 0) != (Node.OnZero != FALSE);
+
+                    Linearize(Taken ? Node.Then : Node.Else);
+                    EmitPhiMoves(Node.Phis, Taken ? 0 : 1);
+                    break;
+                }
+
+                Entry.Kind = HcVIf;
+                Entry.Src.push_back(Condition);
+                Entry.OnZero = Node.OnZero;
+                Code.push_back(Entry);
+                Linearize(Node.Then);
+                EmitPhiMoves(Node.Phis, 0);
+
+                {
+                    size_t Mark = Code.size();
+                    HC_VINST Else;
+
+                    Else.Kind = HcVElse;
+                    Code.push_back(Else);
+                    Linearize(Node.Else);
+                    EmitPhiMoves(Node.Phis, 1);
+                    if (Code.size() == Mark + 1)
+                        Code.pop_back();
+                }
+
+                Entry = HC_VINST();
+                Entry.Kind = HcVEndIf;
+                Code.push_back(Entry);
+                break;
+            }
+
+            case HcNodeLoop:
+            {
+                size_t Start;
+                BOOL EndsWithBreak = FALSE;
+
+                EmitPhiMoves(Node.Phis, 0);
+                Start = Code.size();
+                Entry.Kind = HcVLoop;
+                Entry.Inst = NodeId;
+                Code.push_back(Entry);
+                Linearize(Node.Body);
+
+                if (!Ir.Blocks[Node.Body].Nodes.empty())
+                {
+                    HC_IR_NODE& Last = Ir.Nodes[Ir.Blocks[Node.Body].Nodes.back()];
+
+                    if (Last.Kind == HcNodeBreak && Last.Loop == NodeId)
+                        EndsWithBreak = TRUE;
+                }
+
+                /* The last back edge is the fall through at the end of the body */
+                if (!EndsWithBreak && Node.BackEdges > 0)
+                    EmitPhiMoves(Node.Phis, Node.BackEdges);
+
+                Entry = HC_VINST();
+                Entry.Kind = HcVEndLoop;
+                Entry.Inst = NodeId;
+                Code.push_back(Entry);
+                LoopRanges.emplace_back((UINT)Start, (UINT)Code.size() - 1);
+                break;
+            }
+
+            case HcNodeBreak:
+                LoopEdgeMoves(Node.Loop, Node.Edge, TRUE);
+                Entry.Kind = HcVBreak;
+                Code.push_back(Entry);
+                break;
+
+            case HcNodeBreakIf:
+                LoopEdgeMoves(Node.Loop, Node.Edge, TRUE);
+                Entry.Kind = HcVBreakC;
+                Entry.Src.push_back(Ir.Resolve(Node.Condition));
+                Entry.OnZero = Node.OnZero;
+                Code.push_back(Entry);
+                break;
+
+            case HcNodeContinue:
+                LoopEdgeMoves(Node.Loop, Node.Edge, FALSE);
+                Entry.Kind = HcVContinue;
+                Code.push_back(Entry);
+                break;
+
+            case HcNodeContinueIf:
+            {
+                /* Back edge copies must not run when the loop goes on, so wrap them */
+                HC_VINST If;
+
+                If.Kind = HcVIf;
+                If.Src.push_back(Ir.Resolve(Node.Condition));
+                If.OnZero = Node.OnZero;
+                Code.push_back(If);
+                LoopEdgeMoves(Node.Loop, Node.Edge, FALSE);
+                Entry.Kind = HcVContinue;
+                Code.push_back(Entry);
+                Entry = HC_VINST();
+                Entry.Kind = HcVEndIf;
+                Code.push_back(Entry);
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+}
+
+/* Register allocation */
+
+VOID
+HcCodegen::Allocate(VOID)
+{
+    std::vector<UINT> First(Ir.Values.size(), HC_NONE);
+    std::vector<UINT> Last(Ir.Values.size(), 0);
+    std::vector<UINT> FirstDef(Ir.Values.size(), HC_NONE);
+    std::vector<UINT> FirstUse(Ir.Values.size(), HC_NONE);
+    std::vector<UINT> OutputUse(Ir.Values.size(), HC_NONE);
+
+    Uses.assign(Ir.Values.size(), 0);
+    Location.assign(Ir.Values.size(), HC_LOC());
+    Placed.assign(Ir.Values.size(), FALSE);
+
+    auto Touch = [&](UINT Value, UINT Position, BOOL Def) {
+        if (Value >= First.size())
+            return;
+        if (First[Value] == HC_NONE || Position < First[Value])
+            First[Value] = Position;
+        if (Position > Last[Value])
+            Last[Value] = Position;
+        if (Def)
+        {
+            if (FirstDef[Value] == HC_NONE)
+                FirstDef[Value] = Position;
+        }
+        else
+        {
+            Uses[Value]++;
+            if (FirstUse[Value] == HC_NONE)
+                FirstUse[Value] = Position;
+        }
+    };
+
+    for (UINT Position = 0; Position < Code.size(); Position++)
+    {
+        HC_VINST& Entry = Code[Position];
+
+        if (Entry.Kind == HcVOp)
+        {
+            HC_IR_INST& Inst = Ir.Insts[Entry.Inst];
+
+            for (UINT Arg : Inst.Args)
+                Touch(Arg, Position, FALSE);
+            for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+            {
+                if (Inst.Result[Lane] != HC_NONE)
+                    Touch(Inst.Result[Lane], Position, TRUE);
+            }
+            continue;
+        }
+
+        for (UINT Value : Entry.Src)
+            Touch(Value, Position, FALSE);
+        for (UINT Value : Entry.Dest)
+            Touch(Value, Position, TRUE);
+    }
+
+    /* Loops stretch values that cross their bounds or carry over between trips */
+    for (UINT Round = 0; Round < 2; Round++)
+    {
+        for (auto& Range : LoopRanges)
+        {
+            for (UINT Value = 0; Value < First.size(); Value++)
+            {
+                if (First[Value] == HC_NONE)
+                    continue;
+                if (Last[Value] < Range.first || First[Value] > Range.second)
+                    continue;
+
+                BOOL Outside = First[Value] < Range.first || Last[Value] > Range.second;
+                BOOL Carried = FirstUse[Value] != HC_NONE && FirstDef[Value] != HC_NONE && FirstUse[Value] <= FirstDef[Value] &&
+                               Allocatable(Value);
+
+                if (Outside || Carried)
+                {
+                    First[Value] = std::min(First[Value], Range.first);
+                    Last[Value] = std::max(Last[Value], Range.second);
+                }
+            }
+        }
+    }
+
+    /* Results whose only reader is one output component write straight to it */
+    std::vector<UINT> OutputRegister(Ir.Values.size(), HC_NONE);
+    std::vector<UINT> OutputComponent(Ir.Values.size(), 0);
+
+    for (const HC_VINST& Entry : Code)
+    {
+        if (Entry.Kind != HcVOutput)
+            continue;
+        for (size_t Index = 0; Index < Entry.Src.size(); Index++)
+        {
+            const HC_IR_OUTPUT& Write = Ir.Writes[Entry.Dest[Index]];
+            const HC_IR_ELEMENT& Element = Ir.Outputs[Write.Element];
+
+            OutputRegister[Entry.Src[Index]] = Element.Register == HC_NONE ? 0xFFFF0000u | Write.Element : Element.Register;
+            OutputComponent[Entry.Src[Index]] = Element.FirstComponent + Write.Component;
+        }
+    }
+
+    for (UINT GroupId = 0; GroupId < Groups.size(); GroupId++)
+    {
+        std::vector<UINT>& Lanes = Groups[GroupId];
+        BOOL Direct = !Lanes.empty();
+        UINT Register = HC_NONE;
+
+        for (UINT Value : Lanes)
+        {
+            const HC_IR_VALUE& Info = Ir.Values[Value];
+
+            if (Info.Kind != HcValueInst || Uses[Value] != 1 || OutputRegister[Value] == HC_NONE)
+            {
+                Direct = FALSE;
+                break;
+            }
+            if (Register == HC_NONE)
+                Register = OutputRegister[Value];
+            else if (Register != OutputRegister[Value])
+                Direct = FALSE;
+            if (Ir.Insts[Info.Inst].Op == HcIrSin || Ir.Insts[Info.Inst].Op == HcIrCos ||
+                Ir.Insts[Info.Inst].Op == HcIrUDiv || Ir.Insts[Info.Inst].Op == HcIrURem ||
+                Ir.Insts[Info.Inst].Op == HcIrIMul)
+            {
+                Direct = Direct && TRUE;
+            }
+        }
+
+        /* Lanes of one value written to one component twice cannot share */
+        if (Direct)
+        {
+            std::set<UINT> Components;
+
+            for (UINT Value : Lanes)
+            {
+                if (!Components.insert(OutputComponent[Value]).second)
+                    Direct = FALSE;
+            }
+        }
+
+        if (!Direct)
+            continue;
+
+        for (UINT Value : Lanes)
+        {
+            HC_LOC Where;
+
+            if (OutputRegister[Value] >= 0xFFFF0000u)
+            {
+                const HC_IR_ELEMENT& Element = Ir.Outputs[OutputRegister[Value] & 0xFFFF];
+
+                Where.File = Element.SystemValue == D3D_NAME_DEPTH                 ? D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH
+                             : Element.SystemValue == D3D_NAME_COVERAGE            ? D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK
+                             : Element.SystemValue == D3D_NAME_DEPTH_GREATER_EQUAL ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL
+                             : Element.SystemValue == D3D_NAME_DEPTH_LESS_EQUAL    ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL
+                                                                                   : HC_OPERAND_STENCIL_REF;
+                Where.Index = 0;
+            }
+            else
+            {
+                Where.File = D3D10_SB_OPERAND_TYPE_OUTPUT;
+                Where.Index = OutputRegister[Value];
+            }
+            Where.Component = OutputComponent[Value];
+            Location[Value] = Where;
+            Placed[Value] = TRUE;
+        }
+    }
+
+    /* Linear scan over groups ordered by where they start */
+    std::vector<UINT> Order;
+    std::vector<UINT> GroupStart(Groups.size(), HC_NONE);
+
+    for (UINT GroupId = 0; GroupId < Groups.size(); GroupId++)
+    {
+        for (UINT Value : Groups[GroupId])
+        {
+            if (First[Value] != HC_NONE)
+                GroupStart[GroupId] = std::min(GroupStart[GroupId], First[Value]);
+        }
+        if (GroupStart[GroupId] != HC_NONE && !Groups[GroupId].empty() && !Placed[Groups[GroupId][0]])
+            Order.push_back(GroupId);
+    }
+
+    std::stable_sort(Order.begin(), Order.end(), [&](UINT Left, UINT Right) { return GroupStart[Left] < GroupStart[Right]; });
+
+    std::vector<std::array<UINT, 4>> Busy;
+
+    for (UINT GroupId : Order)
+    {
+        std::vector<UINT>& Lanes = Groups[GroupId];
+        UINT Start = GroupStart[GroupId];
+        std::vector<UINT> Live;
+
+        for (UINT Value : Lanes)
+        {
+            if (First[Value] != HC_NONE)
+                Live.push_back(Value);
+        }
+
+        if (Live.empty())
+            continue;
+
+        for (UINT Register = 0;; Register++)
+        {
+            UINT FreeMask = 0;
+            UINT FreeCount = 0;
+
+            if (Register >= Busy.size())
+                Busy.push_back({ 0, 0, 0, 0 });
+
+            for (UINT Component = 0; Component < 4; Component++)
+            {
+                if (Busy[Register][Component] == 0 || Busy[Register][Component] - 1 < Start)
+                {
+                    FreeMask |= 1u << Component;
+                    FreeCount++;
+                }
+            }
+
+            if (FreeCount < Live.size())
+                continue;
+
+            UINT Component = 0;
+            for (UINT Value : Live)
+            {
+                while (!(FreeMask & (1u << Component)))
+                    Component++;
+                Location[Value].File = D3D10_SB_OPERAND_TYPE_TEMP;
+                Location[Value].Index = Register;
+                Location[Value].Component = Component;
+                Placed[Value] = TRUE;
+                Busy[Register][Component] = Last[Value] + 1;
+                Component++;
+            }
+
+            Temps = std::max(Temps, Register + 1);
+            break;
+        }
+    }
+}
+
+HC_LOC
+HcCodegen::Where(
+    _In_ UINT Value)
+{
+    const HC_IR_VALUE& Info = Ir.Values[Value];
+    HC_LOC Location2;
+
+    if (Value < Placed.size() && Placed[Value])
+        return Location[Value];
+
+    switch (Info.Kind)
+    {
+        case HcValueConst:
+            Location2.File = D3D10_SB_OPERAND_TYPE_IMMEDIATE32;
+            Location2.Bits = Info.Bits;
+            return Location2;
+        case HcValueInput:
+        {
+            const HC_IR_ELEMENT& Element = Ir.Inputs[Info.Element];
+
+            if (Element.Special)
+            {
+                std::string Name = Element.Name;
+
+                for (CHAR& Letter : Name)
+                    Letter = (CHAR)toupper((UCHAR)Letter);
+                Location2.File = Name == "SV_DISPATCHTHREADID" ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID
+                                 : Name == "SV_GROUPID"        ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID
+                                 : Name == "SV_GROUPTHREADID"  ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP
+                                 : Name == "SV_GROUPINDEX"     ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED
+                                 : Name == "SV_GSINSTANCEID"   ? D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID
+                                 : Name == "SV_DOMAINLOCATION" ? D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT
+                                                               : D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID;
+                Location2.Component = Info.Offset;
+                return Location2;
+            }
+
+            Location2.File = D3D10_SB_OPERAND_TYPE_INPUT;
+            Location2.Index = Element.Register;
+            Location2.Component = Element.FirstComponent + Info.Offset;
+            return Location2;
+        }
+        case HcValueBuffer:
+            Location2.File = D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER;
+            Location2.Index = Out.BufferSlot[Info.Element];
+            Location2.Register = Info.Offset / 16;
+            Location2.Component = (Info.Offset / 4) & 3;
+            return Location2;
+        default:
+            Location2.File = D3D10_SB_OPERAND_TYPE_IMMEDIATE32;
+            Location2.Bits = 0;
+            return Location2;
+    }
+}
+
+/* Token emission */
+
+VOID
+HcCodegen::Begin(
+    _In_ UINT Opcode)
+{
+    Stack.push_back((UINT)Instruction.size());
+    Instruction.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(Opcode));
+    CountStat(Opcode);
+}
+
+VOID
+HcCodegen::End(VOID)
+{
+    UINT Start = Stack.back();
+
+    Stack.pop_back();
+    Instruction[Start] |= ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH((UINT)Instruction.size() - Start);
+}
+
+static UINT
+HcIndexDimension(
+    _In_ D3D10_SB_OPERAND_TYPE File)
+{
+    if (File == HC_OPERAND_STENCIL_REF)
+        return D3D10_SB_OPERAND_INDEX_0D;
+
+    switch (File)
+    {
+        case D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER:
+            return D3D10_SB_OPERAND_INDEX_2D;
+        case D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH:
+        case D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK:
+        case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL:
+        case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
+        case D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT:
+        case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
+        case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
+            return D3D10_SB_OPERAND_INDEX_0D;
+        default:
+            return D3D10_SB_OPERAND_INDEX_1D;
+    }
+}
+
+static BOOL
+HcIsScalarFile(
+    _In_ D3D10_SB_OPERAND_TYPE File)
+{
+    return File == D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH || File == D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK ||
+           File == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL || File == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL ||
+           File == HC_OPERAND_STENCIL_REF || File == D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED ||
+           File == D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID || File == D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID ||
+           File == D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID;
+}
+
+VOID
+HcCodegen::DestRegister(
+    _In_ const HC_LOC& Location2,
+    _In_ UINT Mask)
+{
+    UINT Dimension = HcIndexDimension(Location2.File);
+
+    if (HcIsScalarFile(Location2.File))
+    {
+        Instruction.push_back(HcOperandToken(Location2.File, Dimension) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+        return;
+    }
+
+    Instruction.push_back(HcOperandToken(Location2.File, Dimension) |
+                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                          (Mask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT));
+    if (Dimension >= D3D10_SB_OPERAND_INDEX_1D)
+        Instruction.push_back(Location2.Index);
+}
+
+VOID
+HcCodegen::DestNull(VOID)
+{
+    Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_NULL, D3D10_SB_OPERAND_INDEX_0D) |
+                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+}
+
+VOID
+HcCodegen::ImmediateScalar(
+    _In_ UINT Bits)
+{
+    Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_IMMEDIATE32, D3D10_SB_OPERAND_INDEX_0D) |
+                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+    Instruction.push_back(Bits);
+}
+
+/* A source operand reading Values into the destination components listed */
+VOID
+HcCodegen::Source(
+    _In_ const std::vector<UINT>& Values,
+    _In_ const std::vector<UINT>& DestComponents,
+    _In_ UCHAR Modifier,
+    _In_ BOOL ScalarSelect)
+{
+    HC_LOC First = Where(Values[0]);
+    UINT Token;
+    UINT Dimension;
+    UINT Swizzle[4];
+    D3D10_SB_OPERAND_MODIFIER Mod = D3D10_SB_OPERAND_MODIFIER_NONE;
+
+    if (Modifier == HC_MOD_NEG)
+        Mod = D3D10_SB_OPERAND_MODIFIER_NEG;
+    else if (Modifier == HC_MOD_ABS)
+        Mod = D3D10_SB_OPERAND_MODIFIER_ABS;
+    else if (Modifier == (HC_MOD_NEG | HC_MOD_ABS))
+        Mod = D3D10_SB_OPERAND_MODIFIER_ABSNEG;
+
+    if (First.File == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+    {
+        UINT Bits[4] = {};
+
+        if (ScalarSelect || Values.size() == 1 && DestComponents.size() == 1)
+        {
+            ImmediateScalar(Where(Values[0]).Bits);
+            return;
+        }
+
+        for (size_t Lane = 0; Lane < Values.size(); Lane++)
+            Bits[DestComponents[Lane]] = Where(Values[Lane]).Bits;
+        Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_IMMEDIATE32, D3D10_SB_OPERAND_INDEX_0D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT));
+        for (UINT Lane = 0; Lane < 4; Lane++)
+            Instruction.push_back(Bits[Lane]);
+        return;
+    }
+
+    Dimension = HcIndexDimension(First.File);
+    if (HcIsScalarFile(First.File))
+    {
+        Token = HcOperandToken(First.File, Dimension) | ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT);
+    }
+    else if (ScalarSelect)
+    {
+        Token = HcOperandToken(First.File, Dimension) | ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(First.Component);
+    }
+    else
+    {
+        for (UINT Lane = 0; Lane < 4; Lane++)
+            Swizzle[Lane] = First.Component;
+        for (size_t Lane = 0; Lane < Values.size(); Lane++)
+            Swizzle[DestComponents[Lane]] = Where(Values[Lane]).Component;
+        Token = HcOperandToken(First.File, Dimension) | ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]);
+    }
+
+    if (Mod != D3D10_SB_OPERAND_MODIFIER_NONE)
+    {
+        Instruction.push_back(Token | ENCODE_D3D10_SB_OPERAND_EXTENDED(1));
+        Instruction.push_back(ENCODE_D3D10_SB_EXTENDED_OPERAND_TYPE(D3D10_SB_EXTENDED_OPERAND_MODIFIER) |
+                              ENCODE_D3D10_SB_EXTENDED_OPERAND_MODIFIER(Mod));
+    }
+    else
+    {
+        Instruction.push_back(Token);
+    }
+
+    if (Dimension == D3D10_SB_OPERAND_INDEX_1D)
+        Instruction.push_back(First.Index);
+    else if (Dimension == D3D10_SB_OPERAND_INDEX_2D)
+    {
+        Instruction.push_back(First.Index);
+        Instruction.push_back(First.Register);
+    }
+}
+
+VOID
+HcCodegen::SourceScalar(
+    _In_ UINT Value)
+{
+    Source(std::vector<UINT>{ Value }, std::vector<UINT>{ 0 }, 0, TRUE);
+}
+
+VOID
+HcCodegen::ResourceOperand(
+    _In_ D3D10_SB_OPERAND_TYPE Type,
+    _In_ UINT Slot,
+    _In_opt_ const UCHAR* Swizzle)
+{
+    if (Swizzle == nullptr)
+    {
+        Instruction.push_back(HcOperandToken(Type, D3D10_SB_OPERAND_INDEX_1D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+    }
+    else
+    {
+        Instruction.push_back(HcOperandToken(Type, D3D10_SB_OPERAND_INDEX_1D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]));
+    }
+    Instruction.push_back(Slot);
+}
+
+/* Lane ops split into one instruction per set of lanes that read the same registers */
+VOID
+HcCodegen::EmitLaneOp(
+    _In_ UINT Index,
+    _In_ UINT Opcode)
+{
+    HC_IR_INST& Inst = Ir.Insts[Index];
+    std::vector<UINT> Lanes;
+    std::vector<BOOL> Done(Inst.Width, FALSE);
+
+    for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+    {
+        if (Inst.Result[Lane] != HC_NONE && Placed[Inst.Result[Lane]])
+            Lanes.push_back(Lane);
+    }
+
+    auto Key = [&](UINT Lane, UINT Operand) -> UINT64 {
+        UINT Value = Inst.Args[Operand * Inst.Width + Lane];
+        HC_LOC Loc = Where(Value);
+        UINT64 Mod = Inst.Mods.size() > Operand * Inst.Width + Lane ? Inst.Mods[Operand * Inst.Width + Lane] : 0;
+
+        if (Loc.File == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+            return 0xFFFFFFFFull | (Mod << 40);
+        return ((UINT64)Loc.File << 48) | ((UINT64)Loc.Index << 24) | Loc.Register | (Mod << 40);
+    };
+
+    for (UINT Seed : Lanes)
+    {
+        std::vector<UINT> Group2;
+        UINT Mask = 0;
+
+        if (Done[Seed])
+            continue;
+
+        for (UINT Lane : Lanes)
+        {
+            BOOL Fits = !Done[Lane];
+
+            for (UINT Operand = 0; Operand < Inst.ArgCount && Fits; Operand++)
+            {
+                if (Key(Lane, Operand) != Key(Seed, Operand))
+                    Fits = FALSE;
+            }
+
+            if (Fits)
+            {
+                Group2.push_back(Lane);
+                Done[Lane] = TRUE;
+            }
+        }
+
+        std::vector<UINT> Components;
+        HC_LOC DestLoc = Where(Inst.Result[Group2[0]]);
+
+        for (UINT Lane : Group2)
+        {
+            UINT Component = Where(Inst.Result[Lane]).Component;
+
+            Components.push_back(Component);
+            Mask |= 1u << Component;
+        }
+
+        /* Ordering lanes by component keeps swizzles aligned */
+        Begin(Opcode);
+        if (Inst.Saturate)
+            Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_SATURATE(1);
+
+        if (Inst.Op == HcIrSin)
+        {
+            DestRegister(DestLoc, Mask);
+            DestNull();
+        }
+        else if (Inst.Op == HcIrCos || Inst.Op == HcIrURem || Inst.Op == HcIrIMul)
+        {
+            DestNull();
+            DestRegister(DestLoc, Mask);
+        }
+        else if (Inst.Op == HcIrUDiv)
+        {
+            DestRegister(DestLoc, Mask);
+            DestNull();
+        }
+        else
+        {
+            DestRegister(DestLoc, Mask);
+        }
+
+        for (UINT Operand = 0; Operand < Inst.ArgCount; Operand++)
+        {
+            std::vector<UINT> Values;
+            UCHAR Modifier = 0;
+
+            for (UINT Lane : Group2)
+                Values.push_back(Inst.Args[Operand * Inst.Width + Lane]);
+            if (Inst.Mods.size() > Operand * Inst.Width + Group2[0])
+                Modifier = Inst.Mods[Operand * Inst.Width + Group2[0]];
+            if (Inst.Op == HcIrNeg)
+                Modifier ^= HC_MOD_NEG;
+            else if (Inst.Op == HcIrAbs)
+                Modifier |= HC_MOD_ABS;
+
+            Source(Values, Components, Modifier, Components.size() == 1 && !HcIsScalarFile(DestLoc.File) ? TRUE : FALSE);
+        }
+        End();
+    }
+}
+
+VOID
+HcCodegen::EmitMove(
+    _In_ const std::vector<UINT>& Dest,
+    _In_ const std::vector<UINT>& Src)
+{
+    std::vector<BOOL> Done(Dest.size(), FALSE);
+
+    for (size_t Seed = 0; Seed < Dest.size(); Seed++)
+    {
+        std::vector<size_t> Lanes;
+        std::vector<UINT> Components;
+        std::vector<UINT> Values;
+        HC_LOC DestLoc;
+        HC_LOC SourceLoc;
+        UINT Mask = 0;
+
+        if (Done[Seed] || !Placed[Dest[Seed]])
+            continue;
+
+        DestLoc = Where(Dest[Seed]);
+        SourceLoc = Where(Src[Seed]);
+        for (size_t Lane = Seed; Lane < Dest.size(); Lane++)
+        {
+            HC_LOC Other;
+            HC_LOC OtherSource;
+
+            if (Done[Lane] || !Placed[Dest[Lane]])
+                continue;
+            Other = Where(Dest[Lane]);
+            OtherSource = Where(Src[Lane]);
+            if (Other.File != DestLoc.File || Other.Index != DestLoc.Index)
+                continue;
+            if (OtherSource.File != SourceLoc.File || OtherSource.Index != SourceLoc.Index ||
+                OtherSource.Register != SourceLoc.Register)
+            {
+                continue;
+            }
+            if (Mask & (1u << Other.Component))
+                continue;
+
+            Lanes.push_back(Lane);
+            Done[Lane] = TRUE;
+            Mask |= 1u << Other.Component;
+            Components.push_back(Other.Component);
+            Values.push_back(Src[Lane]);
+        }
+
+        /* Moves onto themselves vanish */
+        BOOL Same = TRUE;
+        for (size_t Index = 0; Index < Lanes.size(); Index++)
+        {
+            HC_LOC From = Where(Values[Index]);
+
+            if (From.File != DestLoc.File || From.Index != DestLoc.Index || From.Component != Components[Index])
+                Same = FALSE;
+        }
+        if (Same)
+            continue;
+
+        Begin(D3D10_SB_OPCODE_MOV);
+        DestRegister(DestLoc, Mask);
+        Source(Values, Components, 0, Components.size() == 1 && !HcIsScalarFile(DestLoc.File));
+        End();
+    }
+}
+
+VOID
+HcCodegen::EmitOp(
+    _In_ UINT Index)
+{
+    HC_IR_INST& Inst = Ir.Insts[Index];
+    UINT Opcode = HcOpcodeOf(Inst.Op);
+    std::vector<UINT> Lanes;
+    std::vector<UINT> Components;
+    UINT Mask = 0;
+    HC_LOC DestLoc;
+    UCHAR Swizzle[4] = { 0, 1, 2, 3 };
+    HC_IR_RESOURCE* Resource = Inst.Resource != HC_NONE ? &Ir.Resources[Inst.Resource] : nullptr;
+    HC_IR_RESOURCE* Sampler = Inst.Sampler != HC_NONE ? &Ir.Resources[Inst.Sampler] : nullptr;
+
+    if (HcIsLaneOp(Inst.Op))
+    {
+        EmitLaneOp(Index, Opcode);
+        return;
+    }
+
+    for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+    {
+        if (Inst.Result[Lane] != HC_NONE && Placed[Inst.Result[Lane]])
+        {
+            Lanes.push_back(Lane);
+            Components.push_back(Where(Inst.Result[Lane]).Component);
+            Mask |= 1u << Where(Inst.Result[Lane]).Component;
+        }
+    }
+
+    if (!Lanes.empty())
+    {
+        DestLoc = Where(Inst.Result[Lanes[0]]);
+        for (UINT Component = 0; Component < 4; Component++)
+            Swizzle[Component] = (UCHAR)Lanes[0];
+        for (size_t Lane = 0; Lane < Lanes.size(); Lane++)
+            Swizzle[Components[Lane]] = (UCHAR)Inst.Swizzle[Lanes[Lane]];
+    }
+
+    /* Operand values for the n-th argument, laid out from x */
+    auto Operand = [&](UINT Which) -> std::vector<UINT> {
+        UINT Start = Ir.ArgStart(Inst, Which);
+
+        return std::vector<UINT>(Inst.Args.begin() + Start, Inst.Args.begin() + Start + Inst.ArgWidth[Which]);
+    };
+    auto Linear = [](UINT Count) -> std::vector<UINT> {
+        std::vector<UINT> Components2;
+
+        for (UINT Index2 = 0; Index2 < Count; Index2++)
+            Components2.push_back(Index2);
+        return Components2;
+    };
+    auto ModOf = [&](UINT Which) -> UCHAR {
+        UINT Start = Ir.ArgStart(Inst, Which);
+
+        return Inst.Mods.size() > Start ? Inst.Mods[Start] : 0;
+    };
+    auto Address = [&](UINT Which) {
+        std::vector<UINT> Values = Operand(Which);
+
+        Source(Values, Linear((UINT)Values.size()), ModOf(Which), FALSE);
+    };
+    auto TextureOffsets = [&]() {
+        if (Inst.Offsets[0] == 0 && Inst.Offsets[1] == 0 && Inst.Offsets[2] == 0)
+            return;
+        Instruction.back() |= ENCODE_D3D10_SB_OPCODE_EXTENDED(1);
+        Instruction.push_back(ENCODE_D3D10_SB_EXTENDED_OPCODE_TYPE(D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS) |
+                              ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_U, Inst.Offsets[0]) |
+                              ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_V, Inst.Offsets[1]) |
+                              ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_W, Inst.Offsets[2]));
+    };
+    auto ResourceSlot = [&](HC_IR_RESOURCE* Info) -> UINT { return Info != nullptr ? Info->Slot : 0; };
+    auto UavFile = [&](HC_IR_RESOURCE* Info) -> D3D10_SB_OPERAND_TYPE {
+        return Info != nullptr && Info->Type >= D3D_SIT_UAV_RWTYPED ? D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW
+                                                                    : D3D10_SB_OPERAND_TYPE_RESOURCE;
+    };
+
+    switch (Inst.Op)
+    {
+        case HcIrDp2:
+        case HcIrDp3:
+        case HcIrDp4:
+            if (Lanes.empty())
+                return;
+            Begin(Inst.Op == HcIrDp2 ? D3D10_SB_OPCODE_DP2 : Inst.Op == HcIrDp3 ? D3D10_SB_OPCODE_DP3 : D3D10_SB_OPCODE_DP4);
+            if (Inst.Saturate)
+                Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_SATURATE(1);
+            DestRegister(DestLoc, Mask);
+            Address(0);
+            Address(1);
+            End();
+            return;
+
+        case HcIrSample:
+        case HcIrSampleL:
+        case HcIrSampleB:
+        case HcIrSampleD:
+        case HcIrSampleC:
+        case HcIrSampleCLz:
+        case HcIrGather4:
+        case HcIrLod:
+        {
+            static const UINT Opcodes[] = {
+                D3D10_SB_OPCODE_SAMPLE,   D3D10_SB_OPCODE_SAMPLE_L, D3D10_SB_OPCODE_SAMPLE_B,     D3D10_SB_OPCODE_SAMPLE_D,
+                D3D10_SB_OPCODE_SAMPLE_C, D3D10_SB_OPCODE_SAMPLE_C_LZ,
+            };
+            UINT Code2;
+
+            if (Lanes.empty())
+                return;
+            if (Inst.Op == HcIrGather4)
+                Code2 = D3D10_1_SB_OPCODE_GATHER4;
+            else if (Inst.Op == HcIrLod)
+                Code2 = D3D10_1_SB_OPCODE_LOD;
+            else
+                Code2 = Opcodes[Inst.Op - HcIrSample];
+
+            Begin(Code2);
+            TextureOffsets();
+            DestRegister(DestLoc, Mask);
+            Address(0);
+            ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+            if (Inst.Op == HcIrGather4)
+            {
+                static const UCHAR Red[4] = { 0, 0, 0, 0 };
+
+                Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_SAMPLER, D3D10_SB_OPERAND_INDEX_1D) |
+                                      ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                      ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                                      ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Red[0]));
+                Instruction.push_back(ResourceSlot(Sampler));
+            }
+            else
+            {
+                ResourceOperand(D3D10_SB_OPERAND_TYPE_SAMPLER, ResourceSlot(Sampler), nullptr);
+            }
+            for (UINT Extra = 1; Extra < Inst.ArgCount; Extra++)
+            {
+                std::vector<UINT> Values = Operand(Extra);
+
+                if (Values.size() == 1)
+                    SourceScalar(Values[0]);
+                else
+                    Source(Values, Linear((UINT)Values.size()), ModOf(Extra), FALSE);
+            }
+            End();
+            return;
+        }
+
+        case HcIrLd:
+        case HcIrLdMs:
+        case HcIrLdUavTyped:
+            if (Lanes.empty())
+                return;
+            Begin(Inst.Op == HcIrLd ? D3D10_SB_OPCODE_LD : Inst.Op == HcIrLdMs ? D3D10_SB_OPCODE_LD_MS : D3D11_SB_OPCODE_LD_UAV_TYPED);
+            TextureOffsets();
+            DestRegister(DestLoc, Mask);
+            Address(0);
+            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            if (Inst.Op == HcIrLdMs)
+                SourceScalar(Operand(1)[0]);
+            End();
+            return;
+
+        case HcIrResInfo:
+            if (Lanes.empty())
+                return;
+            Begin(D3D10_SB_OPCODE_RESINFO);
+            Instruction.back() |= ENCODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE(
+                Inst.Aux != 0 ? D3D10_SB_RESINFO_INSTRUCTION_RETURN_UINT : D3D10_SB_RESINFO_INSTRUCTION_RETURN_FLOAT);
+            DestRegister(DestLoc, Mask);
+            SourceScalar(Operand(0)[0]);
+            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            End();
+            return;
+
+        case HcIrBufInfo:
+            if (Lanes.empty())
+                return;
+            Begin(D3D11_SB_OPCODE_BUFINFO);
+            DestRegister(DestLoc, Mask);
+            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            End();
+            return;
+
+        case HcIrLdRaw:
+            if (Lanes.empty())
+                return;
+            Begin(D3D11_SB_OPCODE_LD_RAW);
+            DestRegister(DestLoc, Mask);
+            SourceScalar(Operand(0)[0]);
+            ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Swizzle);
+            End();
+            return;
+
+        case HcIrLdStructured:
+            if (Lanes.empty())
+                return;
+            Begin(D3D11_SB_OPCODE_LD_STRUCTURED);
+            DestRegister(DestLoc, Mask);
+            SourceScalar(Operand(0)[0]);
+            SourceScalar(Operand(1)[0]);
+            {
+                UINT Base = Ir.IsConst(Operand(1)[0]) ? Ir.ConstBits(Operand(1)[0]) / 4 : 0;
+                UCHAR Shifted[4];
+
+                for (UINT Lane = 0; Lane < 4; Lane++)
+                    Shifted[Lane] = (UCHAR)((Swizzle[Lane]) & 3);
+                (VOID)Base;
+                ResourceOperand(UavFile(Resource), ResourceSlot(Resource), Shifted);
+            }
+            End();
+            return;
+
+        case HcIrLoadCb:
+        {
+            UINT Slot = Out.BufferSlot[Inst.Aux];
+            HC_LOC IndexLoc = Where(Inst.Args[0]);
+
+            if (Lanes.empty())
+                return;
+            Begin(D3D10_SB_OPCODE_MOV);
+            DestRegister(DestLoc, Mask);
+            Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, D3D10_SB_OPERAND_INDEX_2D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                  (Components.size() == 1
+                                       ? ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                                             ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Inst.Swizzle[0])
+                                       : ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                                             ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Inst.Swizzle[0], Inst.Swizzle[0],
+                                                                                         Inst.Swizzle[0], Inst.Swizzle[0])) |
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, D3D10_SB_OPERAND_INDEX_IMMEDIATE32) |
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE));
+            Instruction.push_back(Slot);
+            Instruction.push_back(Inst.Aux2);
+            if (IndexLoc.File == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+            {
+                /* A constant index ends up here only when folding did not see it */
+                IndexLoc.File = D3D10_SB_OPERAND_TYPE_TEMP;
+            }
+            Instruction.push_back(HcOperandToken(IndexLoc.File, HcIndexDimension(IndexLoc.File)) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(IndexLoc.Component));
+            if (HcIndexDimension(IndexLoc.File) == D3D10_SB_OPERAND_INDEX_1D)
+                Instruction.push_back(IndexLoc.Index);
+            else if (HcIndexDimension(IndexLoc.File) == D3D10_SB_OPERAND_INDEX_2D)
+            {
+                Instruction.push_back(IndexLoc.Index);
+                Instruction.push_back(IndexLoc.Register);
+            }
+            End();
+            return;
+        }
+
+        case HcIrStoreUavTyped:
+        {
+            Begin(D3D11_SB_OPCODE_STORE_UAV_TYPED);
+            Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, D3D10_SB_OPERAND_INDEX_1D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                                  D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL);
+            Instruction.push_back(ResourceSlot(Resource));
+            Address(0);
+            Address(1);
+            End();
+            return;
+        }
+
+        case HcIrStoreRaw:
+        case HcIrStoreStructured:
+        {
+            std::vector<UINT> Data = Operand(Inst.Op == HcIrStoreRaw ? 1 : 2);
+            UINT StoreMask = (1u << Data.size()) - 1;
+
+            Begin(Inst.Op == HcIrStoreRaw ? D3D11_SB_OPCODE_STORE_RAW : D3D11_SB_OPCODE_STORE_STRUCTURED);
+            Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, D3D10_SB_OPERAND_INDEX_1D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                                  (StoreMask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT));
+            Instruction.push_back(ResourceSlot(Resource));
+            SourceScalar(Operand(0)[0]);
+            if (Inst.Op == HcIrStoreStructured)
+                SourceScalar(Operand(1)[0]);
+            Source(Data, Linear((UINT)Data.size()), 0, FALSE);
+            End();
+            return;
+        }
+
+        case HcIrAllocCounter:
+        case HcIrConsumeCounter:
+            if (Lanes.empty())
+            {
+                DestLoc.File = D3D10_SB_OPERAND_TYPE_NULL;
+            }
+            Begin(Inst.Op == HcIrAllocCounter ? D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC : D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME);
+            if (Lanes.empty())
+                DestNull();
+            else
+                DestRegister(DestLoc, Mask);
+            ResourceOperand(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, ResourceSlot(Resource), nullptr);
+            End();
+            return;
+
+        case HcIrSync:
+        {
+            UINT Flags = 0;
+
+            switch (Inst.Aux)
+            {
+                case HcIntrinsicGroupMemoryBarrierWithGroupSync:
+                    Flags = D3D11_SB_SYNC_THREADS_IN_GROUP | D3D11_SB_SYNC_THREAD_GROUP_SHARED_MEMORY;
+                    break;
+                case HcIntrinsicGroupMemoryBarrier:
+                    Flags = D3D11_SB_SYNC_THREAD_GROUP_SHARED_MEMORY;
+                    break;
+                case HcIntrinsicDeviceMemoryBarrier:
+                    Flags = D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GLOBAL;
+                    break;
+                case HcIntrinsicDeviceMemoryBarrierWithGroupSync:
+                    Flags = D3D11_SB_SYNC_THREADS_IN_GROUP | D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GLOBAL;
+                    break;
+                case HcIntrinsicAllMemoryBarrier:
+                    Flags = D3D11_SB_SYNC_THREAD_GROUP_SHARED_MEMORY | D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GLOBAL;
+                    break;
+                default:
+                    Flags = D3D11_SB_SYNC_THREADS_IN_GROUP | D3D11_SB_SYNC_THREAD_GROUP_SHARED_MEMORY |
+                            D3D11_SB_SYNC_UNORDERED_ACCESS_VIEW_MEMORY_GLOBAL;
+                    break;
+            }
+            Begin(D3D11_SB_OPCODE_SYNC);
+            Instruction.back() |= ENCODE_D3D11_SB_SYNC_FLAGS(Flags);
+            End();
+            return;
+        }
+
+        case HcIrDiscard:
+            Begin(D3D10_SB_OPCODE_DISCARD);
+            Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_NONZERO);
+            SourceScalar(Inst.Args[0]);
+            End();
+            return;
+
+        default:
+            Diag.Error(nullptr, 4500, "internal error: no code for an IR operation");
+            return;
+    }
+}
+
+VOID
+HcCodegen::CountStat(
+    _In_ UINT Opcode)
+{
+    const HC_SM4_OPCODE_INFO* Info = HcSm4GetOpcodeInfo(Opcode);
+
+    if (Info == nullptr)
+        return;
+
+    if (Info->Class == HcSm4ClassDeclaration)
+    {
+        if ((Opcode >= D3D10_SB_OPCODE_DCL_INPUT && Opcode <= D3D10_SB_OPCODE_DCL_OUTPUT_SIV))
+            Out.Stat[HcStatDcls]++;
+        return;
+    }
+
+    Out.Stat[HcStatInstructions]++;
+    switch (Opcode)
+    {
+        case D3D10_SB_OPCODE_MOV:
+            Out.Stat[HcStatMovs]++;
+            return;
+        case D3D10_SB_OPCODE_MOVC:
+            Out.Stat[HcStatMovcs]++;
+            return;
+        case D3D10_SB_OPCODE_FTOI:
+        case D3D10_SB_OPCODE_FTOU:
+        case D3D10_SB_OPCODE_ITOF:
+        case D3D10_SB_OPCODE_UTOF:
+            Out.Stat[HcStatConversions]++;
+            return;
+        case D3D10_SB_OPCODE_SAMPLE:
+        case D3D10_SB_OPCODE_SAMPLE_L:
+            Out.Stat[HcStatSamples]++;
+            return;
+        case D3D10_SB_OPCODE_SAMPLE_B:
+            Out.Stat[HcStatBiasSamples]++;
+            return;
+        case D3D10_SB_OPCODE_SAMPLE_D:
+            Out.Stat[HcStatGradients]++;
+            return;
+        case D3D10_SB_OPCODE_SAMPLE_C:
+        case D3D10_SB_OPCODE_SAMPLE_C_LZ:
+            Out.Stat[HcStatCompares]++;
+            return;
+        case D3D10_SB_OPCODE_LD:
+        case D3D10_SB_OPCODE_LD_MS:
+        case D3D10_SB_OPCODE_RESINFO:
+            Out.Stat[HcStatLoads]++;
+            return;
+        case D3D10_SB_OPCODE_IF:
+        case D3D10_SB_OPCODE_LOOP:
+        case D3D10_SB_OPCODE_BREAKC:
+        case D3D10_SB_OPCODE_CONTINUEC:
+            Out.Stat[HcStatDynamicFlow]++;
+            return;
+        case D3D10_SB_OPCODE_RET:
+            Out.Stat[HcStatStaticFlow]++;
+            return;
+        case D3D10_SB_OPCODE_ELSE:
+        case D3D10_SB_OPCODE_ENDIF:
+        case D3D10_SB_OPCODE_ENDLOOP:
+        case D3D10_SB_OPCODE_BREAK:
+        case D3D10_SB_OPCODE_CONTINUE:
+            return;
+        case D3D10_SB_OPCODE_AND:
+        case D3D10_SB_OPCODE_OR:
+        case D3D10_SB_OPCODE_XOR:
+        case D3D10_SB_OPCODE_NOT:
+        case D3D10_SB_OPCODE_ISHL:
+        case D3D10_SB_OPCODE_ISHR:
+        case D3D10_SB_OPCODE_USHR:
+            Out.Stat[HcStatBitwise]++;
+            return;
+        default:
+            break;
+    }
+
+    if (Info->Class == HcSm4ClassInt)
+        Out.Stat[HcStatIntOps]++;
+    else if (Info->Class == HcSm4ClassUint)
+        Out.Stat[HcStatUintOps]++;
+    else if (Info->Class == HcSm4ClassFloat)
+        Out.Stat[HcStatFloatOps]++;
+}
+
+static D3D10_SB_INTERPOLATION_MODE
+HcInterpolation(
+    _In_ const HC_IR_ELEMENT& Element)
+{
+    UINT Mode = Element.Interpolation;
+
+    if (Mode & HC_STORE_NOINTERPOLATION || Element.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32)
+        return D3D10_SB_INTERPOLATION_CONSTANT;
+    if (Element.SystemValue == D3D_NAME_POSITION)
+    {
+        if (Mode & HC_STORE_SAMPLE)
+            return D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE;
+        if (Mode & HC_STORE_CENTROID)
+            return D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_CENTROID;
+        return D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE;
+    }
+    if (Mode & HC_STORE_NOPERSPECTIVE)
+    {
+        if (Mode & HC_STORE_SAMPLE)
+            return D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE;
+        if (Mode & HC_STORE_CENTROID)
+            return D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_CENTROID;
+        return D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE;
+    }
+    if (Mode & HC_STORE_SAMPLE)
+        return D3D10_SB_INTERPOLATION_LINEAR_SAMPLE;
+    if (Mode & HC_STORE_CENTROID)
+        return D3D10_SB_INTERPOLATION_LINEAR_CENTROID;
+    return D3D10_SB_INTERPOLATION_LINEAR;
+}
+
+static D3D10_SB_NAME
+HcSbName(
+    _In_ D3D_NAME Name)
+{
+    return (D3D10_SB_NAME)Name;
+}
+
+VOID
+HcCodegen::EmitDeclarations(VOID)
+{
+    std::vector<HC_IR_RESOURCE*> Sorted;
+
+    if (Sm5)
+    {
+        Begin(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS);
+        Instruction.back() |= ENCODE_D3D10_SB_GLOBAL_FLAGS(D3D10_SB_GLOBAL_FLAG_REFACTORING_ALLOWED);
+        End();
+    }
+
+    for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+    {
+        if (Out.BufferSlot[Index] == HC_NONE)
+            continue;
+        Begin(D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER);
+        Instruction.back() |= ENCODE_D3D10_SB_D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN(
+            Out.BufferDynamic[Index] ? D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED : D3D10_SB_CONSTANT_BUFFER_IMMEDIATE_INDEXED);
+        Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, D3D10_SB_OPERAND_INDEX_2D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                              D3D10_SB_OPERAND_4_COMPONENT_NOSWIZZLE);
+        Instruction.push_back(Out.BufferSlot[Index]);
+        Instruction.push_back(std::max<UINT>(1, Out.BufferRegisters[Index]));
+        End();
+    }
+
+    for (HC_IR_RESOURCE& Resource : Ir.Resources)
+    {
+        if (Resource.Used)
+            Sorted.push_back(&Resource);
+    }
+    std::stable_sort(Sorted.begin(), Sorted.end(),
+                     [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) { return Left->Slot < Right->Slot; });
+
+    for (HC_IR_RESOURCE* Resource : Sorted)
+    {
+        if (Resource->Type != D3D_SIT_SAMPLER)
+            continue;
+        Begin(D3D10_SB_OPCODE_DCL_SAMPLER);
+        Instruction.back() |= ENCODE_D3D10_SB_SAMPLER_MODE(Resource->Comparison ? D3D10_SB_SAMPLER_MODE_COMPARISON
+                                                                                : D3D10_SB_SAMPLER_MODE_DEFAULT);
+        Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_SAMPLER, D3D10_SB_OPERAND_INDEX_1D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+        Instruction.push_back(Resource->Slot);
+        End();
+    }
+
+    for (HC_IR_RESOURCE* Resource : Sorted)
+    {
+        static const D3D10_SB_RESOURCE_DIMENSION Dimensions[] = {
+            D3D10_SB_RESOURCE_DIMENSION_UNKNOWN,       D3D10_SB_RESOURCE_DIMENSION_BUFFER,
+            D3D10_SB_RESOURCE_DIMENSION_TEXTURE1D,     D3D10_SB_RESOURCE_DIMENSION_TEXTURE1DARRAY,
+            D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D,     D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DARRAY,
+            D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMS,   D3D10_SB_RESOURCE_DIMENSION_TEXTURE2DMSARRAY,
+            D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D,     D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE,
+            D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBEARRAY,
+        };
+        BOOL Uav = Resource->Type >= D3D_SIT_UAV_RWTYPED;
+        D3D10_SB_OPERAND_TYPE File = Uav ? D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW : D3D10_SB_OPERAND_TYPE_RESOURCE;
+        UINT Return = Resource->ReturnType == D3D_RETURN_TYPE_SINT     ? D3D10_SB_RETURN_TYPE_SINT
+                      : Resource->ReturnType == D3D_RETURN_TYPE_UINT   ? D3D10_SB_RETURN_TYPE_UINT
+                      : Resource->ReturnType == D3D_RETURN_TYPE_UNORM  ? D3D10_SB_RETURN_TYPE_UNORM
+                      : Resource->ReturnType == D3D_RETURN_TYPE_SNORM  ? D3D10_SB_RETURN_TYPE_SNORM
+                                                                       : D3D10_SB_RETURN_TYPE_FLOAT;
+
+        if (Resource->Type == D3D_SIT_SAMPLER)
+            continue;
+
+        if (Resource->Type == D3D_SIT_STRUCTURED || Resource->Type == D3D_SIT_UAV_RWSTRUCTURED ||
+            Resource->Type == D3D_SIT_UAV_APPEND_STRUCTURED || Resource->Type == D3D_SIT_UAV_CONSUME_STRUCTURED)
+        {
+            Begin(Uav ? D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED : D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED);
+            if (Uav && Resource->Counter)
+                Instruction.back() |= D3D11_SB_UAV_HAS_ORDER_PRESERVING_COUNTER;
+            ResourceOperand(File, Resource->Slot, nullptr);
+            Instruction.push_back(Resource->Stride);
+            End();
+            continue;
+        }
+
+        if (Resource->Type == D3D_SIT_BYTEADDRESS || Resource->Type == D3D_SIT_UAV_RWBYTEADDRESS)
+        {
+            Begin(Uav ? D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW : D3D11_SB_OPCODE_DCL_RESOURCE_RAW);
+            ResourceOperand(File, Resource->Slot, nullptr);
+            End();
+            continue;
+        }
+
+        Begin(Uav ? D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED : D3D10_SB_OPCODE_DCL_RESOURCE);
+        Instruction.back() |= ENCODE_D3D10_SB_RESOURCE_DIMENSION(Dimensions[Resource->Dimension]);
+        if (Resource->Samples != 0)
+            Instruction.back() |= ENCODE_D3D10_SB_RESOURCE_SAMPLE_COUNT(Resource->Samples);
+        ResourceOperand(File, Resource->Slot, nullptr);
+        Instruction.push_back(ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_X) |
+                              ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_Y) |
+                              ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_Z) |
+                              ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_W));
+        End();
+    }
+
+    /* Inputs by register and component */
+    std::vector<HC_IR_ELEMENT*> Inputs;
+    for (HC_IR_ELEMENT& Element : Ir.Inputs)
+    {
+        if (Element.UsedMask != 0)
+            Inputs.push_back(&Element);
+    }
+    std::stable_sort(Inputs.begin(), Inputs.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
+        if (Left->Special != Right->Special)
+            return !Left->Special;
+        if (Left->Register != Right->Register)
+            return Left->Register < Right->Register;
+        return Left->FirstComponent < Right->FirstComponent;
+    });
+
+    for (HC_IR_ELEMENT* Element : Inputs)
+    {
+        UINT Mask = Element->UsedMask << Element->FirstComponent;
+        BOOL System = Element->SystemValue != D3D_NAME_UNDEFINED;
+
+        if (Element->Special)
+        {
+            HC_LOC Special;
+            HC_IR_VALUE Probe;
+
+            Begin(D3D10_SB_OPCODE_DCL_INPUT);
+            {
+                std::string Name = Element->Name;
+                D3D10_SB_OPERAND_TYPE File;
+
+                for (CHAR& Letter : Name)
+                    Letter = (CHAR)toupper((UCHAR)Letter);
+                File = Name == "SV_DISPATCHTHREADID" ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID
+                       : Name == "SV_GROUPID"        ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID
+                       : Name == "SV_GROUPTHREADID"  ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP
+                       : Name == "SV_GROUPINDEX"     ? D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED
+                       : Name == "SV_GSINSTANCEID"   ? D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID
+                       : Name == "SV_DOMAINLOCATION" ? D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT
+                                                     : D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID;
+                if (HcIsScalarFile(File))
+                {
+                    Instruction.push_back(HcOperandToken(File, D3D10_SB_OPERAND_INDEX_0D) |
+                                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+                }
+                else
+                {
+                    Instruction.push_back(HcOperandToken(File, D3D10_SB_OPERAND_INDEX_0D) |
+                                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                                          (Element->UsedMask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT));
+                }
+            }
+            End();
+            (VOID)Special;
+            (VOID)Probe;
+            continue;
+        }
+
+        if (Target.Stage == 'p')
+        {
+            BOOL Generated = Element->SystemValue == D3D_NAME_IS_FRONT_FACE || Element->SystemValue == D3D_NAME_PRIMITIVE_ID ||
+                             Element->SystemValue == D3D_NAME_SAMPLE_INDEX || Element->SystemValue == D3D_NAME_RENDER_TARGET_ARRAY_INDEX ||
+                             Element->SystemValue == D3D_NAME_VIEWPORT_ARRAY_INDEX;
+            UINT Opcode = !System ? D3D10_SB_OPCODE_DCL_INPUT_PS
+                          : Generated ? D3D10_SB_OPCODE_DCL_INPUT_PS_SGV
+                                      : D3D10_SB_OPCODE_DCL_INPUT_PS_SIV;
+
+            Begin(Opcode);
+            if (Opcode != D3D10_SB_OPCODE_DCL_INPUT_PS_SGV)
+                Instruction.back() |= ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(HcInterpolation(*Element));
+            else if (Element->SystemValue != D3D_NAME_IS_FRONT_FACE && Element->SystemValue != D3D_NAME_SAMPLE_INDEX)
+                Instruction.back() |= ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_CONSTANT);
+            else
+                Instruction.back() |= ENCODE_D3D10_SB_INPUT_INTERPOLATION_MODE(D3D10_SB_INTERPOLATION_CONSTANT);
+            DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_INPUT, Element->Register }, Mask);
+            if (System)
+                Instruction.push_back(ENCODE_D3D10_SB_NAME(HcSbName(Element->SystemValue)));
+            End();
+            continue;
+        }
+
+        if (System)
+        {
+            Begin(Element->SystemValue == D3D_NAME_VERTEX_ID || Element->SystemValue == D3D_NAME_INSTANCE_ID ||
+                          Element->SystemValue == D3D_NAME_PRIMITIVE_ID
+                      ? D3D10_SB_OPCODE_DCL_INPUT_SGV
+                      : D3D10_SB_OPCODE_DCL_INPUT_SIV);
+            DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_INPUT, Element->Register }, Mask);
+            Instruction.push_back(ENCODE_D3D10_SB_NAME(HcSbName(Element->SystemValue)));
+            End();
+            continue;
+        }
+
+        Begin(D3D10_SB_OPCODE_DCL_INPUT);
+        DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_INPUT, Element->Register }, Mask);
+        End();
+    }
+
+    /* Outputs */
+    std::vector<HC_IR_ELEMENT*> Outputs;
+    for (HC_IR_ELEMENT& Element : Ir.Outputs)
+        Outputs.push_back(&Element);
+    std::stable_sort(Outputs.begin(), Outputs.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
+        if (Left->Register != Right->Register)
+            return Left->Register < Right->Register;
+        return Left->FirstComponent < Right->FirstComponent;
+    });
+
+    for (HC_IR_ELEMENT* Element : Outputs)
+    {
+        UINT Mask = ((1u << Element->Components) - 1) << Element->FirstComponent;
+
+        if (Element->Register == HC_NONE)
+        {
+            D3D10_SB_OPERAND_TYPE File = Element->SystemValue == D3D_NAME_DEPTH ? D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH
+                                         : Element->SystemValue == D3D_NAME_COVERAGE ? D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK
+                                         : Element->SystemValue == D3D_NAME_DEPTH_GREATER_EQUAL
+                                             ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL
+                                         : Element->SystemValue == D3D_NAME_DEPTH_LESS_EQUAL ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL
+                                                                                           : HC_OPERAND_STENCIL_REF;
+
+            Begin(D3D10_SB_OPCODE_DCL_OUTPUT);
+            Instruction.push_back(HcOperandToken(File, D3D10_SB_OPERAND_INDEX_0D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+            End();
+            continue;
+        }
+
+        if (Element->SystemValue != D3D_NAME_UNDEFINED && Element->SystemValue != D3D_NAME_TARGET)
+        {
+            Begin(D3D10_SB_OPCODE_DCL_OUTPUT_SIV);
+            DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_OUTPUT, Element->Register }, Mask);
+            Instruction.push_back(ENCODE_D3D10_SB_NAME(HcSbName(Element->SystemValue)));
+            End();
+            continue;
+        }
+
+        Begin(D3D10_SB_OPCODE_DCL_OUTPUT);
+        DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_OUTPUT, Element->Register }, Mask);
+        End();
+    }
+
+    if (Temps != 0)
+    {
+        Begin(D3D10_SB_OPCODE_DCL_TEMPS);
+        Instruction.push_back(Temps);
+        End();
+    }
+
+    if (Target.Stage == 'c')
+    {
+        Begin(D3D11_SB_OPCODE_DCL_THREAD_GROUP);
+        Instruction.push_back(std::max<UINT>(1, EntryPoint->Attributes.NumThreads[0]));
+        Instruction.push_back(std::max<UINT>(1, EntryPoint->Attributes.NumThreads[1]));
+        Instruction.push_back(std::max<UINT>(1, EntryPoint->Attributes.NumThreads[2]));
+        End();
+    }
+}
+
+VOID
+HcCodegen::Emit(VOID)
+{
+    for (const HC_VINST& Entry : Code)
+    {
+        switch (Entry.Kind)
+        {
+            case HcVOp:
+                EmitOp(Entry.Inst);
+                break;
+            case HcVMove:
+                EmitMove(Entry.Dest, Entry.Src);
+                break;
+            case HcVOutput:
+            {
+                std::vector<UINT> Dest;
+                std::vector<UINT> Sources;
+
+                /* Output writes go through locations made up for the occasion */
+                for (size_t Index = 0; Index < Entry.Src.size(); Index++)
+                {
+                    const HC_IR_OUTPUT& Write = Ir.Writes[Entry.Dest[Index]];
+                    const HC_IR_ELEMENT& Element = Ir.Outputs[Write.Element];
+                    UINT Value = Entry.Src[Index];
+                    HC_LOC From = Where(Value);
+                    HC_LOC To;
+
+                    if (Element.Register == HC_NONE)
+                    {
+                        To.File = Element.SystemValue == D3D_NAME_DEPTH ? D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH
+                                  : Element.SystemValue == D3D_NAME_COVERAGE ? D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK
+                                  : Element.SystemValue == D3D_NAME_DEPTH_GREATER_EQUAL
+                                      ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL
+                                  : Element.SystemValue == D3D_NAME_DEPTH_LESS_EQUAL ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL
+                                                                                    : HC_OPERAND_STENCIL_REF;
+                    }
+                    else
+                    {
+                        To.File = D3D10_SB_OPERAND_TYPE_OUTPUT;
+                        To.Index = Element.Register;
+                    }
+                    To.Component = Element.FirstComponent + Write.Component;
+
+                    if (From.File == To.File && From.Index == To.Index && From.Component == To.Component)
+                        continue;
+
+                    UINT Pseudo = Ir.NewValue(HcValueUndef);
+                    Placed.resize(Ir.Values.size(), FALSE);
+                    Location.resize(Ir.Values.size());
+                    Group.resize(Ir.Values.size(), HC_NONE);
+                    Placed[Pseudo] = TRUE;
+                    Location[Pseudo] = To;
+                    Dest.push_back(Pseudo);
+                    Sources.push_back(Value);
+                }
+
+                EmitMove(Dest, Sources);
+                break;
+            }
+            case HcVIf:
+                Begin(D3D10_SB_OPCODE_IF);
+                Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(Entry.OnZero ? D3D10_SB_INSTRUCTION_TEST_ZERO
+                                                                                           : D3D10_SB_INSTRUCTION_TEST_NONZERO);
+                SourceScalar(Entry.Src[0]);
+                End();
+                break;
+            case HcVElse:
+                Begin(D3D10_SB_OPCODE_ELSE);
+                End();
+                break;
+            case HcVEndIf:
+                Begin(D3D10_SB_OPCODE_ENDIF);
+                End();
+                break;
+            case HcVLoop:
+                Begin(D3D10_SB_OPCODE_LOOP);
+                End();
+                break;
+            case HcVEndLoop:
+                Begin(D3D10_SB_OPCODE_ENDLOOP);
+                End();
+                break;
+            case HcVBreak:
+                Begin(D3D10_SB_OPCODE_BREAK);
+                End();
+                break;
+            case HcVBreakC:
+                Begin(D3D10_SB_OPCODE_BREAKC);
+                Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(Entry.OnZero ? D3D10_SB_INSTRUCTION_TEST_ZERO
+                                                                                           : D3D10_SB_INSTRUCTION_TEST_NONZERO);
+                SourceScalar(Entry.Src[0]);
+                End();
+                break;
+            case HcVContinue:
+                Begin(D3D10_SB_OPCODE_CONTINUE);
+                End();
+                break;
+            case HcVContinueC:
+                Begin(D3D10_SB_OPCODE_CONTINUEC);
+                Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(Entry.OnZero ? D3D10_SB_INSTRUCTION_TEST_ZERO
+                                                                                           : D3D10_SB_INSTRUCTION_TEST_NONZERO);
+                SourceScalar(Entry.Src[0]);
+                End();
+                break;
+            case HcVRet:
+                Begin(D3D10_SB_OPCODE_RET);
+                End();
+                break;
+        }
+    }
+}
+
+BOOL
+HcCodegen::Run(VOID)
+{
+    std::vector<UINT> Body2;
+    D3D10_SB_TOKENIZED_PROGRAM_TYPE Type;
+    HC_VINST Final;
+
+    Sm5 = Target.Major >= 5;
+
+    FoldModifiers();
+    AssignSlots();
+
+    /* Signatures */
+    PackSignature(Ir.Inputs, Target.Stage == 'v', FALSE);
+    PackSignature(Ir.Outputs, FALSE, Target.Stage == 'p');
+
+    /* Groups: one per instruction result set and per run of phis */
+    Group.assign(Ir.Values.size(), HC_NONE);
+    for (UINT Index = 0; Index < Ir.Insts.size(); Index++)
+    {
+        HC_IR_INST& Inst = Ir.Insts[Index];
+        std::vector<UINT> Lanes;
+
+        if (Inst.Dead)
+            continue;
+        for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+        {
+            if (Inst.Result[Lane] != HC_NONE)
+            {
+                Group[Inst.Result[Lane]] = (UINT)Groups.size();
+                Lanes.push_back(Inst.Result[Lane]);
+            }
+        }
+        if (!Lanes.empty())
+            Groups.push_back(Lanes);
+    }
+
+    for (HC_IR_NODE& Node : Ir.Nodes)
+    {
+        auto Chunk = [&](std::vector<HC_IR_PHI>& Phis) {
+            std::vector<UINT> Lanes;
+
+            for (HC_IR_PHI& Phi : Phis)
+            {
+                if (Lanes.size() == 4)
+                {
+                    Groups.push_back(Lanes);
+                    Lanes.clear();
+                }
+                Group[Phi.Result] = (UINT)Groups.size();
+                Lanes.push_back(Phi.Result);
+            }
+            if (!Lanes.empty())
+                Groups.push_back(Lanes);
+        };
+
+        Chunk(Node.Phis);
+        Chunk(Node.ExitPhis);
+    }
+
+    Linearize(Ir.Entry);
+
+    Final.Kind = HcVOutput;
+    for (UINT Index = 0; Index < Ir.Writes.size(); Index++)
+    {
+        Final.Dest.push_back(Index);
+        Final.Src.push_back(Ir.Writes[Index].Value);
+    }
+    Code.push_back(Final);
+
+    {
+        /* Output writes count as uses but define nothing allocatable */
+        HC_VINST& Last = Code.back();
+        std::vector<UINT> Saved = Last.Dest;
+
+        Last.Dest.clear();
+        Allocate();
+        Last.Dest = Saved;
+    }
+
+    /* Used components of inputs and written components of outputs */
+    for (const HC_VINST& Entry : Code)
+    {
+        auto Note = [&](UINT Value) {
+            const HC_IR_VALUE& Info = Ir.Values[Value];
+
+            if (Info.Kind == HcValueInput)
+                Ir.Inputs[Info.Element].UsedMask |= 1u << Info.Offset;
+        };
+
+        if (Entry.Kind == HcVOp)
+        {
+            for (UINT Arg : Ir.Insts[Entry.Inst].Args)
+                Note(Arg);
+        }
+        for (UINT Value : Entry.Src)
+            Note(Value);
+    }
+    for (const HC_IR_OUTPUT& Write : Ir.Writes)
+        Ir.Outputs[Write.Element].UsedMask |= 1u << Write.Component;
+
+    EmitDeclarations();
+    Emit();
+    Begin(D3D10_SB_OPCODE_RET);
+    End();
+
+    switch (Target.Stage)
+    {
+        case 'v':
+            Type = D3D10_SB_VERTEX_SHADER;
+            break;
+        case 'g':
+            Type = D3D10_SB_GEOMETRY_SHADER;
+            break;
+        case 'h':
+            Type = D3D11_SB_HULL_SHADER;
+            break;
+        case 'd':
+            Type = D3D11_SB_DOMAIN_SHADER;
+            break;
+        case 'c':
+            Type = D3D11_SB_COMPUTE_SHADER;
+            break;
+        default:
+            Type = D3D10_SB_PIXEL_SHADER;
+            break;
+    }
+
+    Out.Tokens.clear();
+    Out.Tokens.push_back(ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(Type, Target.Major, Target.Minor));
+    Out.Tokens.push_back((UINT)Instruction.size() + 2);
+    Out.Tokens.insert(Out.Tokens.end(), Instruction.begin(), Instruction.end());
+    Out.TempCount = Temps;
+    Out.Stat[HcStatTemps] = Temps;
+    (VOID)Body2;
+    return Diag.GetErrorCount() == 0;
+}
+
+BOOL
+HcGenerateCode(
+    _Inout_ HcProgram& Program,
+    _Inout_ HcIr& Ir,
+    _In_ HC_FUNCTION* Entry,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag,
+    _Out_ HC_SHADER_CODE& Code)
+{
+    HcCodegen Generator(Program, Ir, Entry, Target, Diag, Code);
+
+    return Generator.Run();
+}

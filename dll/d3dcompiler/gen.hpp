@@ -1,0 +1,45 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Shader model 4 and 5 code generation and container assembly
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#pragma once
+
+#include "ir.hpp"
+#include "reflect.hpp"
+
+#include <set>
+
+/* What code generation hands to the reflection and signature writers */
+struct HC_SHADER_CODE
+{
+    std::vector<UINT> Tokens;
+    /* Per constant buffer in program order: slot or HC_NONE when the shader does not read it */
+    std::vector<UINT> BufferSlot;
+    std::vector<UINT> BufferRegisters;
+    std::vector<BOOL> BufferDynamic;
+    std::set<const HC_VARIABLE*> UsedVariables;
+    UINT Stat[HcStatFieldCount] = {};
+    UINT TempCount = 0;
+};
+
+/* Packs signatures, assigns resource slots and emits the token stream */
+BOOL
+HcGenerateCode(
+    _Inout_ HcProgram& Program,
+    _Inout_ HcIr& Ir,
+    _In_ HC_FUNCTION* Entry,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag,
+    _Out_ HC_SHADER_CODE& Code);
+
+/* Builds the DXBC container with RDEF, signatures, code and STAT */
+HRESULT
+HcBuildContainer(
+    _In_ HcProgram& Program,
+    _In_ HcIr& Ir,
+    _In_ const HC_SHADER_CODE& Code,
+    _In_ const HC_TARGET& Target,
+    _Outptr_ ID3DBlob** Blob);
