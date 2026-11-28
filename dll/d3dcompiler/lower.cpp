@@ -137,6 +137,7 @@ private:
     HC_VALUES Intrinsic(_In_ HC_EXPR* Expr);
     HC_VALUES Method(_In_ HC_EXPR* Expr);
     HC_VALUES TextureIntrinsic(_In_ HC_EXPR* Expr);
+    BOOL StaticFlowOnly(VOID) const;
     HC_VALUES Select(_In_ const HC_VALUES& Condition, _In_ const HC_VALUES& Left, _In_ const HC_VALUES& Right);
     BOOL UniformAccess(_In_ HC_EXPR* Expr, _Out_ HC_VALUES& Values);
     BOOL Place(_In_ HC_EXPR* Expr, _Out_ HC_PLACE& Out);
@@ -249,6 +250,10 @@ private:
     UINT ExprDepth = 0;
     BOOL DoublesReported = FALSE;
     BOOL Dx9Reported = FALSE;
+    /* Conditions of the flattened ifs around the statement being lowered, a discard only runs under all of them */
+    std::vector<UINT> FlatGuards;
+    /* Passes the last unroll attempt got through */
+    UINT UnrollTrips = 0;
     /* Texture halves of samplers that tex* intrinsics read, by sampler and dimension */
     std::map<std::pair<UINT, UINT>, UINT> SamplerTextures;
     BOOL Uninitialized = FALSE;
@@ -4659,6 +4664,17 @@ HcLowerer::Intrinsic(
     }
 }
 
+/* Shader models 1 and 2 without dynamic flow control: every pixel shader before 3_0, vs_1_1 and vs_2_0 */
+BOOL
+HcLowerer::StaticFlowOnly(VOID) const
+{
+    if (Model.LegacyMajor == 0)
+        return FALSE;
+    if (Model.Stage == 'p')
+        return Model.LegacyMajor < 3;
+    return Model.LegacyMajor < 2 || (Model.LegacyMajor == 2 && Model.LegacyVariant == '0');
+}
+
 /* tex1D..texCUBEproj sample through a texture made for the sampler; shader model 4 needs the compatibility flag */
 HC_VALUES
 HcLowerer::TextureIntrinsic(
@@ -5620,8 +5636,11 @@ HcLowerer::Statement(
         case HcStmtDiscard:
         {
             HC_VALUES Ignored;
+            UINT Condition = Ir.Constant(HC_TRUE);
 
-            ResourceInst(HcIrDiscard, 0, HC_NONE, HC_NONE, { HC_VALUES{ Ir.Constant(HC_TRUE) } }, Ignored);
+            for (UINT Guard : FlatGuards)
+                Condition = Ir.IsConst(Condition) ? Guard : Op2(HcIrAnd, Condition, Guard);
+            ResourceInst(HcIrDiscard, 0, HC_NONE, HC_NONE, { HC_VALUES{ Condition } }, Ignored);
             return;
         }
 
@@ -5683,10 +5702,13 @@ HcLowerer::Conditional(
 
     if (Flat)
     {
+        FlatGuards.push_back(Condition);
         Then();
+        FlatGuards.back() = Op1(HcIrNot, Condition);
         ThenState = State;
         State = Saved;
         Else();
+        FlatGuards.pop_back();
         ElseState = State;
         Merge(HC_NONE, Condition, ThenState, ElseState, TRUE);
         return;
@@ -5784,6 +5806,17 @@ HcLowerer::IfStatement(
     Flat = !(Stmt->Attributes & HC_ATTR_BRANCH) && !HasHeavyWork(Stmt->Body) && !HasHeavyWork(Stmt->Else);
     if (Stmt->Attributes & HC_ATTR_FLATTEN)
         Flat = !HasLoopExit(Stmt->Body, FALSE) && !HasLoopExit(Stmt->Else, FALSE);
+
+    /* Targets without dynamic flow control flatten every if */
+    if (StaticFlowOnly())
+    {
+        if (Stmt->Attributes & HC_ATTR_BRANCH)
+        {
+            Diag.Error(&Stmt->HeaderLocation, 3528, "can't use flow control on this profile");
+            Failed = TRUE;
+        }
+        Flat = !HasLoopExit(Stmt->Body, FALSE) && !HasLoopExit(Stmt->Else, FALSE);
+    }
 
     Conditional(
         Condition, Flat, [&]() { Statement(Stmt->Body); },
@@ -5992,6 +6025,7 @@ HcLowerer::TryUnroll(
     }
 
     Loops.pop_back();
+    UnrollTrips = Trips;
     if (!Context.Failed)
     {
         if (Trips == 1 && !(Stmt->Attributes & HC_ATTR_UNROLL) && Stmt->Kind != HcStmtDo)
@@ -6067,8 +6101,19 @@ HcLowerer::Loop(
     if (Stmt->Kind == HcStmtFor && Stmt->Init != nullptr)
         Statement(Stmt->Init);
 
-    if (!(Stmt->Attributes & HC_ATTR_LOOP) && TryUnroll(Stmt))
+    if ((!(Stmt->Attributes & HC_ATTR_LOOP) || (StaticFlowOnly() && Model.Stage == 'p')) && TryUnroll(Stmt))
         return;
+
+    /* Pixel shaders before 3_0 have no loops at all */
+    if (StaticFlowOnly() && Model.Stage == 'p')
+    {
+        Diag.Error(&Stmt->HeaderLocation, 3511,
+                   "unable to unroll loop, loop does not appear to terminate in a timely manner (%u iterations) or unrolled "
+                   "loop is too large, use the [unroll(n)] attribute to force an exact higher number",
+                   UnrollTrips);
+        Failed = TRUE;
+        return;
+    }
 
     CollectAssigned(Stmt->Body, Assigned);
     CollectAssignedExpr(Stmt->Condition, Assigned);
