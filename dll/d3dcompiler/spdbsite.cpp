@@ -33,6 +33,9 @@ HcSiteExpression(
         case HcStmtSwitch:
             return Stmt->Condition != nullptr ? Stmt->Condition->Location : Whole;
 
+        case HcStmtReturn:
+            return Stmt->Expr != nullptr ? Stmt->Expr->Location : Whole;
+
         default:
             return Whole;
     }
@@ -74,7 +77,14 @@ HcCallScope::HcCallScope(
     _In_ HC_FUNCTION* Callee)
     : Owner(Ir), Site(Ir.Site), Caller(Ir.SiteCaller), Function(Ir.SiteFunction)
 {
-    Ir.SiteCaller = Ir.Site;
+    /* Each call gets a copy of the calling statement, so two calls in one statement stay apart */
+    if (Ir.Site != HC_NONE)
+    {
+        HC_IR_SITE Call = Ir.Sites[Ir.Site];
+
+        Ir.Sites.push_back(Call);
+        Ir.SiteCaller = (UINT)Ir.Sites.size() - 1;
+    }
     Ir.SiteFunction = Callee;
 }
 
@@ -95,4 +105,12 @@ HcSiteAtEnd(
     End.Line = End.EndLine;
     End.Column = End.EndColumn;
     Ir.Site = HcAddSite(Ir, End, End);
+}
+
+UINT
+HcReturnSite(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_STMT* Stmt)
+{
+    return HcAddSite(Ir, Stmt->Location, Stmt->Location);
 }

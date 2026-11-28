@@ -5169,7 +5169,7 @@ HcLowerer::Return(
     HC_FRAME Frame = Frames.back();
 
     if (Frames.size() == 1)
-        Ir.ReturnSite = Ir.Site;
+        Ir.ReturnSite = HcReturnSite(Ir, Stmt);
 
     if (Stmt->Expr != nullptr)
     {

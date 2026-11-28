@@ -42,6 +42,40 @@ struct HC_PDB_INSTRUCTION
     UINT Site;
 };
 
+/* The entry point or one inlined call, with the instructions that run on its behalf */
+struct HC_PDB_FRAME
+{
+    UINT Site = HC_NONE;
+    UINT Parent = HC_NONE;
+    const HC_FUNCTION* Callee = nullptr;
+    std::vector<UINT> Children;
+    UINT First = MAXUINT;
+    UINT Last = 0;
+    std::vector<UINT> Files;
+};
+
+/* Where one component of a variable lives over a range of code */
+struct HC_PDB_PIECE_RANGE
+{
+    UINT RegisterType;
+    UINT Register;
+    UINT Component;
+    UINT Offset;
+    UINT Start;
+    UINT Length;
+};
+
+/* State of the binary annotation encoder: the previous position and code offset */
+struct HC_PDB_ANNOTATION_STATE
+{
+    UINT File;
+    INT Line;
+    INT Column;
+    INT EndLine;
+    INT EndColumn;
+    UINT Offset;
+};
+
 class HcPdbBuilder
 {
 public:
@@ -66,6 +100,17 @@ private:
     VOID BuildLines(VOID);
     VOID BuildSymbols(VOID);
     VOID BuildGlobals(VOID);
+    VOID BuildFrames(VOID);
+    VOID EmitVariable(_Inout_ HcCvBuffer& Symbols, _In_ const std::string& Name, _In_ UINT Type, _In_ UINT Flags,
+                      _In_ const std::vector<HC_PDB_PIECE_RANGE>& Pieces);
+    VOID EmitSignatureVariables(_Inout_ HcCvBuffer& Symbols);
+    BOOL InFrame(_In_ UINT Frame, _In_ UINT Instruction) const;
+    UINT SiteIn(_In_ UINT Frame, _In_ UINT Instruction) const;
+    VOID Annotate(_In_ UINT Frame, _Inout_ HcCvBuffer& Annotations);
+    VOID EncodeRange(_Inout_ HcCvBuffer& Annotations, _In_ UINT Start, _In_ UINT End, _In_ BOOL Contiguous,
+                     _In_ const HC_LOCATION& Where, _Inout_ HC_PDB_ANNOTATION_STATE& State);
+    UINT AddId(_In_ HcCvBuffer& Record);
+    VOID EmitFrame(_Inout_ HcCvBuffer& Symbols, _In_ UINT Frame, _In_ UINT Parent);
     std::string ProfileName(VOID) const;
 
     const HcPreprocessor& Pp;
@@ -79,6 +124,10 @@ private:
     std::vector<const std::string*> FileKeys;
     std::map<std::vector<BYTE>, UINT> TypeIndex;
     std::vector<HC_PDB_INSTRUCTION> Instructions;
+    std::vector<HC_PDB_FRAME> Frames;
+    std::vector<std::vector<UINT>> Chains;
+    std::map<std::vector<BYTE>, UINT> IdIndex;
+    HcCvBuffer Inlinees;
     UINT CodeStart = 0;
     UINT CodeSize = 0;
 };
@@ -512,6 +561,559 @@ HcPdbBuilder::ProfileName(VOID) const
     return HcFormat("%cs_%u_%u", Target.Stage, Target.Major, Target.Minor);
 }
 
+/* Groups instructions by the inlined calls they come from; frame 0 is the entry point */
+VOID
+HcPdbBuilder::BuildFrames(VOID)
+{
+    std::map<UINT, UINT> BySite;
+
+    Frames.assign(1, HC_PDB_FRAME());
+    Chains.assign(Instructions.size(), {});
+    for (UINT Index = 0; Index < Instructions.size(); Index++)
+    {
+        std::vector<UINT> Calls;
+        std::vector<const HC_FUNCTION*> Callees;
+        UINT Site = Instructions[Index].Site;
+
+        /* A site that names a caller belongs to the function that call went to */
+        while (Site != HC_NONE && Ir.Sites[Site].Caller != HC_NONE)
+        {
+            Callees.push_back(Ir.Sites[Site].Function);
+            Site = Ir.Sites[Site].Caller;
+            Calls.push_back(Site);
+        }
+
+        /* Outermost call first so every frame finds its parent */
+        for (size_t Depth = Calls.size(); Depth-- > 0;)
+        {
+            auto Found = BySite.find(Calls[Depth]);
+            UINT Frame;
+
+            if (Found == BySite.end())
+            {
+                HC_PDB_FRAME New;
+
+                New.Site = Calls[Depth];
+                New.Callee = Callees[Depth];
+                New.Parent = Depth + 1 < Calls.size() ? BySite[Calls[Depth + 1]] : 0;
+                Frame = (UINT)Frames.size();
+                BySite[Calls[Depth]] = Frame;
+                Frames.push_back(New);
+                Frames[New.Parent].Children.push_back(Frame);
+            }
+            else
+            {
+                Frame = Found->second;
+            }
+
+            Frames[Frame].First = std::min(Frames[Frame].First, Index);
+            Frames[Frame].Last = std::max(Frames[Frame].Last, Index);
+            Chains[Index].push_back(Frame);
+        }
+    }
+
+    /* Calls nest in the order lowering met them */
+    for (HC_PDB_FRAME& Frame : Frames)
+    {
+        std::sort(Frame.Children.begin(), Frame.Children.end(),
+                  [&](UINT Left, UINT Right) { return Frames[Left].Site < Frames[Right].Site; });
+    }
+}
+
+BOOL
+HcPdbBuilder::InFrame(
+    _In_ UINT Frame,
+    _In_ UINT Instruction) const
+{
+    if (Frame == 0)
+        return TRUE;
+    return std::find(Chains[Instruction].begin(), Chains[Instruction].end(), Frame) != Chains[Instruction].end();
+}
+
+/* The site an instruction has as seen from a frame: its own, or the call that leads to it */
+UINT
+HcPdbBuilder::SiteIn(
+    _In_ UINT Frame,
+    _In_ UINT Instruction) const
+{
+    UINT Site = Instructions[Instruction].Site;
+
+    while (Site != HC_NONE && Ir.Sites[Site].Caller != Frames[Frame].Site)
+        Site = Ir.Sites[Site].Caller;
+    return Site;
+}
+
+static VOID
+HcAnnotation(
+    _Inout_ HcCvBuffer& Out,
+    _In_ UINT Value)
+{
+    if (Value < 0x80)
+    {
+        Out.Byte(Value);
+    }
+    else if (Value < 0x4000)
+    {
+        Out.Byte(0x80 | (Value >> 8));
+        Out.Byte(Value & 0xFF);
+    }
+    else
+    {
+        Out.Byte(0xC0 | ((Value >> 24) & 0x1F));
+        Out.Byte((Value >> 16) & 0xFF);
+        Out.Byte((Value >> 8) & 0xFF);
+        Out.Byte(Value & 0xFF);
+    }
+}
+
+static VOID
+HcAnnotation(
+    _Inout_ HcCvBuffer& Out,
+    _In_ UINT Op,
+    _In_ UINT Value)
+{
+    HcAnnotation(Out, Op);
+    HcAnnotation(Out, Value);
+}
+
+#define HC_BA_CODE_OFFSET 1
+#define HC_BA_CHANGE_CODE_OFFSET 3
+#define HC_BA_CHANGE_CODE_LENGTH 4
+#define HC_BA_CHANGE_FILE 5
+#define HC_BA_CHANGE_LINE_OFFSET 6
+#define HC_BA_CHANGE_LINE_END_DELTA 7
+#define HC_BA_CHANGE_RANGE_KIND 8
+#define HC_BA_CHANGE_COLUMN_START 9
+#define HC_BA_CODE_OFFSET_AND_LINE 11
+#define HC_BA_CODE_LENGTH_AND_OFFSET 12
+#define HC_BA_CHANGE_COLUMN_END 13
+
+/* One run of code at one position, written as the change from the previous run */
+VOID
+HcPdbBuilder::EncodeRange(
+    _Inout_ HcCvBuffer& Annotations,
+    _In_ UINT Start,
+    _In_ UINT End,
+    _In_ BOOL Contiguous,
+    _In_ const HC_LOCATION& Where,
+    _Inout_ HC_PDB_ANNOTATION_STATE& State)
+{
+    UINT File = FileOf(Where.File);
+    INT Line = (INT)Where.Line;
+    INT EndLine = (INT)Where.EndLine;
+    UINT Relative = Start - CodeStart;
+    UINT Length = End - Start;
+    UINT Previous = State.Offset;
+    UINT LineDelta;
+    UINT CodeDelta;
+    BOOL Moved;
+
+    if (File != State.File)
+        HcAnnotation(Annotations, HC_BA_CHANGE_FILE, File * 24);
+    if (EndLine - Line != State.EndLine - State.Line)
+        HcAnnotation(Annotations, HC_BA_CHANGE_LINE_END_DELTA, (UINT)(EndLine - Line));
+    if ((INT)Where.Column != State.Column)
+        HcAnnotation(Annotations, HC_BA_CHANGE_COLUMN_START, Where.Column + 1);
+    if ((INT)Where.EndColumn != State.EndColumn)
+        HcAnnotation(Annotations, HC_BA_CHANGE_COLUMN_END, Where.EndColumn + 1);
+
+    LineDelta = Line >= State.Line ? (UINT)(Line - State.Line) * 2 : ((UINT)(State.Line - Line) * 2) | 1;
+    CodeDelta = Relative - Previous;
+    Moved = Relative != Previous || Previous == 0;
+
+    /* A fresh pass starts from an absolute offset */
+    if (Relative < Previous)
+    {
+        HcAnnotation(Annotations, HC_BA_CODE_OFFSET, Start);
+        CodeDelta = 0;
+    }
+    State.Offset = Relative;
+    State.File = File;
+    State.Line = Line;
+    State.Column = (INT)Where.Column;
+    State.EndLine = EndLine;
+    State.EndColumn = (INT)Where.EndColumn;
+
+    if (LineDelta != 0 && LineDelta < 8 && CodeDelta < 16)
+    {
+        HcAnnotation(Annotations, HC_BA_CODE_OFFSET_AND_LINE, CodeDelta | (LineDelta << 4));
+    }
+    else if (!Moved)
+    {
+        if (LineDelta != 0)
+            HcAnnotation(Annotations, HC_BA_CHANGE_LINE_OFFSET, LineDelta);
+    }
+    else if (Contiguous)
+    {
+        if (LineDelta != 0)
+            HcAnnotation(Annotations, HC_BA_CHANGE_LINE_OFFSET, LineDelta);
+        HcAnnotation(Annotations, HC_BA_CHANGE_CODE_OFFSET, CodeDelta);
+    }
+    else
+    {
+        /* A run with a gap after it carries its length and offset together */
+        if (LineDelta != 0)
+            HcAnnotation(Annotations, HC_BA_CHANGE_LINE_OFFSET, LineDelta);
+        HcAnnotation(Annotations, HC_BA_CODE_LENGTH_AND_OFFSET);
+        HcAnnotation(Annotations, Length);
+        HcAnnotation(Annotations, CodeDelta);
+        return;
+    }
+
+    if (!Contiguous)
+    {
+        HcAnnotation(Annotations, HC_BA_CHANGE_CODE_LENGTH, Length);
+        State.Offset += Length;
+    }
+}
+
+/* Statement rows first, then expression rows, for the instructions the frame owns */
+VOID
+HcPdbBuilder::Annotate(
+    _In_ UINT Frame,
+    _Inout_ HcCvBuffer& Annotations)
+{
+    const HC_FUNCTION* Function = Frames[Frame].Callee;
+    HC_LOCATION Begin = Function->Body != nullptr ? Function->Body->Location : Function->Location;
+    HC_PDB_ANNOTATION_STATE State;
+
+    State.File = FileOf(Begin.File);
+    State.Line = (INT)Begin.Line;
+    State.Column = -1;
+    State.EndLine = (INT)Begin.Line + 1;
+    State.EndColumn = -1;
+    State.Offset = 0;
+
+    for (UINT Pass = 0; Pass < 2; Pass++)
+    {
+        if (Pass == 1)
+        {
+            HcAnnotation(Annotations, HC_BA_CHANGE_RANGE_KIND, 0);
+            State.Offset = MAXUINT;
+        }
+
+        for (UINT Index = Frames[Frame].First; Index <= Frames[Frame].Last && Index < Instructions.size();)
+        {
+            UINT Site = SiteIn(Frame, Index);
+            HC_LOCATION Where;
+            UINT End;
+            UINT Next;
+            BOOL Contiguous = FALSE;
+
+            if (!InFrame(Frame, Index) || Site == HC_NONE)
+            {
+                Index++;
+                continue;
+            }
+
+            Where = Pass == 0 ? Ir.Sites[Site].Statement : Ir.Sites[Site].Expression;
+            End = Instructions[Index].Offset + Instructions[Index].Size;
+            for (Next = Index + 1; Next <= Frames[Frame].Last && Next < Instructions.size(); Next++)
+            {
+                UINT Other;
+                HC_LOCATION There;
+
+                if (!InFrame(Frame, Next))
+                    break;
+                Other = SiteIn(Frame, Next);
+                There = Pass == 0 ? Ir.Sites[Other].Statement : Ir.Sites[Other].Expression;
+                if (FileOf(There.File) != FileOf(Where.File) || There.Line != Where.Line || There.Column != Where.Column ||
+                    There.EndLine != Where.EndLine || There.EndColumn != Where.EndColumn)
+                {
+                    Contiguous = TRUE;
+                    break;
+                }
+                End = Instructions[Next].Offset + Instructions[Next].Size;
+            }
+
+            if (FileOf(Where.File) != HC_NONE)
+            {
+                UINT File = FileOf(Where.File);
+
+                if (std::find(Frames[Frame].Files.begin(), Frames[Frame].Files.end(), File) == Frames[Frame].Files.end())
+                    Frames[Frame].Files.push_back(File);
+                EncodeRange(Annotations, Instructions[Index].Offset, End, Contiguous, Where, State);
+            }
+            Index = Next;
+        }
+    }
+}
+
+UINT
+HcPdbBuilder::AddId(
+    _Inout_ HcCvBuffer& Record)
+{
+    std::map<std::vector<BYTE>, UINT>::iterator Found;
+    UINT Index;
+
+    Record.PutUshort(0, Record.Size() - 2);
+    Found = IdIndex.find(Record.Data);
+    if (Found != IdIndex.end())
+        return Found->second;
+
+    Index = 0x1000 + (UINT)Result->Ids.size();
+    IdIndex[Record.Data] = Index;
+    Result->Ids.push_back(Record.Data);
+    return Index;
+}
+
+/* An inline site with its annotations, then the calls it holds, closed by an end record */
+VOID
+HcPdbBuilder::EmitFrame(
+    _Inout_ HcCvBuffer& Symbols,
+    _In_ UINT Frame,
+    _In_ UINT Parent)
+{
+    const HC_FUNCTION* Function = Frames[Frame].Callee;
+    HC_LOCATION Begin = Function->Body != nullptr ? Function->Body->Location : Function->Location;
+    HcCvBuffer Annotations;
+    HcCvBuffer Id;
+    UINT Inlinee;
+    UINT Start;
+    UINT File;
+
+    Annotate(Frame, Annotations);
+    if (Annotations.Size() == 0)
+        return;
+
+    Id.Ushort(0);
+    Id.Ushort(HC_CV_LF_FUNC_ID);
+    Id.Uint(0);
+    Id.Uint(FunctionType(Function));
+    Id.String(Function->Name);
+    Inlinee = AddId(Id);
+
+    Start = Symbols.Size();
+    Symbols.Ushort(0);
+    Symbols.Ushort(HC_CV_S_INLINESITE);
+    Symbols.Uint(4 + Parent);
+    Symbols.Uint(0);
+    Symbols.Uint(Inlinee);
+    Symbols.Bytes(Annotations.Data.data(), Annotations.Size());
+    Symbols.PadTo4(FALSE);
+    Symbols.PutUshort(Start, Symbols.Size() - Start - 2);
+
+    /* Where the inlined function begins, and in a multi file database the other files it touches */
+    File = FileOf(Begin.File);
+    Inlinees.Uint(Inlinee);
+    Inlinees.Uint(File * 24);
+    Inlinees.Uint(Begin.Line);
+    if (Result->Files.size() > 1)
+    {
+        UINT Extra = 0;
+        size_t CountAt = Inlinees.Size();
+
+        Inlinees.Uint(0);
+        for (UINT Other : Frames[Frame].Files)
+        {
+            if (Other == File)
+                continue;
+            Inlinees.Uint(Other * 24);
+            Extra++;
+        }
+        Inlinees.PutUint(CountAt, Extra);
+    }
+
+    for (UINT Child : Frames[Frame].Children)
+        EmitFrame(Symbols, Child, Start);
+
+    Symbols.PutUint(Start + 8, 4 + Symbols.Size());
+    Symbols.Ushort(2);
+    Symbols.Ushort(HC_CV_S_INLINESITE_END);
+}
+
+/* Byte offsets of the components of a value, one list per signature element it fills */
+static VOID
+HcPdbLeaves(
+    _In_ const HC_TYPE* Type,
+    _In_ UINT Base,
+    _Inout_ std::vector<std::vector<UINT>>& Leaves)
+{
+    switch (Type->Shape)
+    {
+        case HcShapeScalar:
+            Leaves.push_back({ Base });
+            break;
+
+        case HcShapeVector:
+        {
+            std::vector<UINT> Leaf;
+
+            for (UINT Column = 0; Column < Type->Columns; Column++)
+                Leaf.push_back(Base + Column * 4);
+            Leaves.push_back(Leaf);
+            break;
+        }
+
+        case HcShapeMatrix:
+        {
+            BOOL RowMajor = HcIsRowMajor(Type);
+            UINT Vectors = RowMajor ? Type->Rows : Type->Columns;
+            UINT Length = RowMajor ? Type->Columns : Type->Rows;
+
+            for (UINT Vector = 0; Vector < Vectors; Vector++)
+            {
+                std::vector<UINT> Leaf;
+
+                for (UINT Item = 0; Item < Length; Item++)
+                    Leaf.push_back(Base + Vector * 16 + Item * 4);
+                Leaves.push_back(Leaf);
+            }
+            break;
+        }
+
+        case HcShapeArray:
+        {
+            UINT Stride = (HcBufferSize(Type->Element) + 15) & ~15u;
+
+            for (UINT Index = 0; Index < Type->Count; Index++)
+                HcPdbLeaves(Type->Element, Base + Index * Stride, Leaves);
+            break;
+        }
+
+        case HcShapeStruct:
+        {
+            UINT Offset = 0;
+
+            for (const HC_FIELD& Field : Type->Struct->Fields)
+            {
+                UINT FieldSize = HcBufferSize(Field.Type);
+                BOOL Aligned = Field.Type->Shape == HcShapeArray || Field.Type->Shape == HcShapeStruct ||
+                               Field.Type->Shape == HcShapeMatrix;
+
+                if (Aligned || (Offset & 15) + FieldSize > 16)
+                    Offset = (Offset + 15) & ~15u;
+                HcPdbLeaves(Field.Type, Base + Offset, Leaves);
+                Offset += FieldSize;
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+/* A local or parameter record followed by one range record per component location */
+VOID
+HcPdbBuilder::EmitVariable(
+    _Inout_ HcCvBuffer& Symbols,
+    _In_ const std::string& Name,
+    _In_ UINT Type,
+    _In_ UINT Flags,
+    _In_ const std::vector<HC_PDB_PIECE_RANGE>& Pieces)
+{
+    UINT Start = Symbols.Size();
+
+    if (Pieces.empty())
+        return;
+
+    Symbols.Ushort(0);
+    Symbols.Ushort(HC_CV_S_LOCAL);
+    Symbols.Uint(Type);
+    Symbols.Ushort(Flags);
+    Symbols.String(Name);
+    Symbols.Data.resize(Symbols.Data.size() + 30, 0);
+    Symbols.PadTo4(FALSE);
+    Symbols.PutUshort(Start, Symbols.Size() - Start - 2);
+
+    for (const HC_PDB_PIECE_RANGE& Piece : Pieces)
+    {
+        Start = Symbols.Size();
+        Symbols.Ushort(0);
+        Symbols.Ushort(HC_CV_S_DEFRANGE_HLSL);
+        Symbols.Ushort(Piece.RegisterType);
+        /* One register index; the spilled member bit is always set */
+        Symbols.Ushort(0x5);
+        Symbols.Ushort(Piece.Offset);
+        Symbols.Ushort(4);
+        Symbols.Uint(Piece.Start);
+        Symbols.Ushort(1);
+        Symbols.Ushort(Piece.Length);
+        Symbols.Uint(Piece.Register * 16 + Piece.Component * 4);
+        Symbols.PutUshort(Start, Symbols.Size() - Start - 2);
+    }
+}
+
+/* Entry point parameters and return value sit in signature registers for the whole program */
+VOID
+HcPdbBuilder::EmitSignatureVariables(
+    _Inout_ HcCvBuffer& Symbols)
+{
+    UINT NextInput = 0;
+    UINT NextOutput = 0;
+    UINT Length = CodeSize - CodeStart;
+    BOOL Usable = Target.Stage == 'v' || Target.Stage == 'p';
+
+    auto Place = [&](const HC_TYPE* Type, BOOL Output, std::vector<HC_PDB_PIECE_RANGE>& Pieces) {
+        std::vector<std::vector<UINT>> Leaves;
+        const std::vector<HC_IR_ELEMENT>& Elements = Output ? Ir.Outputs : Ir.Inputs;
+        UINT& Next = Output ? NextOutput : NextInput;
+
+        HcPdbLeaves(Type, 0, Leaves);
+        for (const std::vector<UINT>& Leaf : Leaves)
+        {
+            const HC_IR_ELEMENT* Element;
+
+            if (Next >= Elements.size())
+            {
+                Usable = FALSE;
+                return;
+            }
+
+            Element = &Elements[Next++];
+            if (Element->Register == HC_NONE || Element->Special)
+                continue;
+            for (UINT Index = 0; Index < Leaf.size(); Index++)
+            {
+                HC_PDB_PIECE_RANGE Piece;
+
+                Piece.RegisterType = Output ? D3D10_SB_OPERAND_TYPE_OUTPUT : D3D10_SB_OPERAND_TYPE_INPUT;
+                Piece.Register = Element->Register;
+                Piece.Component = Element->FirstComponent + Index;
+                Piece.Offset = Leaf[Index];
+                Piece.Start = CodeStart;
+                Piece.Length = Length;
+                Pieces.push_back(Piece);
+            }
+        }
+    };
+
+    if (!Usable)
+        return;
+
+    /* The return value fills the first outputs, out parameters follow */
+    {
+        std::vector<HC_PDB_PIECE_RANGE> Ignored;
+
+        if (Entry->ReturnType->Shape != HcShapeVoid)
+            Place(Entry->ReturnType, TRUE, Ignored);
+    }
+
+    for (const HC_VARIABLE* Parameter : Entry->Parameters)
+    {
+        std::vector<HC_PDB_PIECE_RANGE> Pieces;
+        BOOL Output = (Parameter->Storage & HC_STORE_OUT) && !(Parameter->Storage & HC_STORE_IN);
+
+        if (Parameter->Type->Shape == HcShapeObject || (Parameter->Storage & HC_STORE_UNIFORM))
+            continue;
+        Place(Parameter->Type, Output, Pieces);
+        if (!Usable)
+            return;
+        EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x9, Pieces);
+    }
+
+    if (Entry->ReturnType->Shape != HcShapeVoid)
+    {
+        std::vector<HC_PDB_PIECE_RANGE> Pieces;
+
+        NextOutput = 0;
+        Place(Entry->ReturnType, TRUE, Pieces);
+        EmitVariable(Symbols, "<" + Entry->Name + " return value>", Modified(TypeOf(Entry->ReturnType), HC_CV_MOD_CONST),
+                     0x88, Pieces);
+    }
+}
+
 VOID
 HcPdbBuilder::BuildSymbols(VOID)
 {
@@ -568,6 +1170,10 @@ HcPdbBuilder::BuildSymbols(VOID)
     Symbols.String(Entry->Name);
     Symbols.PadTo4(FALSE);
     Symbols.PutUshort(Procedure, Symbols.Size() - Procedure - 2);
+
+    EmitSignatureVariables(Symbols);
+    for (UINT Child : Frames[0].Children)
+        EmitFrame(Symbols, Child, Procedure);
 
     /* The end record closes the procedure; offsets count from the stream signature */
     Symbols.PutUint(Procedure + 8, 4 + Symbols.Size());
@@ -679,18 +1285,15 @@ HcPdbBuilder::Build(
 
     Content.ModuleName = Entry->Name;
     CollectInstructions();
+    BuildFrames();
     Content.CodeSize = CodeSize;
+    Inlinees.Uint(Content.Files.size() > 1 ? 1 : 0);
 
     BuildSymbols();
     BuildGlobals();
     BuildLines();
 
-    {
-        HcCvBuffer Inlinees;
-
-        Inlinees.Uint(Content.Files.size() > 1 ? 1 : 0);
-        Content.Inlinees = std::move(Inlinees.Data);
-    }
+    Content.Inlinees = std::move(Inlinees.Data);
 
     return S_OK;
 }
@@ -731,6 +1334,7 @@ HcAddDebugChunks(
     HcContainer Source;
     HcContainerWriter Writer;
     ID3DBlob* Rebuilt = nullptr;
+    BOOL Placed = FALSE;
     HRESULT hr;
 
     hr = Builder.Build(Content);
@@ -738,9 +1342,17 @@ HcAddDebugChunks(
         hr = HcWriteShaderPdb(Content, Pdb);
     if (SUCCEEDED(hr))
         hr = Source.Open((*Blob)->GetBufferPointer(), (*Blob)->GetBufferSize(), TRUE);
+    /* Feature level 9 containers carry the database right behind their code, the rest at the end */
     for (UINT Index = 0; SUCCEEDED(hr) && Index < Source.GetChunkCount(); Index++)
+    {
         hr = Writer.Add(Source.GetTag(Index), Source.GetData(Index), Source.GetSize(Index));
-    if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr) && Source.GetTag(Index) == HC_TAG_SHDR && Source.Find(HC_TAG_AON9) != HC_NONE)
+        {
+            hr = Writer.Add(HC_TAG_SPDB, Pdb.data(), (UINT)Pdb.size());
+            Placed = TRUE;
+        }
+    }
+    if (SUCCEEDED(hr) && !Placed)
         hr = Writer.Add(HC_TAG_SPDB, Pdb.data(), (UINT)Pdb.size());
 
     /* The debug name hashes the database or the code, and only debug builds get one */

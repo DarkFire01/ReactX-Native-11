@@ -516,6 +516,12 @@ HcSiteAtEnd(
     _Inout_ HcIr& Ir,
     _In_ const HC_STMT* Stmt);
 
+/* A site for the return itself and the output writes it implies, apart from computing the value */
+UINT
+HcReturnSite(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_STMT* Stmt);
+
 /* Lowers the entry point to IR; FALSE with errors in Diag on failure */
 BOOL
 HcLowerProgram(
