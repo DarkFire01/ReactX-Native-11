@@ -4146,6 +4146,27 @@ HcLowerer::Intrinsic(
         case HcIntrinsicGroupMemoryBarrierWithGroupSync:
         {
             HC_IR_INST Inst;
+            BOOL Uavs = FALSE;
+
+            /* Outside compute shaders only device memory can be fenced, and only when there are UAVs */
+            if (Model.Stage != 'c' && Node->Intrinsic != HcIntrinsicDeviceMemoryBarrier)
+            {
+                Diag.Error(&Node->Location, 3664, "%s does not support thread synchronization operations",
+                           HcProfileName(Model).c_str());
+                Failed = TRUE;
+                return HC_VALUES();
+            }
+            for (HC_VARIABLE* Variable : Program.Globals)
+            {
+                const HC_TYPE* Leaf = Variable->Type;
+
+                while (Leaf->Shape == HcShapeArray)
+                    Leaf = Leaf->Element;
+                if (Leaf->Shape == HcShapeObject && HcIsWritableObject(Leaf->Object))
+                    Uavs = TRUE;
+            }
+            if (Model.Stage != 'c' && !Uavs)
+                return HC_VALUES();
 
             Inst.Op = HcIrSync;
             Inst.Width = 0;

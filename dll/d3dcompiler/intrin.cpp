@@ -161,6 +161,13 @@ static const HC_INTRINSIC_ENTRY HcIntrinsics[] = {
     { "tex2Dproj", HcIntrinsicTex2DProj, HcSigTexture, 2, 2 },
 };
 
+static VOID
+HcNoMatch(
+    _Inout_ HcParser& Parser,
+    _In_ const HC_LOCATION& Location,
+    _In_z_ PCSTR Name,
+    _In_ UINT Count);
+
 /* Common shape and kind of numeric arguments; NULL with an error reported when they do not fit */
 static const HC_TYPE*
 HcUnifyArgs(
@@ -180,8 +187,7 @@ HcUnifyArgs(
 
         if (!HcIsNumeric(Type))
         {
-            Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Name,
-                              (UINT)Args.size());
+            HcNoMatch(Parser, Location, Name, (UINT)Args.size());
             return nullptr;
         }
 
@@ -200,8 +206,7 @@ HcUnifyArgs(
         Next = Parser.ArithmeticType(Common, Type, Location, Name, FALSE);
         if (Next == nullptr)
         {
-            Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Name,
-                              (UINT)Args.size());
+            HcNoMatch(Parser, Location, Name, (UINT)Args.size());
             return nullptr;
         }
         Common = Next;
@@ -223,20 +228,192 @@ HcFloatOf(
     return Parser.Program.WithBase(Type, HcBaseFloat);
 }
 
-/* Overloads listed after X3013 when no intrinsic overload matches */
+/*
+ * Overloads listed after X3013 when no intrinsic overload matches. Parameters are separated by commas and
+ * overloads by semicolons; a letter names a list of types (see HcTypeList) and .S appends S to each of them,
+ * =T is the type T as written, and out and a trailing name are printed as they are.
+ */
 static const struct
 {
     PCSTR Name;
     PCSTR Forms;
 } HcCandidates[] = {
-    { "fma", "fma(double, double, double)" },
-    { "frexp", "frexp(float|half, out float|half exp)" },
-    { "modf", "modf(float|half|min10float|min16float, out float|half|min10float|min16float ip)" },
-    { "sincos", "sincos(float|half|min10float|min16float, out float|half|min10float|min16float s, out "
-                "float|half|min10float|min16float c)" },
+    { "abs", "N" },
+    { "acos", "F" },
+    { "all", "B" },
+    { "any", "B" },
+    { "asfloat", "X" },
+    { "asint", "X" },
+    { "asuint", "=double,out =uint x,out =uint y;X" },
+    { "asdouble", "=uint,=uint" },
+    { "asin", "F" },
+    { "atan", "F" },
+    { "atan2", "F,F" },
+    { "ceil", "F" },
+    { "clamp", "N,N,N" },
+    { "clip", "H" },
+    { "cos", "F" },
+    { "cosh", "F" },
+    { "countbits", "=uint" },
+    { "cross", "F.3,F.3" },
+    { "D3DCOLORtoUBYTE4", "H.4" },
+    { "ddx", "F" },
+    { "ddx_coarse", "F" },
+    { "ddx_fine", "F" },
+    { "ddy", "F" },
+    { "ddy_coarse", "F" },
+    { "ddy_fine", "F" },
+    { "degrees", "F" },
+    { "determinant", "F.NxN" },
+    { "distance", "F.M,F.M" },
+    { "dot", "N.M,N.M" },
+    { "dst", "N.4,N.4" },
+    { "exp", "F" },
+    { "exp2", "F" },
+    { "f16tof32", "=uint" },
+    { "f32tof16", "F" },
+    { "faceforward", "F.M,F.M,F.M" },
+    { "firstbithigh", "I" },
+    { "firstbitlow", "=uint" },
+    { "floor", "F" },
+    { "fma", "=double,=double,=double" },
+    { "fmod", "F,F" },
+    { "frac", "F" },
+    { "frexp", "H,out H exp" },
+    { "fwidth", "F" },
+    { "isfinite", "H" },
+    { "isinf", "H" },
+    { "isnan", "H" },
+    { "ldexp", "F,F" },
+    { "length", "F.M" },
+    { "lerp", "F,F,F" },
+    { "lit", "F,F,F" },
+    { "log", "F" },
+    { "log10", "F" },
+    { "log2", "F" },
+    { "mad", "N,N,N" },
+    { "max", "N,N" },
+    { "min", "N,N" },
+    { "modf", "F,out F ip" },
+    { "msad4", "=uint,=uint2,=uint4" },
+    { "mul", "N,N;N,N.K;N,N.LxK;N.M,N;N.M,N.M;N.M,N.MxK;N.NxM,N;N.NxM,N.M;N.NxM,N.MxK" },
+    { "normalize", "F.M" },
+    { "pow", "F,F" },
+    { "radians", "F" },
+    { "rcp", "D" },
+    { "reflect", "F.M,F.M" },
+    { "refract", "F.M,F.M,H" },
+    { "reversebits", "=uint" },
+    { "round", "F" },
+    { "rsqrt", "F" },
+    { "saturate", "D" },
+    { "sign", "N" },
+    { "sin", "F" },
+    { "sincos", "F,out F s,out F c" },
+    { "sinh", "F" },
+    { "smoothstep", "F,F,F" },
+    { "sqrt", "F" },
+    { "step", "F,F" },
+    { "tan", "F" },
+    { "tanh", "F" },
+    { "transpose", "B.NxM" },
+    { "trunc", "F" },
+    { "AllMemoryBarrier", "" },
+    { "AllMemoryBarrierWithGroupSync", "" },
+    { "DeviceMemoryBarrier", "" },
+    { "DeviceMemoryBarrierWithGroupSync", "" },
+    { "GroupMemoryBarrier", "" },
+    { "GroupMemoryBarrierWithGroupSync", "" },
+    { "InterlockedAdd", "I,=uint;I,=uint,out I original" },
+    { "InterlockedAnd", "I,=uint;I,=uint,out I original" },
+    { "InterlockedCompareExchange", "I,=uint,=uint,out I original" },
+    { "InterlockedCompareStore", "I,=uint,=uint" },
+    { "InterlockedExchange", "X,X,out X original" },
+    { "InterlockedMax", "I,I;I,I,out I original" },
+    { "InterlockedMin", "I,I;I,I,out I original" },
+    { "InterlockedOr", "I,=uint;I,=uint,out I original" },
+    { "InterlockedXor", "I,=uint;I,=uint,out I original" },
+    { "tex1D", "=sampler1D,F;=sampler1D,F.1,F.1,F.1" },
+    { "tex2D", "=sampler2D,F.2;=sampler2D,F.2,F.2,F.2" },
+    { "tex3D", "=sampler3D,F.3;=sampler3D,F.3,F.3,F.3" },
+    { "texCUBE", "=samplerCUBE,F.3;=samplerCUBE,F.3,F.3,F.3" },
+    { "tex2Dlod", "=sampler2D,F.4" },
+    { "tex2Dbias", "=sampler2D,F.4" },
+    { "tex2Dgrad", "=sampler2D,F.2,F.2,F.2" },
+    { "tex2Dproj", "=sampler2D,F.4" },
 };
 
-/* Reports X3013 with the overloads of the intrinsic when they are known */
+/* The type lists the candidate forms use */
+static PCSTR
+HcTypeList(
+    _In_ CHAR Letter)
+{
+    switch (Letter)
+    {
+        case 'F':
+            return "float|half|min10float|min16float";
+        case 'D':
+            return "float|half|double|min10float|min16float";
+        case 'N':
+            return "float|half|double|min10float|min16float|int|uint|min12int|min16int|min16uint";
+        case 'B':
+            return "float|half|double|min10float|min16float|int|uint|min12int|min16int|min16uint|bool";
+        case 'I':
+            return "int|uint";
+        case 'H':
+            return "float|half";
+        case 'X':
+            return "float|half|int|uint";
+        default:
+            return "";
+    }
+}
+
+/* Spells out one parameter of a candidate form */
+static std::string
+HcCandidateParameter(
+    _In_ const std::string& Text)
+{
+    std::string Rest = Text;
+    std::string Result;
+    std::string Name;
+    std::string Suffix;
+    size_t Space;
+
+    if (Rest.compare(0, 4, "out ") == 0)
+    {
+        Result = "out ";
+        Rest = Rest.substr(4);
+    }
+    Space = Rest.find(' ');
+    if (Space != std::string::npos)
+    {
+        Name = Rest.substr(Space);
+        Rest = Rest.substr(0, Space);
+    }
+    if (!Rest.empty() && Rest[0] == '=')
+        return Result + Rest.substr(1) + Name;
+
+    if (Rest.size() > 2 && Rest[1] == '.')
+        Suffix = Rest.substr(2);
+
+    std::string List = Rest.empty() ? "" : HcTypeList(Rest[0]);
+    size_t Start = 0;
+
+    for (;;)
+    {
+        size_t Bar = List.find('|', Start);
+
+        Result += List.substr(Start, Bar == std::string::npos ? std::string::npos : Bar - Start) + Suffix;
+        if (Bar == std::string::npos)
+            break;
+        Result += "|";
+        Start = Bar + 1;
+    }
+    return Result + Name;
+}
+
+/* Reports X3013 with the overloads of the intrinsic */
 static VOID
 HcNoMatch(
     _Inout_ HcParser& Parser,
@@ -247,10 +424,248 @@ HcNoMatch(
     Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Name, Count);
     for (const auto& Candidate : HcCandidates)
     {
+        std::string Forms = Candidate.Forms;
+        size_t Start = 0;
+
         if (strcmp(Candidate.Name, Name) != 0)
             continue;
         Parser.Diag.Error(&Location, 3013, "Possible intrinsic functions are:");
-        Parser.Diag.Error(&Location, 3013, "    %s", Candidate.Forms);
+        for (;;)
+        {
+            size_t End = Forms.find(';', Start);
+            std::string Form = Forms.substr(Start, End == std::string::npos ? std::string::npos : End - Start);
+            std::string Line = std::string(Name) + "(";
+            size_t Next = 0;
+
+            while (!Form.empty() && Next != std::string::npos)
+            {
+                size_t Comma = Form.find(',', Next);
+
+                if (Next != 0)
+                    Line += ", ";
+                Line += HcCandidateParameter(Form.substr(Next, Comma == std::string::npos ? std::string::npos : Comma - Next));
+                Next = Comma == std::string::npos ? std::string::npos : Comma + 1;
+            }
+            Parser.Diag.Error(&Location, 3013, "    %s)", Line.c_str());
+            if (End == std::string::npos)
+                break;
+            Start = End + 1;
+        }
+        return;
+    }
+}
+
+/* Object methods the same way; an object shown under another name in the list is written Object=Shown */
+static const struct
+{
+    PCSTR Object;
+    PCSTR Method;
+    PCSTR Forms;
+} HcMethodCandidates[] = {
+    { "AppendStructuredBuffer", "Append", "=<unknown>" },
+    { "AppendStructuredBuffer", "GetDimensions", "out =uint count,out =uint stride" },
+    { "Buffer", "GetDimensions", "out =uint width" },
+    { "Buffer", "Load", "=int1;=int1,out =uint status" },
+    { "ByteAddressBuffer", "GetDimensions", "out =uint width" },
+    { "ByteAddressBuffer", "Load", "=uint;=uint,out =uint status" },
+    { "ByteAddressBuffer", "Load2", "=uint;=uint,out =uint status" },
+    { "ByteAddressBuffer", "Load3", "=uint;=uint,out =uint status" },
+    { "ByteAddressBuffer", "Load4", "=uint;=uint,out =uint status" },
+    { "ConsumeStructuredBuffer", "Consume", "" },
+    { "ConsumeStructuredBuffer", "GetDimensions", "out =uint count,out =uint stride" },
+    { "RWByteAddressBuffer", "GetDimensions", "out =uint width" },
+    { "RWByteAddressBuffer", "InterlockedAdd", "=uint,=uint;=uint,=uint,out =uint original" },
+    { "RWByteAddressBuffer", "InterlockedAnd", "=uint,=uint;=uint,=uint,out =uint original" },
+    { "RWByteAddressBuffer", "InterlockedCompareExchange", "=uint,=uint,=uint,out =uint original" },
+    { "RWByteAddressBuffer", "InterlockedCompareStore", "=uint,=uint,=uint" },
+    { "RWByteAddressBuffer", "InterlockedExchange", "=uint,X,out X original" },
+    { "RWByteAddressBuffer", "InterlockedMax", "=uint,I;=uint,I,out =uint original" },
+    { "RWByteAddressBuffer", "InterlockedMin", "=uint,I;=uint,I,out =uint original" },
+    { "RWByteAddressBuffer", "InterlockedOr", "=uint,=uint;=uint,=uint,out =uint original" },
+    { "RWByteAddressBuffer", "InterlockedXor", "=uint,=uint;=uint,=uint,out =uint original" },
+    { "RWByteAddressBuffer", "Load", "=uint;=uint,out =uint status" },
+    { "RWByteAddressBuffer", "Load2", "=uint;=uint,out =uint status" },
+    { "RWByteAddressBuffer", "Load3", "=uint;=uint,out =uint status" },
+    { "RWByteAddressBuffer", "Load4", "=uint;=uint,out =uint status" },
+    { "RWByteAddressBuffer", "Store", "=uint,=uint" },
+    { "RWByteAddressBuffer", "Store2", "=uint,=uint2" },
+    { "RWByteAddressBuffer", "Store3", "=uint,=uint3" },
+    { "RWByteAddressBuffer", "Store4", "=uint,=uint4" },
+    { "RWStructuredBuffer", "DecrementCounter", "" },
+    { "RWStructuredBuffer", "GetDimensions", "out =uint count,out =uint stride" },
+    { "RWStructuredBuffer", "IncrementCounter", "" },
+    { "RWStructuredBuffer", "Load", "=int;=int,out =uint status" },
+    { "StructuredBuffer", "GetDimensions", "out =uint count,out =uint stride" },
+    { "StructuredBuffer", "Load", "=int;=int,out =uint status" },
+    { "Texture1D", "CalculateLevelOfDetail", "=sampler1D,F.1" },
+    { "Texture1D", "CalculateLevelOfDetailUnclamped", "=SamplerState,F.1" },
+    { "Texture1D", "GetDimensions", "=uint,out =uint width,out =uint levels;=uint,out F width,out F levels;out =uint width;out F width" },
+    { "Texture1D", "Load", "=int2;=int2,=int1;=int2,=int1,out =uint status" },
+    { "Texture1D", "Sample", "=SamplerState,F.1;=SamplerState,F.1,=int1;=SamplerState,F.1,=int1,F.1;=SamplerState,F.1,=int1,F.1,out =uint status" },
+    { "Texture1D", "SampleBias", "=SamplerState,F.1,F.1;=SamplerState,F.1,F.1,=int1;=SamplerState,F.1,F.1,=int1,F.1;=SamplerState,F.1,F.1,=int1,F.1,out =uint status" },
+    { "Texture1D", "SampleCmp", "=SamplerComparisonState,F.1,F.1;=SamplerComparisonState,F.1,F.1,=int1;=SamplerComparisonState,F.1,F.1,=int1,F.1;=SamplerComparisonState,F.1,F.1,=int1,F.1,out =uint status" },
+    { "Texture1D", "SampleCmpLevelZero", "=SamplerComparisonState,F.1,F.1;=SamplerComparisonState,F.1,F.1,=int1;=SamplerComparisonState,F.1,F.1,=int1,out =uint status" },
+    { "Texture1D", "SampleGrad", "=SamplerState,F.1,F.1,F.1;=SamplerState,F.1,F.1,F.1,=int1;=SamplerState,F.1,F.1,F.1,=int1,F.1;=SamplerState,F.1,F.1,F.1,=int1,F.1,out =uint status" },
+    { "Texture1D", "SampleLevel", "=SamplerState,F.1,F.1;=SamplerState,F.1,F.1,=int1;=SamplerState,F.1,F.1,=int1,out =uint status" },
+    { "Texture1DArray", "CalculateLevelOfDetail", "=SamplerState,F.1" },
+    { "Texture1DArray", "CalculateLevelOfDetailUnclamped", "=SamplerState,F.1" },
+    { "Texture1DArray", "GetDimensions", "=uint,out =uint width,out =uint elements,out =uint levels;=uint,out F width,out F elements,out F levels;out =uint width,out =uint elements;out F width,out F elements" },
+    { "Texture1DArray", "Load", "=int3;=int3,=int1;=int3,=int1,out =uint status" },
+    { "Texture1DArray", "Sample", "=SamplerState,F.2;=SamplerState,F.2,=int1;=SamplerState,F.2,=int1,F.1;=SamplerState,F.2,=int1,F.1,out =uint status" },
+    { "Texture1DArray", "SampleBias", "=SamplerState,F.2,F.1;=SamplerState,F.2,F.1,=int1;=SamplerState,F.2,F.1,=int1,F.1;=SamplerState,F.2,F.1,=int1,F.1,out =uint status" },
+    { "Texture1DArray", "SampleCmp", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int1;=SamplerComparisonState,F.2,F.1,=int1,F.1;=SamplerComparisonState,F.2,F.1,=int1,F.1,out =uint status" },
+    { "Texture1DArray", "SampleCmpLevelZero", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int1;=SamplerComparisonState,F.2,F.1,=int1,out =uint status" },
+    { "Texture1DArray", "SampleGrad", "=SamplerState,F.2,F.1,F.1;=SamplerState,F.2,F.1,F.1,=int1;=SamplerState,F.2,F.1,F.1,=int1,F.1;=SamplerState,F.2,F.1,F.1,=int1,F.1,out =uint status" },
+    { "Texture1DArray", "SampleLevel", "=SamplerState,F.2,F.1;=SamplerState,F.2,F.1,=int1;=SamplerState,F.2,F.1,=int1,out =uint status" },
+    { "Texture2D", "CalculateLevelOfDetail", "=SamplerState,F.2" },
+    { "Texture2D", "CalculateLevelOfDetailUnclamped", "=SamplerState,F.2" },
+    { "Texture2D", "Gather", "=SamplerState,F.2;=SamplerState,F.2,=int2;=SamplerState,F.2,=int2,out =uint status" },
+    { "Texture2D", "GatherAlpha", "=SamplerState,F.2;=SamplerState,F.2,=int2;=SamplerState,F.2,=int2,out =uint status;=SamplerState,F.2,=int2,=int2,=int2,=int2,out =uint status;=SamplerState,F.2,=int2,=int2,=int2,=int2" },
+    { "Texture2D", "GatherBlue", "=SamplerState,F.2,=int2,=int2,=int2,=int2;=SamplerState,F.2,=int2,out =uint status;=SamplerState,F.2,=int2,=int2,=int2,=int2,out =uint status;=SamplerState,F.2;=SamplerState,F.2,=int2" },
+    { "Texture2D", "GatherCmp", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int2;=SamplerComparisonState,F.2,F.1,=int2,out =uint status" },
+    { "Texture2D", "GatherCmpAlpha", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int2;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.2,F.1,=int2,out =uint status;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2D", "GatherCmpBlue", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int2;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.2,F.1,=int2,out =uint status;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2D", "GatherCmpGreen", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int2;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.2,F.1,=int2,out =uint status;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2D", "GatherCmpRed", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int2;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.2,F.1,=int2,out =uint status;=SamplerComparisonState,F.2,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2D", "GatherGreen", "=SamplerState,F.2;=SamplerState,F.2,=int2;=SamplerState,F.2,=int2,=int2,=int2,=int2;=SamplerState,F.2,=int2,out =uint status;=SamplerState,F.2,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2D", "GatherRed", "=SamplerState,F.2;=SamplerState,F.2,=int2;=SamplerState,F.2,=int2,=int2,=int2,=int2;=SamplerState,F.2,=int2,out =uint status;=SamplerState,F.2,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2D", "GetDimensions", "=uint,out =uint width,out =uint height,out =uint levels;=uint,out F width,out F height,out F levels;out =uint width,out =uint height;out F width,out F height" },
+    { "Texture2D", "Load", "=int3;=int3,=int2;=int3,=int2,out =uint status" },
+    { "Texture2D", "Sample", "=SamplerState,F.2;=SamplerState,F.2,=int2;=SamplerState,F.2,=int2,F.1;=SamplerState,F.2,=int2,F.1,out =uint status" },
+    { "Texture2D", "SampleBias", "=SamplerState,F.2,F.1;=SamplerState,F.2,F.1,=int2;=SamplerState,F.2,F.1,=int2,F.1;=SamplerState,F.2,F.1,=int2,F.1,out =uint status" },
+    { "Texture2D", "SampleCmp", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int2;=SamplerComparisonState,F.2,F.1,=int2,F.1;=SamplerComparisonState,F.2,F.1,=int2,F.1,out =uint status" },
+    { "Texture2D", "SampleCmpLevelZero", "=SamplerComparisonState,F.2,F.1;=SamplerComparisonState,F.2,F.1,=int2;=SamplerComparisonState,F.2,F.1,=int2,out =uint status" },
+    { "Texture2D", "SampleGrad", "=SamplerState,F.2,F.2,F.2;=SamplerState,F.2,F.2,F.2,=int2;=SamplerState,F.2,F.2,F.2,=int2,F.1;=SamplerState,F.2,F.2,F.2,=int2,F.1,out =uint status" },
+    { "Texture2D", "SampleLevel", "=SamplerState,F.2,F.1;=SamplerState,F.2,F.1,=int2;=SamplerState,F.2,F.1,=int2,out =uint status" },
+    { "Texture2DArray", "CalculateLevelOfDetail", "=SamplerState,F.2" },
+    { "Texture2DArray", "CalculateLevelOfDetailUnclamped", "=SamplerState,F.2" },
+    { "Texture2DArray", "Gather", "=SamplerState,F.3;=SamplerState,F.3,=int2;=SamplerState,F.3,=int2,out =uint status" },
+    { "Texture2DArray", "GatherAlpha", "=SamplerState,F.3;=SamplerState,F.3,=int2;=SamplerState,F.3,=int2,out =uint status;=SamplerState,F.3,=int2,=int2,=int2,=int2,out =uint status;=SamplerState,F.3,=int2,=int2,=int2,=int2" },
+    { "Texture2DArray", "GatherBlue", "=SamplerState,F.3,=int2,=int2,=int2,=int2;=SamplerState,F.3,=int2,out =uint status;=SamplerState,F.3,=int2,=int2,=int2,=int2,out =uint status;=SamplerState,F.3;=SamplerState,F.3,=int2" },
+    { "Texture2DArray", "GatherCmp", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,=int2;=SamplerComparisonState,F.3,F.1,=int2,out =uint status" },
+    { "Texture2DArray", "GatherCmpAlpha", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,=int2;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.3,F.1,=int2,out =uint status;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2DArray", "GatherCmpBlue", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,=int2;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.3,F.1,=int2,out =uint status;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2DArray", "GatherCmpGreen", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,=int2;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.3,F.1,=int2,out =uint status;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2DArray", "GatherCmpRed", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,=int2;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2;=SamplerComparisonState,F.3,F.1,=int2,out =uint status;=SamplerComparisonState,F.3,F.1,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2DArray", "GatherGreen", "=SamplerState,F.3;=SamplerState,F.3,=int2;=SamplerState,F.3,=int2,=int2,=int2,=int2;=SamplerState,F.3,=int2,out =uint status;=SamplerState,F.3,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2DArray", "GatherRed", "=SamplerState,F.3;=SamplerState,F.3,=int2;=SamplerState,F.3,=int2,=int2,=int2,=int2;=SamplerState,F.3,=int2,out =uint status;=SamplerState,F.3,=int2,=int2,=int2,=int2,out =uint status" },
+    { "Texture2DArray", "GetDimensions", "=uint,out =uint width,out =uint height,out =uint elements,out =uint levels;=uint,out F width,out F height,out F elements,out F levels;out =uint width,out =uint height,out =uint elements;out F width,out F height,out F elements" },
+    { "Texture2DArray", "Load", "=int4;=int4,=int2;=int4,=int2,out =uint status" },
+    { "Texture2DArray", "Sample", "=SamplerState,F.3;=SamplerState,F.3,=int2;=SamplerState,F.3,=int2,F.1;=SamplerState,F.3,=int2,F.1,out =uint status" },
+    { "Texture2DArray", "SampleBias", "=SamplerState,F.3,F.1;=SamplerState,F.3,F.1,=int2;=SamplerState,F.3,F.1,=int2,F.1;=SamplerState,F.3,F.1,=int2,F.1,out =uint status" },
+    { "Texture2DArray", "SampleCmp", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,=int2;=SamplerComparisonState,F.3,F.1,=int2,F.1;=SamplerComparisonState,F.3,F.1,=int2,F.1,out =uint status" },
+    { "Texture2DArray", "SampleCmpLevelZero", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,=int2;=SamplerComparisonState,F.3,F.1,=int2,out =uint status" },
+    { "Texture2DArray", "SampleGrad", "=SamplerState,F.3,F.2,F.2;=SamplerState,F.3,F.2,F.2,=int2;=SamplerState,F.3,F.2,F.2,=int2,F.1;=SamplerState,F.3,F.2,F.2,=int2,F.1,out =uint status" },
+    { "Texture2DArray", "SampleLevel", "=SamplerState,F.3,F.1;=SamplerState,F.3,F.1,=int2;=SamplerState,F.3,F.1,=int2,out =uint status" },
+    { "Texture2DMS", "GetDimensions", "out =uint width,out =uint height,out =uint samples;out F width,out F height,out F samples" },
+    { "Texture2DMS", "GetSamplePosition", "=int1" },
+    { "Texture2DMS", "Load", "=int2,=int1;=int2,=int1,=int2;=int2,=int1,=int2,out =uint status" },
+    { "Texture2DMSArray=Texture2DArrayMS", "GetDimensions", "out =uint width,out =uint height,out =uint elements,out =uint samples;out F width,out F height,out F elements,out F samples" },
+    { "Texture2DMSArray=Texture2DArrayMS", "GetSamplePosition", "=int1" },
+    { "Texture2DMSArray=Texture2DArrayMS", "Load", "=int3,=int1;=int3,=int1,=int2;=int3,=int1,=int2,out =uint status" },
+    { "Texture3D", "CalculateLevelOfDetail", "=SamplerState,F.3" },
+    { "Texture3D", "CalculateLevelOfDetailUnclamped", "=SamplerState,F.3" },
+    { "Texture3D", "GetDimensions", "=uint,out =uint width,out =uint height,out =uint depth,out =uint levels;=uint,out F width,out F height,out F depth,out F levels;out =uint width,out =uint height,out =uint depth;out F width,out F height,out F depth" },
+    { "Texture3D", "Load", "=int4;=int4,=int3;=int4,=int3,out =uint status" },
+    { "Texture3D", "Sample", "=SamplerState,F.3;=SamplerState,F.3,=int3;=SamplerState,F.3,=int3,F.1;=SamplerState,F.3,=int3,F.1,out =uint status" },
+    { "Texture3D", "SampleBias", "=SamplerState,F.3,F.1;=SamplerState,F.3,F.1,=int3;=SamplerState,F.3,F.1,=int3,F.1;=SamplerState,F.3,F.1,=int3,F.1,out =uint status" },
+    { "Texture3D", "SampleGrad", "=SamplerState,F.3,F.3,F.3;=SamplerState,F.3,F.3,F.3,=int3;=SamplerState,F.3,F.3,F.3,=int3,F.1;=SamplerState,F.3,F.3,F.3,=int3,F.1,out =uint status" },
+    { "Texture3D", "SampleLevel", "=SamplerState,F.3,F.1;=SamplerState,F.3,F.1,=int3;=SamplerState,F.3,F.1,=int3,out =uint status" },
+    { "TextureCube", "CalculateLevelOfDetail", "=SamplerState,F.3" },
+    { "TextureCube", "CalculateLevelOfDetailUnclamped", "=SamplerState,F.3" },
+    { "TextureCube", "Gather", "=SamplerState,F.3;=SamplerState,F.3,out =uint status" },
+    { "TextureCube", "GatherAlpha", "=SamplerState,F.3,out =uint status;=SamplerState,F.3" },
+    { "TextureCube", "GatherBlue", "=SamplerState,F.3,out =uint status;=SamplerState,F.3" },
+    { "TextureCube", "GatherCmp", "=SamplerComparisonState,F.3,F.1,out =uint status;=SamplerComparisonState,F.3,F.1" },
+    { "TextureCube", "GatherCmpAlpha", "=SamplerComparisonState,F.3,F.1,out =uint status;=SamplerComparisonState,F.3,F.1" },
+    { "TextureCube", "GatherCmpBlue", "=SamplerComparisonState,F.3,F.1,out =uint status;=SamplerComparisonState,F.3,F.1" },
+    { "TextureCube", "GatherCmpGreen", "=SamplerComparisonState,F.3,F.1,out =uint status;=SamplerComparisonState,F.3,F.1" },
+    { "TextureCube", "GatherCmpRed", "=SamplerComparisonState,F.3,F.1;=SamplerComparisonState,F.3,F.1,out =uint status" },
+    { "TextureCube", "GatherGreen", "=SamplerState,F.3;=SamplerState,F.3,out =uint status" },
+    { "TextureCube", "GatherRed", "=SamplerState,F.3;=SamplerState,F.3,out =uint status" },
+    { "TextureCube", "GetDimensions", "=uint,out =uint width,out =uint height,out =uint levels;=uint,out F width,out F height,out F levels;out =uint width,out =uint height;out F width,out F height" },
+    { "TextureCube", "Sample", "=SamplerState,F.3;=SamplerState,F.3,F.1;=SamplerState,F.3,F.1,out =uint status" },
+    { "TextureCube", "SampleBias", "=SamplerState,F.3,F.1;=SamplerState,F.3,F.1,F.1;=SamplerState,F.3,F.1,F.1,out =uint status" },
+    { "TextureCube", "SampleCmp", "=SamplerComparisonState,F.3,F;=SamplerComparisonState,F.3,F.1,F.1;=SamplerComparisonState,F.3,F.1,F.1,out =uint status" },
+    { "TextureCube", "SampleCmpLevelZero", "=SamplerComparisonState,F.3,F;=SamplerComparisonState,F.3,F.1,out =uint status" },
+    { "TextureCube", "SampleGrad", "=SamplerState,F.3,F.3,F.3;=SamplerState,F.3,F.3,F.3,F.1;=SamplerState,F.3,F.3,F.3,F.1,out =uint status" },
+    { "TextureCube", "SampleLevel", "=SamplerState,F.3,F.1;=SamplerState,F.3,F.1,out =uint status" },
+    { "TextureCubeArray", "CalculateLevelOfDetail", "=SamplerState,F.3" },
+    { "TextureCubeArray", "CalculateLevelOfDetailUnclamped", "=SamplerState,F.3" },
+    { "TextureCubeArray", "Gather", "=SamplerState,F.4;=SamplerState,F.4,out =uint status" },
+    { "TextureCubeArray", "GatherAlpha", "=SamplerState,F.4,out =uint status;=SamplerState,F.4" },
+    { "TextureCubeArray", "GatherBlue", "=SamplerState,F.4,out =uint status;=SamplerState,F.4" },
+    { "TextureCubeArray", "GatherCmp", "=SamplerComparisonState,F.4,F.1,out =uint status;=SamplerComparisonState,F.4,F.1" },
+    { "TextureCubeArray", "GatherCmpAlpha", "=SamplerComparisonState,F.4,F.1,out =uint status;=SamplerComparisonState,F.4,F.1" },
+    { "TextureCubeArray", "GatherCmpBlue", "=SamplerComparisonState,F.4,F.1,out =uint status;=SamplerComparisonState,F.4,F.1" },
+    { "TextureCubeArray", "GatherCmpGreen", "=SamplerComparisonState,F.4,F.1,out =uint status;=SamplerComparisonState,F.4,F.1" },
+    { "TextureCubeArray", "GatherCmpRed", "=SamplerComparisonState,F.4,F.1;=SamplerComparisonState,F.4,F.1,out =uint status" },
+    { "TextureCubeArray", "GatherGreen", "=SamplerState,F.4;=SamplerState,F.4,out =uint status" },
+    { "TextureCubeArray", "GatherRed", "=SamplerState,F.4;=SamplerState,F.4,out =uint status" },
+    { "TextureCubeArray", "GetDimensions", "=uint,out =uint width,out =uint height,out =uint elements,out =uint levels;=uint,out F width,out F height,out F elements,out F levels;out =uint width,out =uint height,out =uint elements;out F width,out F height,out F elements" },
+    { "TextureCubeArray", "Sample", "=SamplerState,F.4;=SamplerState,F.4,F.1;=SamplerState,F.4,F.1,out =uint status" },
+    { "TextureCubeArray", "SampleBias", "=SamplerState,F.4,F.1;=SamplerState,F.4,F.1,F.1;=SamplerState,F.4,F.1,F.1,out =uint status" },
+    { "TextureCubeArray", "SampleCmp", "=SamplerComparisonState,F.4,F;=SamplerComparisonState,F.4,F.1,F.1;=SamplerComparisonState,F.4,F.1,F.1,out =uint status" },
+    { "TextureCubeArray", "SampleCmpLevelZero", "=SamplerComparisonState,F.4,F;=SamplerComparisonState,F.4,F.1,out =uint status" },
+    { "TextureCubeArray", "SampleGrad", "=SamplerState,F.4,F.3,F.3;=SamplerState,F.4,F.3,F.3,F.1;=SamplerState,F.4,F.3,F.3,F.1,out =uint status" },
+    { "TextureCubeArray", "SampleLevel", "=SamplerState,F.4,F.1;=SamplerState,F.4,F.1,out =uint status" },
+};
+
+/* Reports X3013 for an object method with the overloads the object has */
+static VOID
+HcNoMatchMethod(
+    _Inout_ HcParser& Parser,
+    _In_ const HC_LOCATION& Location,
+    _In_ const HC_TYPE* Type,
+    _In_ const std::string& Name,
+    _In_ UINT Count)
+{
+    std::string Full = HcTypeName(Type);
+    std::string Kind = HcObjectName(Type->Object);
+    std::string Inner = Full.size() > Kind.size() ? Full.substr(Kind.size()) : std::string();
+
+    /* Raw buffers are listed as buffers of uint */
+    if (Inner.empty() && (Type->Object == HcObjectByteAddressBuffer || Type->Object == HcObjectRWByteAddressBuffer))
+        Inner = "<uint>";
+
+    Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic method", Name.c_str(), Count);
+    for (const auto& Candidate : HcMethodCandidates)
+    {
+        std::string Object = Candidate.Object;
+        std::string Shown = Object;
+        std::string Forms = Candidate.Forms;
+        size_t Equal = Object.find('=');
+        size_t Start = 0;
+
+        if (Equal != std::string::npos)
+        {
+            Shown = Object.substr(Equal + 1);
+            Object = Object.substr(0, Equal);
+        }
+        if (Object != Kind || Name != Candidate.Method)
+            continue;
+        Parser.Diag.Error(&Location, 3013, "Possible intrinsic methods are:");
+        for (;;)
+        {
+            size_t End = Forms.find(';', Start);
+            std::string Form = Forms.substr(Start, End == std::string::npos ? std::string::npos : End - Start);
+            std::string Line = Shown + Inner + "." + Name + "(";
+            size_t Next = 0;
+
+            while (!Form.empty() && Next != std::string::npos)
+            {
+                size_t Comma = Form.find(',', Next);
+
+                if (Next != 0)
+                    Line += ", ";
+                Line += HcCandidateParameter(Form.substr(Next, Comma == std::string::npos ? std::string::npos : Comma - Next));
+                Next = Comma == std::string::npos ? std::string::npos : Comma + 1;
+            }
+            Parser.Diag.Error(&Location, 3013, "    %s)", Line.c_str());
+            if (End == std::string::npos)
+                break;
+            Start = End + 1;
+        }
         return;
     }
 }
@@ -346,7 +761,7 @@ HcParser::MakeIntrinsic(
 
     if (Count < Entry->MinArgs || Count > Entry->MaxArgs)
     {
-        Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+        HcNoMatch(*this, Location, Text, Count);
         return MakeError(Location);
     }
 
@@ -448,7 +863,7 @@ HcParser::MakeIntrinsic(
                 return MakeError(Location);
             if (Common->Shape == HcShapeMatrix)
             {
-                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
             if (Entry->Sig != HcSigDot)
@@ -467,7 +882,7 @@ HcParser::MakeIntrinsic(
             if (Common == nullptr || Common->Shape == HcShapeMatrix)
             {
                 if (Common != nullptr)
-                    Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                    HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
             Common = HcFloatOf(*this, Common);
@@ -510,7 +925,7 @@ HcParser::MakeIntrinsic(
 
             if (!HcIsNumeric(Left) || !HcIsNumeric(Right))
             {
-                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
 
@@ -568,7 +983,7 @@ HcParser::MakeIntrinsic(
             Common = Args[0]->Type;
             if (!HcIsNumeric(Common))
             {
-                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
             Result = Common->Shape == HcShapeMatrix ? Program.Matrix(Common->Base, Common->Columns, Common->Rows, 0) : Common;
@@ -580,7 +995,7 @@ HcParser::MakeIntrinsic(
             Common = Args[0]->Type;
             if (Common->Shape != HcShapeMatrix || Common->Rows != Common->Columns)
             {
-                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
             Common = HcFloatOf(*this, Common);
@@ -623,12 +1038,12 @@ HcParser::MakeIntrinsic(
             Common = Args[0]->Type;
             if (Count != 1 || (HcIsNumeric(Common) && Common->Base == HcBaseDouble))
             {
-                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
             if (!HcIsNumeric(Common))
             {
-                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
             if (Common->Base == HcBaseBool || Common->Base == HcBaseHalf || Common->Base == HcBaseMin16Float)
@@ -745,7 +1160,7 @@ HcParser::MakeIntrinsic(
             if (!Destination->LValue || !HcIsNumeric(Destination->Type) || HcComponentCount(Destination->Type) != 1 ||
                 HcIsFloatBase(Destination->Type->Base))
             {
-                Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Text, Count);
+                HcNoMatch(*this, Location, Text, Count);
                 return MakeError(Location);
             }
 
@@ -931,7 +1346,7 @@ HcParser::MakeMethod(
     Expr->Args.push_back(Object);
 
     auto Fail = [&]() -> HC_EXPR* {
-        Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic method", Name.c_str(), Count);
+        HcNoMatchMethod(*this, Location, Type, Name, Count);
         return MakeError(Location);
     };
 

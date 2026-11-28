@@ -705,6 +705,11 @@ enum HC_METHOD
     HcMethodIndex,
 };
 
+/* Spelling of an object kind without its element type, like Texture2D */
+PCSTR
+HcObjectName(
+    _In_ HC_OBJECT Object);
+
 /* Texture dimension in coordinates, arrays included, for an object kind */
 UINT
 HcObjectCoordinates(

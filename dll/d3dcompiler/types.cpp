@@ -355,7 +355,7 @@ HcBaseName(
     }
 }
 
-static PCSTR
+PCSTR
 HcObjectName(
     _In_ HC_OBJECT Object)
 {
