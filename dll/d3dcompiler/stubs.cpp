@@ -38,18 +38,6 @@ D3DAssemble(
 extern "C"
 HRESULT
 WINAPI
-D3DReflectLibrary(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_ REFIID riid,
-    _Out_ LPVOID* ppReflector)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DCreateLinker(
     _Out_ ID3D11Linker** ppLinker)
 {

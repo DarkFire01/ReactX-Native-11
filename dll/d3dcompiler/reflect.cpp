@@ -169,6 +169,18 @@ HcNullBuffer::GetVariableByName(
     return &HcMissingVariable;
 }
 
+ID3D12ShaderReflectionConstantBuffer*
+HcGetMissingBuffer(VOID)
+{
+    return &HcMissingBuffer;
+}
+
+ID3D12ShaderReflectionVariable*
+HcGetMissingVariable(VOID)
+{
+    return &HcMissingVariable;
+}
+
 UINT64
 HcTypeIdentity::OriginOf(
     _In_ ID3D12ShaderReflectionType* Type)

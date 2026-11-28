@@ -8,6 +8,7 @@
 #include "precomp.hpp"
 #include "disasm.hpp"
 #include "disasmpdb.hpp"
+#include "module.hpp"
 
 /* Flags D3DDisassemble accepts; instruction cycle counts only come with a trace */
 #define HC_DISASM_ALLOWED_FLAGS 0xF7u
@@ -142,14 +143,6 @@ Exit:
     return hr;
 }
 
-/* A library function as listed by the LIBH chunk */
-struct HC_LIBRARY_FUNCTION
-{
-    const char* Name;
-    const BYTE* Blob;
-    UINT Size;
-};
-
 static BOOL
 HcHasLibraryHeader(
     _In_reads_bytes_(Size) const BYTE* Data,
@@ -182,8 +175,7 @@ HcTerminatedBefore(
     return FALSE;
 }
 
-/* Pairs the LIBH function table with the LIBF chunks, in order */
-static HRESULT
+HRESULT
 HcReadLibrary(
     _In_ const HcContainer& Library,
     _Out_ const char** Creator,

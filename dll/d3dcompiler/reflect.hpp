@@ -188,6 +188,13 @@ private:
     std::vector<std::unique_ptr<HcReflectionBuffer>> BufferStore;
 };
 
+/* The stand ins lookups that miss hand out */
+ID3D12ShaderReflectionConstantBuffer*
+HcGetMissingBuffer(VOID);
+
+ID3D12ShaderReflectionVariable*
+HcGetMissingVariable(VOID);
+
 /* Chunk readers, each fills part of the reflection from one chunk */
 HRESULT
 HcReadLegacyVersion(
