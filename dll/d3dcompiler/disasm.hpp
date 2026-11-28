@@ -20,6 +20,18 @@ enum HC_TEXT_COLOR
     HcColorLiteral,
 };
 
+struct ID3D11ShaderTrace;
+struct D3D11_TRACE_STEP;
+
+/* The trace step being listed by D3DDisassemble11Trace */
+struct HC_TRACE_CURSOR
+{
+    ID3D11ShaderTrace* Trace;
+    const D3D11_TRACE_STEP* Step;
+    UINT StepIndex;
+    UINT64 Cycle;
+};
+
 /* Growing text buffer with the column and color handling the listings need */
 class HcDisasmText
 {
@@ -42,6 +54,8 @@ public:
     BOOL HexLiterals = FALSE;
     /* Shader model 5.1 spells resource registers in upper case */
     BOOL RangeRegisters = FALSE;
+    /* Register values are appended to operands while this is set */
+    const HC_TRACE_CURSOR* Trace = nullptr;
 
 private:
     std::string Text;
@@ -52,6 +66,12 @@ VOID
 HcErrorComment(
     _Inout_ HcDisasmText* Out,
     _In_z_ const char* Message);
+
+/* Prints a 32 bit literal whose type the instruction does not pin down */
+VOID
+HcPrintLooseLiteral(
+    _Inout_ HcDisasmText* Out,
+    _In_ UINT Bits);
 
 /* Disassembler spelling of a register type, or nullptr when unknown */
 const char*
@@ -213,6 +233,23 @@ HRESULT
 HcDisassembleSm4(
     _Inout_ HcDisasmText* Out,
     _Inout_ HC_DISASM_JOB* Job);
+
+/* Prints one decoded instruction as a listing line; Number is its executable index */
+HRESULT
+HcPrintInstruction(
+    _Inout_ HcDisasmText* Out,
+    _Inout_ HC_DISASM_JOB* Job,
+    _In_ const HC_SM4_INSTRUCTION* Instruction,
+    _In_ UINT Number);
+
+/* Appends "=values" for operand Slot of the traced step; RelativeSlot picks a relative index or is MAXUINT */
+VOID
+HcPrintTraceValue(
+    _Inout_ HcDisasmText* Out,
+    _In_ const HC_SM4_OPERAND* Operand,
+    _In_ UINT Slot,
+    _In_ UINT RelativeSlot,
+    _In_ BOOL Double);
 
 HRESULT
 HcDisassembleSm2(

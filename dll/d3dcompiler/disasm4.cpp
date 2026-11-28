@@ -189,8 +189,7 @@ HcPrintNonUniform(
     Out->UnsetColor();
 }
 
-/* Prints a 32 bit literal whose type the instruction does not pin down */
-static VOID
+VOID
 HcPrintLooseLiteral(
     _Inout_ HcDisasmText* Out,
     _In_ UINT Bits)
@@ -303,7 +302,10 @@ HcPrintImmediate(
 static HRESULT
 HcPrintRelativeIndex(
     _Inout_ HcDisasmText* Out,
-    _In_ const HC_SM4_INDEX* Index)
+    _In_ const HC_SM4_OPERAND* Operand,
+    _In_ const HC_SM4_INDEX* Index,
+    _In_ UINT TraceSlot,
+    _In_ UINT RelativeSlot)
 {
     HRESULT hr;
 
@@ -326,6 +328,8 @@ HcPrintRelativeIndex(
 
     HcPrintComponent(Out, Index->RelativeComponent);
     HcPrintMinPrecision(Out, Index->RelativeMinPrecision, 0xFF);
+    if (TraceSlot != MAXUINT && Out->Trace != nullptr)
+        HcPrintTraceValue(Out, Operand, TraceSlot, RelativeSlot, FALSE);
     Out->Printf(" + %d]", (INT)(UINT)Index->Value);
     return S_OK;
 }
@@ -336,10 +340,13 @@ HcPrintOperand(
     _In_ const HC_SM4_OPERAND* Operand,
     _In_ BOOL FloatData,
     _In_ BOOL LooseData,
-    _In_ UINT ExpectedPrecision)
+    _In_ UINT ExpectedPrecision,
+    _In_ UINT TraceSlot,
+    _In_ BOOL TraceDouble)
 {
     BOOL Negate = Operand->Modifier == D3D10_SB_OPERAND_MODIFIER_NEG || Operand->Modifier == D3D10_SB_OPERAND_MODIFIER_ABSNEG;
     BOOL Absolute = Operand->Modifier == D3D10_SB_OPERAND_MODIFIER_ABS || Operand->Modifier == D3D10_SB_OPERAND_MODIFIER_ABSNEG;
+    UINT RelativeSlot = 0;
     HRESULT hr;
 
     if (Negate)
@@ -381,7 +388,7 @@ HcPrintOperand(
                 else if (Index->Representation == D3D10_SB_OPERAND_INDEX_RELATIVE ||
                          Index->Representation == D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE)
                 {
-                    hr = HcPrintRelativeIndex(Out, Index);
+                    hr = HcPrintRelativeIndex(Out, Operand, Index, TraceSlot, RelativeSlot++);
                     if (FAILED(hr))
                         return hr;
                 }
@@ -413,6 +420,12 @@ HcPrintOperand(
 
     HcPrintMinPrecision(Out, Operand->MinPrecision, ExpectedPrecision);
     HcPrintNonUniform(Out, Operand->NonUniform);
+
+    if (TraceSlot != MAXUINT && Out->Trace != nullptr && Operand->Type != D3D10_SB_OPERAND_TYPE_IMMEDIATE32 &&
+        Operand->Type != D3D10_SB_OPERAND_TYPE_IMMEDIATE64)
+    {
+        HcPrintTraceValue(Out, Operand, TraceSlot, MAXUINT, TraceDouble);
+    }
 
     if (Absolute)
         Out->Printf("|");
@@ -700,6 +713,38 @@ HcClassifyLiterals(
     }
 }
 
+/* Whether trace values of an operand are shown as doubles */
+static BOOL
+HcIsDoubleOperand(
+    _In_ UINT Opcode,
+    _In_ UINT Slot)
+{
+    switch (Opcode)
+    {
+        case D3D11_SB_OPCODE_DADD:
+        case D3D11_SB_OPCODE_DMAX:
+        case D3D11_SB_OPCODE_DMIN:
+        case D3D11_SB_OPCODE_DMUL:
+        case D3D11_SB_OPCODE_DMOV:
+        case D3D11_SB_OPCODE_DMOVC:
+        case D3D11_1_SB_OPCODE_DDIV:
+            return TRUE;
+
+        case D3D11_SB_OPCODE_FTOD:
+            return Slot == 0;
+
+        case D3D11_SB_OPCODE_DEQ:
+        case D3D11_SB_OPCODE_DGE:
+        case D3D11_SB_OPCODE_DLT:
+        case D3D11_SB_OPCODE_DNE:
+        case D3D11_SB_OPCODE_DTOF:
+            return Slot != 0;
+
+        default:
+            return FALSE;
+    }
+}
+
 /* Prints the operand list the way most instructions show it */
 static HRESULT
 HcPrintOperandList(
@@ -715,7 +760,8 @@ HcPrintOperandList(
     for (UINT Slot = 0; Slot < Instruction->OperandCount; Slot++)
     {
         UINT Expected = ((Info->PrecisionMask >> Slot) & 1) ? DestPrecision : 0xFF;
-        HRESULT hr = HcPrintOperand(Out, &Instruction->Operand[Slot], FloatData, LooseData, Expected);
+        HRESULT hr = HcPrintOperand(Out, &Instruction->Operand[Slot], FloatData, LooseData, Expected, Slot,
+                                    HcIsDoubleOperand(Instruction->Opcode, Slot));
 
         if (FAILED(hr))
             return hr;
@@ -818,7 +864,7 @@ HcPrintInstructionBody(
 
         case D3D10_SB_OPCODE_DCL_INDEX_RANGE:
             Out->Printf(" ");
-            hr = HcPrintOperand(Out, First, TRUE, FALSE, 0xFF);
+            hr = HcPrintOperand(Out, First, TRUE, FALSE, 0xFF, MAXUINT, FALSE);
             if (FAILED(hr))
                 return hr;
             Out->Printf(" %i", Instruction->Value);
@@ -854,7 +900,7 @@ HcPrintInstructionBody(
             {
                 Out->Printf(" ");
             }
-            hr = HcPrintOperand(Out, First, TRUE, FALSE, 0xFF);
+            hr = HcPrintOperand(Out, First, TRUE, FALSE, 0xFF, MAXUINT, FALSE);
             if (FAILED(hr))
                 return hr;
             if (Instruction->Opcode != D3D10_SB_OPCODE_DCL_INPUT_PS)
@@ -898,7 +944,7 @@ HcPrintInstructionBody(
 
         case D3D11_SB_OPCODE_INTERFACE_CALL:
             Out->Printf(" ");
-            hr = HcPrintOperand(Out, First, TRUE, FALSE, 0xFF);
+            hr = HcPrintOperand(Out, First, TRUE, FALSE, 0xFF, 0, FALSE);
             if (FAILED(hr))
                 return hr;
             Out->Printf("[%u]", Instruction->Value);
@@ -996,7 +1042,7 @@ HcPrintInstructionBody(
             }
             else
             {
-                hr = HcPrintOperand(Out, First, FALSE, FALSE, 0xFF);
+                hr = HcPrintOperand(Out, First, FALSE, FALSE, 0xFF, MAXUINT, FALSE);
                 if (FAILED(hr))
                     return hr;
             }
@@ -1007,7 +1053,7 @@ HcPrintInstructionBody(
         case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW:
         case D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED:
             Out->Printf(" ");
-            hr = HcPrintOperand(Out, First, FALSE, FALSE, 0xFF);
+            hr = HcPrintOperand(Out, First, FALSE, FALSE, 0xFF, MAXUINT, FALSE);
             if (FAILED(hr))
                 return hr;
             if (Instruction->Opcode == D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW)
@@ -1025,7 +1071,7 @@ HcPrintInstructionBody(
             }
             else
             {
-                hr = HcPrintOperand(Out, First, FALSE, FALSE, 0xFF);
+                hr = HcPrintOperand(Out, First, FALSE, FALSE, 0xFF, MAXUINT, FALSE);
                 if (FAILED(hr))
                     return hr;
             }
@@ -1119,7 +1165,7 @@ HcPrintCustomData(
             for (UINT Arg = 0; Arg < Message->ArgumentCount; Arg++)
             {
                 Out->Printf(", ");
-                HcPrintOperand(Out, &Message->Arguments[Arg], FALSE, TRUE, 0xFF);
+                HcPrintOperand(Out, &Message->Arguments[Arg], FALSE, TRUE, 0xFF, Arg, FALSE);
             }
             return;
         }
@@ -1405,7 +1451,7 @@ HcPrintOutputs(
     Out->UnsetColor();
 }
 
-static HRESULT
+HRESULT
 HcPrintInstruction(
     _Inout_ HcDisasmText* Out,
     _Inout_ HC_DISASM_JOB* Job,
@@ -1440,7 +1486,18 @@ HcPrintInstruction(
     }
 
     if (Out->Cycles)
-        Out->Printf("           ");
+    {
+        if (Executable && Out->Trace != nullptr)
+        {
+            Out->SetColor(HcColorCode);
+            Out->Printf("[%8I64u] ", Out->Trace->Cycle);
+            Out->UnsetColor();
+        }
+        else
+        {
+            Out->Printf("           ");
+        }
+    }
 
     if (Out->Numbering)
     {
