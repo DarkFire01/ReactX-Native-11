@@ -3458,7 +3458,8 @@ HcCodegen::EmitOp(
                                ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_W, Inst.Offsets[2]));
         }
 
-        if (Sm5 && Resource != nullptr && !Resource->Shared)
+        /* Shader model 5.1 names the range in the operand and leaves these tokens out */
+        if (Sm5 && !Sm51 && Resource != nullptr && !Resource->Shared)
         {
             static const UINT Dimensions[] = {
                 D3D10_SB_RESOURCE_DIMENSION_UNKNOWN,       D3D10_SB_RESOURCE_DIMENSION_BUFFER,
