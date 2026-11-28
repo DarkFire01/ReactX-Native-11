@@ -39,6 +39,18 @@ struct HC_L9_REG
     BOOL Absolute = FALSE;
 };
 
+/* What a temp lane holds after a comparison was turned into arithmetic */
+enum HC_L9_CONDITION
+{
+    /* Pixel shaders keep a difference that is true when >= 0, < 0, == 0 or != 0 */
+    HcL9AtLeastZero,
+    HcL9BelowZero,
+    HcL9IsZero,
+    HcL9NotZero,
+    /* Vertex shaders keep 1.0 for true and 0.0 for false */
+    HcL9OneOrZero,
+};
+
 class HcLegacyTranslator
 {
 public:
@@ -57,15 +69,26 @@ public:
 private:
     BOOL Scan(VOID);
     VOID MapRegisters(VOID);
-    BOOL Translate(_In_ const HC_SM4_INSTRUCTION& Inst, _In_ UINT Position);
+    VOID ComputeLiveness(VOID);
+    BOOL Translate(_In_ const HC_SM4_INSTRUCTION& Inst);
+    BOOL Compare(_In_ const HC_SM4_INSTRUCTION& Inst, _In_ HC_L9_CONDITION Kind, _In_ BOOL Swap);
+    BOOL Select(_In_ const HC_SM4_INSTRUCTION& Inst);
+    BOOL Condition(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _Out_ HC_L9_CONDITION* Kind);
     BOOL Source(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _In_ BOOL Replicate, _Out_ HC_L9_REG* Reg);
     BOOL Dest(_In_ const HC_SM4_OPERAND& Operand, _Out_ HC_L9_REG* Reg, _Out_ UINT* Mask);
     UINT Literal(_In_reads_(4) const UINT* Bits, _In_ UINT Mask, _Out_writes_(4) UCHAR* Swizzle);
-    UINT Scratch(VOID) { return ScratchNext++; }
+    HC_L9_REG Scalar(_In_ UINT Bits);
+    UINT Scratch(VOID);
     VOID Emit(_In_ UINT Opcode, _In_ const HC_L9_REG& Dst, _In_ UINT Mask, _In_ BOOL Saturate,
               _In_reads_(Count) const HC_L9_REG* Sources, _In_ UINT Count);
-    VOID LimitConstants(_Inout_updates_(Count) HC_L9_REG* Sources, _In_ UINT Count, _In_ const HC_L9_REG& Dst,
-                        _In_ UINT Mask);
+    VOID EmitLegal(_In_ UINT Opcode, _In_ const HC_L9_REG& Dst, _In_ UINT Mask, _In_ BOOL Saturate,
+                   _Inout_updates_(Count) HC_L9_REG* Sources, _In_reads_(Count) const UINT* ReadMasks, _In_ UINT Count);
+    VOID EmitSaturated(_In_ UINT Opcode, _In_ const HC_L9_REG& Dst, _In_ UINT Mask, _In_ BOOL Saturate,
+                       _Inout_updates_(Count) HC_L9_REG* Sources, _In_reads_(Count) const UINT* ReadMasks,
+                       _In_ UINT Count);
+    VOID LimitPorts(_Inout_updates_(Count) HC_L9_REG* Sources, _In_ UINT Count, _In_ UINT File, _In_ const HC_L9_REG& Dst,
+                    _In_ UINT Mask);
+    VOID NoteWrite(_In_ const HC_SM4_OPERAND& Operand);
     BOOL Unsupported(_In_z_ PCSTR What);
 
     static UINT DestToken(_In_ const HC_L9_REG& Reg, _In_ UINT Mask, _In_ BOOL Saturate);
@@ -77,6 +100,8 @@ private:
     UINT RuntimeSlot;
     HcDiagnostics& Diag;
     BOOL Pixel = FALSE;
+    /* ps_2_x and vs_2_x read any swizzle; ps_2_0 only replicates or the identity */
+    BOOL AnySwizzle = FALSE;
 
     std::vector<HC_SM4_INSTRUCTION> Program;
     /* Constant buffer slot to its first and last register read */
@@ -85,6 +110,8 @@ private:
     UINT RuntimeTarget = HC_NONE;
     UINT DefBase = 0;
     std::vector<std::array<UINT, 4>> DefValues;
+    /* Lanes of each def register some instruction reads */
+    std::vector<UINT> DefReferenced;
     /* Texture and sampler pairs in order of first use */
     std::vector<std::pair<UINT, UINT>> Samplers;
     std::map<UINT, UINT> SamplerDimension;
@@ -95,7 +122,13 @@ private:
     std::map<UINT, UINT> OutputTemp;
     std::map<UINT, UINT> OutputMask;
     std::set<UINT> InputsRead;
-    UINT ScratchNext = 0;
+    /* Live temp lanes before and after every instruction, four bits per temp */
+    UINT TempLimit = 0;
+    std::vector<std::vector<UCHAR>> LiveIn;
+    std::vector<std::vector<UCHAR>> LiveOut;
+    UINT Current = 0;
+    std::set<UINT> Busy;
+    std::map<std::pair<UINT, UINT>, HC_L9_CONDITION> Conditions;
     std::vector<UINT> Body;
 };
 
@@ -158,32 +191,51 @@ HcLegacyTranslator::Literal(
     for (UINT Lane = 0; Lane < 4; Lane++)
         Swizzle[Lane] = (UCHAR)Lane;
 
-    for (UINT Def = 0; Def < DefValues.size(); Def++)
+    /* An existing register that has the values, or room for the missing ones in lanes nobody reads */
+    for (UINT Pass = 0; Pass < 2; Pass++)
     {
-        UCHAR Found[4] = { 0, 1, 2, 3 };
-        BOOL All = TRUE;
-
-        for (UINT Lane = 0; Lane < 4 && All; Lane++)
+        for (UINT Def = 0; Def < DefValues.size(); Def++)
         {
-            BOOL Here = FALSE;
+            std::array<UINT, 4> Values = DefValues[Def];
+            UINT Referenced = DefReferenced[Def];
+            UCHAR Found[4] = { 0, 1, 2, 3 };
+            BOOL All = TRUE;
 
-            if (!(Mask & (1u << Lane)))
-                continue;
-            for (UINT Slot = 0; Slot < 4 && !Here; Slot++)
+            for (UINT Lane = 0; Lane < 4 && All; Lane++)
             {
-                if (DefValues[Def][Slot] == Bits[Lane])
-                {
-                    Found[Lane] = (UCHAR)Slot;
-                    Here = TRUE;
-                }
-            }
-            All = Here;
-        }
+                BOOL Here = FALSE;
 
-        if (All)
-        {
-            memcpy(Swizzle, Found, sizeof(Found));
-            return DefBase + Def;
+                if (!(Mask & (1u << Lane)))
+                    continue;
+                for (UINT Slot = 0; Slot < 4 && !Here; Slot++)
+                {
+                    if (Values[Slot] == Bits[Lane] && ((Referenced & (1u << Slot)) || Pass == 1))
+                    {
+                        Found[Lane] = (UCHAR)Slot;
+                        Here = TRUE;
+                    }
+                }
+                for (UINT Slot = 0; Slot < 4 && !Here && Pass == 1; Slot++)
+                {
+                    if (!(Referenced & (1u << Slot)))
+                    {
+                        Values[Slot] = Bits[Lane];
+                        Found[Lane] = (UCHAR)Slot;
+                        Here = TRUE;
+                    }
+                }
+                if (Here)
+                    Referenced |= 1u << Found[Lane];
+                All = Here;
+            }
+
+            if (All)
+            {
+                DefValues[Def] = Values;
+                DefReferenced[Def] = Referenced;
+                memcpy(Swizzle, Found, sizeof(Found));
+                return DefBase + Def;
+            }
         }
     }
 
@@ -214,6 +266,7 @@ HcLegacyTranslator::Literal(
     }
 
     DefValues.push_back(Values);
+    DefReferenced.push_back((1u << Used) - 1);
     return DefBase + (UINT)DefValues.size() - 1;
 }
 
@@ -338,26 +391,56 @@ HcLegacyTranslator::Dest(
     }
 }
 
-/* Vertex shaders read one constant register per instruction; others move to the destination first */
+/* A literal read with every lane replicated */
+HC_L9_REG
+HcLegacyTranslator::Scalar(
+    _In_ UINT Bits)
+{
+    HC_L9_REG Reg;
+    UINT Lanes[4] = { Bits, Bits, Bits, Bits };
+    UCHAR Swizzle[4];
+
+    Reg.File = HC_L9_CONST;
+    Reg.Index = Literal(Lanes, 0x1, Swizzle);
+    for (UINT Lane = 0; Lane < 4; Lane++)
+        Reg.Swizzle[Lane] = Swizzle[0];
+    return Reg;
+}
+
+/* The lowest temp that holds nothing live around the current instruction */
+UINT
+HcLegacyTranslator::Scratch(VOID)
+{
+    for (UINT Temp = 0;; Temp++)
+    {
+        BOOL Live = Temp < TempLimit && (LiveIn[Current][Temp] != 0 || LiveOut[Current][Temp] != 0);
+
+        if (!Live && !Busy.count(Temp))
+        {
+            Busy.insert(Temp);
+            return Temp;
+        }
+    }
+}
+
+/* Moves all but the last source of one register file into temps; both models read one c# and ps one t# */
 VOID
-HcLegacyTranslator::LimitConstants(
+HcLegacyTranslator::LimitPorts(
     _Inout_updates_(Count) HC_L9_REG* Sources,
     _In_ UINT Count,
+    _In_ UINT File,
     _In_ const HC_L9_REG& Dst,
     _In_ UINT Mask)
 {
     UINT Keep = HC_NONE;
 
-    if (Pixel)
-        return;
-
     for (UINT Index = Count; Index-- > 0;)
     {
         HC_L9_REG Moved;
-        UINT Temp;
-        BOOL DestFree = Dst.File == HC_L9_TEMP;
+        HC_L9_REG Into;
+        BOOL DestFree = Dst.File == HC_L9_TEMP && !Busy.count(Dst.Index);
 
-        if (Sources[Index].File != HC_L9_CONST)
+        if (Sources[Index].File != File)
             continue;
         if (Keep == HC_NONE || Keep == Sources[Index].Index)
         {
@@ -372,43 +455,390 @@ HcLegacyTranslator::LimitConstants(
                 DestFree = FALSE;
         }
 
-        Temp = DestFree ? Dst.Index : Scratch();
         Moved = Sources[Index];
         Moved.Negate = FALSE;
         Moved.Absolute = FALSE;
+        if (DestFree)
         {
-            HC_L9_REG Into;
-
-            Into.Index = Temp;
-            Emit(D3DSIO_MOV, Into, DestFree ? Mask : 0xF, FALSE, &Moved, 1);
-        }
-        Sources[Index].File = HC_L9_TEMP;
-        Sources[Index].Index = Temp;
-        if (!DestFree)
-        {
+            Into.Index = Dst.Index;
+            Busy.insert(Dst.Index);
+            Emit(D3DSIO_MOV, Into, Mask, FALSE, &Moved, 1);
             for (UINT Lane = 0; Lane < 4; Lane++)
                 Sources[Index].Swizzle[Lane] = (UCHAR)Lane;
         }
+        else
+        {
+            Into.Index = Scratch();
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Moved.Swizzle[Lane] = (UCHAR)Lane;
+            Emit(D3DSIO_MOV, Into, 0xF, FALSE, &Moved, 1);
+        }
+        Sources[Index].File = HC_L9_TEMP;
+        Sources[Index].Index = Into.Index;
     }
+}
+
+VOID
+HcLegacyTranslator::EmitLegal(
+    _In_ UINT Opcode,
+    _In_ const HC_L9_REG& Dst,
+    _In_ UINT Mask,
+    _In_ BOOL Saturate,
+    _Inout_updates_(Count) HC_L9_REG* Sources,
+    _In_reads_(Count) const UINT* ReadMasks,
+    _In_ UINT Count)
+{
+    for (UINT Index = 0; Index < Count; Index++)
+    {
+        HC_L9_REG& Reg = Sources[Index];
+        BOOL Identity = TRUE;
+        BOOL Same = TRUE;
+        UINT First = HC_NONE;
+
+        /* Only the lanes the instruction reads matter */
+        for (UINT Lane = 0; Lane < 4; Lane++)
+        {
+            if (!(ReadMasks[Index] & (1u << Lane)))
+                continue;
+            if (Reg.Swizzle[Lane] != Lane)
+                Identity = FALSE;
+            if (First == HC_NONE)
+                First = Reg.Swizzle[Lane];
+            else if (Reg.Swizzle[Lane] != First)
+                Same = FALSE;
+        }
+        if (!AnySwizzle && Same && First != HC_NONE)
+        {
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Reg.Swizzle[Lane] = (UCHAR)First;
+        }
+        else if (!AnySwizzle && Identity)
+        {
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Reg.Swizzle[Lane] = (UCHAR)Lane;
+        }
+
+        /* ps_2_0 gathers other swizzles lane by lane with replicating moves */
+        if (!AnySwizzle && !Identity && !Same && Reg.File != HC_L9_SAMPLER)
+        {
+            HC_L9_REG Into;
+            HC_L9_REG Lane1 = Reg;
+
+            Into.Index = Scratch();
+            Lane1.Negate = FALSE;
+            Lane1.Absolute = FALSE;
+            for (UINT Lane = 0; Lane < 4; Lane++)
+            {
+                if (!(ReadMasks[Index] & (1u << Lane)))
+                    continue;
+                for (UINT Copy = 0; Copy < 4; Copy++)
+                    Lane1.Swizzle[Copy] = Reg.Swizzle[Lane];
+                Emit(D3DSIO_MOV, Into, 1u << Lane, FALSE, &Lane1, 1);
+            }
+            Reg.File = HC_L9_TEMP;
+            Reg.Index = Into.Index;
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Reg.Swizzle[Lane] = (UCHAR)Lane;
+        }
+
+        /* Absolute values come from the abs instruction */
+        if (Reg.Absolute)
+        {
+            HC_L9_REG Into;
+            HC_L9_REG Plain = Reg;
+
+            Into.Index = Scratch();
+            Plain.Negate = FALSE;
+            Plain.Absolute = FALSE;
+            Emit(D3DSIO_ABS, Into, 0xF, FALSE, &Plain, 1);
+            Reg.File = HC_L9_TEMP;
+            Reg.Index = Into.Index;
+            Reg.Absolute = FALSE;
+        }
+    }
+
+    if (Pixel)
+        LimitPorts(Sources, Count, HC_L9_TEXTURE, Dst, Mask);
+    LimitPorts(Sources, Count, HC_L9_CONST, Dst, Mask);
+    Emit(Opcode, Dst, Mask, Saturate, Sources, Count);
+}
+
+/* Vertex shaders have no saturate modifier and clamp with max and min instead */
+VOID
+HcLegacyTranslator::EmitSaturated(
+    _In_ UINT Opcode,
+    _In_ const HC_L9_REG& Dst,
+    _In_ UINT Mask,
+    _In_ BOOL Saturate,
+    _Inout_updates_(Count) HC_L9_REG* Sources,
+    _In_reads_(Count) const UINT* ReadMasks,
+    _In_ UINT Count)
+{
+    HC_L9_REG Into;
+    HC_L9_REG Clamp[2];
+    UINT Masks[2] = { Mask, Mask };
+
+    if (Pixel || !Saturate)
+    {
+        EmitLegal(Opcode, Dst, Mask, Saturate, Sources, ReadMasks, Count);
+        return;
+    }
+
+    Into.Index = Dst.File == HC_L9_TEMP ? Dst.Index : Scratch();
+    EmitLegal(Opcode, Into, Mask, FALSE, Sources, ReadMasks, Count);
+    Clamp[0] = Into;
+    Clamp[1] = Scalar(0);
+    EmitLegal(D3DSIO_MAX, Into, Mask, FALSE, Clamp, Masks, 2);
+    Clamp[0] = Into;
+    Clamp[1] = Scalar(HC_L9_FLOAT_ONE);
+    EmitLegal(D3DSIO_MIN, Dst, Mask, FALSE, Clamp, Masks, 2);
+}
+
+/* Lanes a non comparison writes stop holding a comparison */
+VOID
+HcLegacyTranslator::NoteWrite(
+    _In_ const HC_SM4_OPERAND& Operand)
+{
+    if (Operand.Type != D3D10_SB_OPERAND_TYPE_TEMP)
+        return;
+    for (UINT Lane = 0; Lane < 4; Lane++)
+    {
+        if (Operand.Mask & (1u << Lane))
+            Conditions.erase(std::make_pair((UINT)Operand.Index[0].Value, Lane));
+    }
+}
+
+/* The comparison every read lane of a condition operand holds, when they all hold the same kind */
+BOOL
+HcLegacyTranslator::Condition(
+    _In_ const HC_SM4_OPERAND& Operand,
+    _In_ UINT Mask,
+    _Out_ HC_L9_CONDITION* Kind)
+{
+    BOOL First = TRUE;
+
+    *Kind = HcL9AtLeastZero;
+    if (Operand.Type != D3D10_SB_OPERAND_TYPE_TEMP || Operand.Modifier != D3D10_SB_OPERAND_MODIFIER_NONE)
+        return FALSE;
+
+    for (UINT Lane = 0; Lane < 4; Lane++)
+    {
+        if (!(Mask & (1u << Lane)))
+            continue;
+
+        auto Found = Conditions.find(std::make_pair((UINT)Operand.Index[0].Value, (UINT)Operand.Swizzle[Lane]));
+        if (Found == Conditions.end() || (!First && Found->second != *Kind))
+            return FALSE;
+        *Kind = Found->second;
+        First = FALSE;
+    }
+
+    return !First;
+}
+
+/* a < b and the other comparisons keep a - b, or 1.0 and 0.0 in vertex shaders */
+BOOL
+HcLegacyTranslator::Compare(
+    _In_ const HC_SM4_INSTRUCTION& Inst,
+    _In_ HC_L9_CONDITION Kind,
+    _In_ BOOL Swap)
+{
+    HC_SM4_OPERAND Left = Inst.Operand[Swap ? 2 : 1];
+    HC_SM4_OPERAND Right = Inst.Operand[Swap ? 1 : 2];
+    HC_L9_REG Dst;
+    HC_L9_REG Sources[2];
+    UINT Mask;
+    UINT Masks[2];
+
+    if (!Dest(Inst.Operand[0], &Dst, &Mask) || Inst.Operand[0].Type != D3D10_SB_OPERAND_TYPE_TEMP)
+        return Unsupported("this comparison");
+    Masks[0] = Masks[1] = Mask;
+
+    if (Pixel)
+    {
+        /* A literal on the right is negated where it is defined */
+        if (Right.Type == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+        {
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Right.Immediate[Lane] ^= 0x80000000u;
+        }
+        else if (Right.Modifier == D3D10_SB_OPERAND_MODIFIER_NEG)
+            Right.Modifier = D3D10_SB_OPERAND_MODIFIER_NONE;
+        else if (Right.Modifier == D3D10_SB_OPERAND_MODIFIER_NONE)
+            Right.Modifier = D3D10_SB_OPERAND_MODIFIER_NEG;
+        else if (Right.Modifier == D3D10_SB_OPERAND_MODIFIER_ABS)
+            Right.Modifier = D3D10_SB_OPERAND_MODIFIER_ABSNEG;
+        else
+            Right.Modifier = D3D10_SB_OPERAND_MODIFIER_ABS;
+
+        if (!Source(Right, Mask, FALSE, &Sources[0]) || !Source(Left, Mask, FALSE, &Sources[1]))
+            return FALSE;
+        if (Right.Type == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+            std::swap(Sources[0], Sources[1]);
+        EmitLegal(D3DSIO_ADD, Dst, Mask, FALSE, Sources, Masks, 2);
+    }
+    else
+    {
+        if (Kind != HcL9AtLeastZero && Kind != HcL9BelowZero)
+            return Unsupported("this comparison in a vertex shader");
+        if (!Source(Left, Mask, FALSE, &Sources[0]) || !Source(Right, Mask, FALSE, &Sources[1]))
+            return FALSE;
+        EmitLegal(Kind == HcL9BelowZero ? D3DSIO_SLT : D3DSIO_SGE, Dst, Mask, FALSE, Sources, Masks, 2);
+        Kind = HcL9OneOrZero;
+    }
+
+    for (UINT Lane = 0; Lane < 4; Lane++)
+    {
+        if (Mask & (1u << Lane))
+            Conditions[std::make_pair((UINT)Inst.Operand[0].Index[0].Value, Lane)] = Kind;
+    }
+    return TRUE;
+}
+
+/* movc and the and that turns a comparison into a float become cmp, or a blend in vertex shaders */
+BOOL
+HcLegacyTranslator::Select(
+    _In_ const HC_SM4_INSTRUCTION& Inst)
+{
+    HC_L9_CONDITION Kind;
+    HC_L9_REG Dst;
+    HC_L9_REG Test;
+    HC_L9_REG Choice[2];
+    HC_L9_REG Sources[3];
+    UINT Masks[3];
+    UINT Mask;
+
+    if (!Dest(Inst.Operand[0], &Dst, &Mask))
+        return FALSE;
+    Masks[0] = Masks[1] = Masks[2] = Mask;
+
+    if (!Condition(Inst.Operand[1], Mask, &Kind))
+        return Unsupported("this select");
+
+    {
+        HC_SM4_OPERAND Plain = Inst.Operand[1];
+
+        if (!Source(Plain, Mask, FALSE, &Test))
+            return FALSE;
+    }
+
+    if (Inst.Opcode == D3D10_SB_OPCODE_AND)
+    {
+        const HC_SM4_OPERAND& Value = Inst.Operand[2];
+
+        if (Value.Type != D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+            return Unsupported("this and");
+        if (!Source(Value, Mask, FALSE, &Choice[0]))
+            return FALSE;
+        Choice[1] = Scalar(0);
+    }
+    else if (!Source(Inst.Operand[2], Mask, FALSE, &Choice[0]) || !Source(Inst.Operand[3], Mask, FALSE, &Choice[1]))
+    {
+        return FALSE;
+    }
+
+    if (Kind == HcL9OneOrZero)
+    {
+        HC_L9_REG Delta;
+        HC_L9_REG Into;
+
+        /* b + c * (a - b) */
+        Into.Index = Scratch();
+        Sources[0] = Choice[0];
+        Sources[1] = Choice[1];
+        Sources[1].Negate = !Sources[1].Negate;
+        EmitLegal(D3DSIO_ADD, Into, Mask, FALSE, Sources, Masks, 2);
+        Delta = Into;
+        Sources[0] = Test;
+        Sources[1] = Delta;
+        Sources[2] = Choice[1];
+        EmitSaturated(D3DSIO_MAD, Dst, Mask, Inst.Saturate, Sources, Masks, 3);
+        return TRUE;
+    }
+
+    if (Kind == HcL9IsZero || Kind == HcL9NotZero)
+    {
+        HC_L9_REG Into;
+        HC_L9_REG Plain = Test;
+        UINT Full = 0xF;
+
+        Into.Index = Scratch();
+        EmitLegal(D3DSIO_ABS, Into, Mask, FALSE, &Plain, &Full, 1);
+        Test = Into;
+        Test.Negate = TRUE;
+    }
+
+    Sources[0] = Test;
+    if (Kind == HcL9AtLeastZero || Kind == HcL9IsZero)
+    {
+        Sources[1] = Choice[0];
+        Sources[2] = Choice[1];
+    }
+    else
+    {
+        Sources[1] = Choice[1];
+        Sources[2] = Choice[0];
+    }
+    EmitLegal(D3DSIO_CMP, Dst, Mask, Inst.Saturate, Sources, Masks, 3);
+    return TRUE;
 }
 
 BOOL
 HcLegacyTranslator::Translate(
-    _In_ const HC_SM4_INSTRUCTION& Inst,
-    _In_ UINT Position)
+    _In_ const HC_SM4_INSTRUCTION& Inst)
 {
     HC_L9_REG Dst;
     HC_L9_REG Sources[3];
+    UINT Masks[3];
     UINT Mask = 0;
     UINT Opcode;
     UINT Count;
 
-    (VOID)Position;
+    Busy.clear();
+
+    /* A comparison result may only feed a select */
+    if (Inst.Opcode != D3D10_SB_OPCODE_MOVC && Inst.Opcode != D3D10_SB_OPCODE_AND)
+    {
+        for (UINT Index = 1; Index < Inst.OperandCount; Index++)
+        {
+            const HC_SM4_OPERAND& Operand = Inst.Operand[Index];
+
+            for (UINT Lane = 0; Lane < 4 && Operand.Type == D3D10_SB_OPERAND_TYPE_TEMP; Lane++)
+            {
+                if (Conditions.count(std::make_pair((UINT)Operand.Index[0].Value, (UINT)Operand.Swizzle[Lane])))
+                    return Unsupported("using a comparison result this way");
+            }
+        }
+    }
 
     switch (Inst.Opcode)
     {
         case D3D10_SB_OPCODE_RET:
             return TRUE;
+        case D3D10_SB_OPCODE_LT:
+            return Compare(Inst, HcL9BelowZero, FALSE);
+        case D3D10_SB_OPCODE_GE:
+            return Compare(Inst, HcL9AtLeastZero, FALSE);
+        case D3D10_SB_OPCODE_EQ:
+            return Compare(Inst, HcL9IsZero, FALSE);
+        case D3D10_SB_OPCODE_NE:
+            return Compare(Inst, HcL9NotZero, FALSE);
+        case D3D10_SB_OPCODE_MOVC:
+        case D3D10_SB_OPCODE_AND:
+        {
+            BOOL Ok = Select(Inst);
+
+            NoteWrite(Inst.Operand[0]);
+            return Ok;
+        }
+        default:
+            break;
+    }
+
+    NoteWrite(Inst.Operand[0]);
+
+    switch (Inst.Opcode)
+    {
         case D3D10_SB_OPCODE_MOV:
             Opcode = D3DSIO_MOV;
             Count = 1;
@@ -437,6 +867,10 @@ HcLegacyTranslator::Translate(
             Opcode = D3DSIO_FRC;
             Count = 1;
             break;
+        case D3D10_SB_OPCODE_DP2:
+            Opcode = D3DSIO_DP2ADD;
+            Count = 2;
+            break;
         case D3D10_SB_OPCODE_DP3:
             Opcode = D3DSIO_DP3;
             Count = 2;
@@ -457,11 +891,17 @@ HcLegacyTranslator::Translate(
             Opcode = D3DSIO_LOG;
             Count = 1;
             break;
+        case D3D10_SB_OPCODE_SQRT:
+        case D3D10_SB_OPCODE_DIV:
+        case D3D10_SB_OPCODE_ROUND_NI:
+            Opcode = D3DSIO_NOP;
+            Count = Inst.Opcode == D3D10_SB_OPCODE_DIV ? 2 : 1;
+            break;
         case D3D10_SB_OPCODE_SAMPLE:
         {
             UINT Texture = (UINT)Inst.Operand[2].Index[0].Value;
             UINT Sampler = (UINT)Inst.Operand[3].Index[0].Value;
-            UINT Target2 = HC_NONE;
+            UINT Unit = HC_NONE;
             HC_L9_REG Read[2];
 
             if (!Pixel)
@@ -469,21 +909,28 @@ HcLegacyTranslator::Translate(
             for (UINT Index = 0; Index < Samplers.size(); Index++)
             {
                 if (Samplers[Index].first == Texture && Samplers[Index].second == Sampler)
-                    Target2 = Index;
+                    Unit = Index;
             }
-            if (Target2 == HC_NONE)
+            if (Unit == HC_NONE || !Dest(Inst.Operand[0], &Dst, &Mask) || !Source(Inst.Operand[1], 0x3, FALSE, &Read[0]))
                 return FALSE;
-            if (!Dest(Inst.Operand[0], &Dst, &Mask) || !Source(Inst.Operand[1], 0x3, FALSE, &Read[0]))
-                return FALSE;
-            if (Mask != 0xF || Read[0].File == HC_L9_CONST || Read[0].Negate || Read[0].Absolute ||
-                Read[0].Swizzle[0] != 0 || Read[0].Swizzle[1] != 1)
-            {
+            if (Mask != 0xF)
                 return Unsupported("this sample form");
+
+            /* Coordinates come from a register read without a swizzle */
+            if (Read[0].Swizzle[0] != 0 || Read[0].Swizzle[1] != 1 || Read[0].File == HC_L9_CONST || Read[0].Negate ||
+                Read[0].Absolute)
+            {
+                HC_L9_REG Into;
+                UINT Two = 0x3;
+
+                Into.Index = Scratch();
+                EmitLegal(D3DSIO_MOV, Into, 0x3, FALSE, &Read[0], &Two, 1);
+                Read[0] = Into;
             }
             for (UINT Lane = 0; Lane < 4; Lane++)
                 Read[0].Swizzle[Lane] = (UCHAR)Lane;
             Read[1].File = HC_L9_SAMPLER;
-            Read[1].Index = Target2;
+            Read[1].Index = Unit;
             Emit(D3DSIO_TEX, Dst, Mask, FALSE, Read, 2);
             return TRUE;
         }
@@ -496,50 +943,175 @@ HcLegacyTranslator::Translate(
 
     for (UINT Index = 0; Index < Count; Index++)
     {
-        UINT ReadMask = Mask;
-
-        if (Opcode == D3DSIO_DP3)
-            ReadMask = 0x7;
+        Masks[Index] = Mask;
+        if (Inst.Opcode == D3D10_SB_OPCODE_DP2)
+            Masks[Index] = 0x3;
+        else if (Opcode == D3DSIO_DP3)
+            Masks[Index] = 0x7;
         else if (Opcode == D3DSIO_DP4)
-            ReadMask = 0xF;
+            Masks[Index] = 0xF;
 
-        if (!Source(Inst.Operand[1 + Index], ReadMask, FALSE, &Sources[Index]))
+        if (!Source(Inst.Operand[1 + Index], Masks[Index], FALSE, &Sources[Index]))
             return FALSE;
         if (Opcode == D3DSIO_DP3)
             Sources[Index].Swizzle[3] = 3;
     }
 
-    if (Inst.Saturate && !Pixel)
-        return Unsupported("saturate in a vertex shader");
+    /* dp2 is dp2add with zero in pixel shaders and a mul and mad in vertex shaders */
+    if (Inst.Opcode == D3D10_SB_OPCODE_DP2)
+    {
+        HC_L9_REG Parts[3];
+        UINT PartMasks[3] = { 0xF, 0xF, 0xF };
+
+        if (Pixel)
+        {
+            Parts[0] = Sources[0];
+            Parts[1] = Sources[1];
+            Parts[2] = Scalar(0);
+            EmitSaturated(D3DSIO_DP2ADD, Dst, Mask, Inst.Saturate, Parts, PartMasks, 3);
+            return TRUE;
+        }
+
+        HC_L9_REG Work;
+        Work.Index = Scratch();
+        for (UINT Lane = 0; Lane < 2; Lane++)
+        {
+            Parts[0] = Sources[0];
+            Parts[1] = Sources[1];
+            for (UINT Copy = 0; Copy < 4; Copy++)
+            {
+                Parts[0].Swizzle[Copy] = Sources[0].Swizzle[Lane];
+                Parts[1].Swizzle[Copy] = Sources[1].Swizzle[Lane];
+            }
+            if (Lane == 0)
+            {
+                EmitLegal(D3DSIO_MUL, Work, 0x1, FALSE, Parts, PartMasks, 2);
+            }
+            else
+            {
+                Parts[2] = Work;
+                for (UINT Copy = 0; Copy < 4; Copy++)
+                    Parts[2].Swizzle[Copy] = 0;
+                EmitSaturated(D3DSIO_MAD, Dst, Mask, Inst.Saturate, Parts, PartMasks, 3);
+            }
+        }
+        return TRUE;
+    }
 
     /* Scalar operations take one replicated component per instruction */
-    if (Opcode == D3DSIO_RSQ || Opcode == D3DSIO_EXP || Opcode == D3DSIO_LOG)
+    if (Opcode == D3DSIO_RSQ || Opcode == D3DSIO_EXP || Opcode == D3DSIO_LOG || Opcode == D3DSIO_NOP)
     {
         UINT Done = 0;
+        HC_L9_REG Work;
 
+        if (Inst.Opcode == D3D10_SB_OPCODE_DIV || Inst.Opcode == D3D10_SB_OPCODE_SQRT ||
+            Inst.Opcode == D3D10_SB_OPCODE_ROUND_NI)
+        {
+            Work.Index = Scratch();
+        }
+
+        if (Inst.Opcode == D3D10_SB_OPCODE_ROUND_NI)
+        {
+            HC_L9_REG Parts[2] = { Sources[0], Work };
+
+            /* floor(x) = x - frac(x) */
+            EmitLegal(D3DSIO_FRC, Work, Mask, FALSE, &Sources[0], Masks, 1);
+            Parts[1].Negate = TRUE;
+            EmitSaturated(D3DSIO_ADD, Dst, Mask, Inst.Saturate, Parts, Masks, 2);
+            return TRUE;
+        }
+
+        HC_L9_REG& Split = Inst.Opcode == D3D10_SB_OPCODE_DIV ? Sources[1] : Sources[0];
         for (UINT Lane = 0; Lane < 4; Lane++)
         {
             UINT Group = 0;
-            HC_L9_REG One = Sources[0];
+            HC_L9_REG One = Split;
+            UINT Full = 0xF;
 
             if (!(Mask & (1u << Lane)) || (Done & (1u << Lane)))
                 continue;
             for (UINT Other = Lane; Other < 4; Other++)
             {
-                if ((Mask & (1u << Other)) && Sources[0].Swizzle[Other] == Sources[0].Swizzle[Lane])
+                if ((Mask & (1u << Other)) && Split.Swizzle[Other] == Split.Swizzle[Lane])
                     Group |= 1u << Other;
             }
             for (UINT Copy = 0; Copy < 4; Copy++)
-                One.Swizzle[Copy] = Sources[0].Swizzle[Lane];
-            Emit(Opcode, Dst, Group, Inst.Saturate, &One, 1);
+                One.Swizzle[Copy] = Split.Swizzle[Lane];
             Done |= Group;
+
+            if (Inst.Opcode == D3D10_SB_OPCODE_DIV)
+            {
+                EmitLegal(D3DSIO_RCP, Work, Group, FALSE, &One, &Full, 1);
+            }
+            else if (Inst.Opcode == D3D10_SB_OPCODE_SQRT)
+            {
+                HC_L9_REG Root = Work;
+
+                /* sqrt(x) = 1 / rsq(x) */
+                EmitLegal(D3DSIO_RSQ, Work, 1u << Lane, FALSE, &One, &Full, 1);
+                for (UINT Copy = 0; Copy < 4; Copy++)
+                    Root.Swizzle[Copy] = (UCHAR)Lane;
+                EmitSaturated(D3DSIO_RCP, Dst, Group, Inst.Saturate, &Root, &Full, 1);
+            }
+            else
+            {
+                EmitSaturated(Opcode, Dst, Group, Inst.Saturate, &One, &Full, 1);
+            }
+        }
+
+        if (Inst.Opcode == D3D10_SB_OPCODE_DIV)
+        {
+            HC_L9_REG Parts[2] = { Sources[0], Work };
+
+            EmitSaturated(D3DSIO_MUL, Dst, Mask, Inst.Saturate, Parts, Masks, 2);
         }
         return TRUE;
     }
 
-    LimitConstants(Sources, Count, Dst, Mask);
-    Emit(Opcode, Dst, Mask, Inst.Saturate, Sources, Count);
+    EmitSaturated(Opcode, Dst, Mask, Inst.Saturate, Sources, Masks, Count);
     return TRUE;
+}
+
+/* Temp lanes that stay live across each instruction, from a backward scan */
+VOID
+HcLegacyTranslator::ComputeLiveness(VOID)
+{
+    UINT Count = (UINT)Program.size();
+    std::vector<UCHAR> Live;
+
+    TempLimit = Code.TempCount;
+    for (const HC_SM4_INSTRUCTION& Inst : Program)
+    {
+        for (UINT Index = 0; Index < Inst.OperandCount; Index++)
+        {
+            if (Inst.Operand[Index].Type == D3D10_SB_OPERAND_TYPE_TEMP)
+                TempLimit = std::max(TempLimit, (UINT)Inst.Operand[Index].Index[0].Value + 1);
+        }
+    }
+    TempLimit += 4;
+
+    LiveIn.assign(Count + 1, std::vector<UCHAR>(TempLimit, 0));
+    LiveOut.assign(Count + 1, std::vector<UCHAR>(TempLimit, 0));
+    Live.assign(TempLimit, 0);
+
+    for (UINT Position = Count; Position-- > 0;)
+    {
+        const HC_SM4_INSTRUCTION& Inst = Program[Position];
+
+        LiveOut[Position] = Live;
+        if (Inst.OperandCount != 0 && Inst.Operand[0].Type == D3D10_SB_OPERAND_TYPE_TEMP)
+            Live[(UINT)Inst.Operand[0].Index[0].Value] &= (UCHAR)~Inst.Operand[0].Mask;
+        for (UINT Index = 1; Index < Inst.OperandCount; Index++)
+        {
+            const HC_SM4_OPERAND& Operand = Inst.Operand[Index];
+
+            if (Operand.Type != D3D10_SB_OPERAND_TYPE_TEMP)
+                continue;
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Live[(UINT)Operand.Index[0].Value] |= (UCHAR)(1u << Operand.Swizzle[Lane]);
+        }
+        LiveIn[Position] = Live;
+    }
 }
 
 /* Reads the program and collects what the register mappings need */
@@ -607,7 +1179,6 @@ VOID
 HcLegacyTranslator::MapRegisters(VOID)
 {
     UINT Next = 0;
-    std::vector<UINT> LastRead(Code.TempCount + 1, 0);
     std::map<UINT, UINT> FirstWrite;
 
     if (RuntimeSlot != HC_NONE)
@@ -664,40 +1235,57 @@ HcLegacyTranslator::MapRegisters(VOID)
     }
 
     /* Pixel outputs live in the lowest temp that is free from their first write on */
-    ScratchNext = Code.TempCount;
+    ComputeLiveness();
     if (!Pixel)
         return;
 
     for (UINT Position = 0; Position < Program.size(); Position++)
     {
-        const HC_SM4_INSTRUCTION& Inst = Program[Position];
+        const HC_SM4_OPERAND& Operand = Program[Position].Operand[0];
+        UINT Register = (UINT)Operand.Index[0].Value;
 
-        for (UINT Index = 0; Index < Inst.OperandCount; Index++)
-        {
-            const HC_SM4_OPERAND& Operand = Inst.Operand[Index];
-            UINT Register = (UINT)Operand.Index[0].Value;
-
-            if (Operand.Type == D3D10_SB_OPERAND_TYPE_TEMP && Register < LastRead.size())
-                LastRead[Register] = Position;
-            if (Index == 0 && Operand.Type == D3D10_SB_OPERAND_TYPE_OUTPUT)
-            {
-                if (!FirstWrite.count(Register))
-                    FirstWrite[Register] = Position;
-                OutputMask[Register] |= Operand.Mask;
-            }
-        }
+        if (Program[Position].OperandCount == 0 || Operand.Type != D3D10_SB_OPERAND_TYPE_OUTPUT)
+            continue;
+        if (!FirstWrite.count(Register))
+            FirstWrite[Register] = Position;
+        OutputMask[Register] |= Operand.Mask;
     }
 
-    std::set<UINT> Taken;
     for (auto& Write : FirstWrite)
     {
         UINT Temp = 0;
 
-        while (Taken.count(Temp) || (Temp < Code.TempCount && LastRead[Temp] > Write.second))
-            Temp++;
-        Taken.insert(Temp);
+        for (;; Temp++)
+        {
+            BOOL Free = TRUE;
+
+            for (UINT Position = Write.second; Position < Program.size() && Free && Temp < TempLimit; Position++)
+            {
+                if (LiveOut[Position][Temp] != 0 || (Position > Write.second && LiveIn[Position][Temp] != 0))
+                    Free = FALSE;
+            }
+            if (Free)
+                break;
+        }
+
+        if (Temp >= TempLimit)
+        {
+            TempLimit = Temp + 1;
+            for (UINT Position = 0; Position <= Program.size(); Position++)
+            {
+                LiveIn[Position].resize(TempLimit, 0);
+                LiveOut[Position].resize(TempLimit, 0);
+            }
+        }
+
+        /* The temp now holds the output until the final move */
         OutputTemp[Write.first] = Temp;
-        ScratchNext = std::max(ScratchNext, Temp + 1);
+        for (UINT Position = Write.second; Position < Program.size(); Position++)
+        {
+            LiveOut[Position][Temp] = 0xF;
+            if (Position > Write.second)
+                LiveIn[Position][Temp] = 0xF;
+        }
     }
 }
 
@@ -715,11 +1303,14 @@ HcLegacyTranslator::Run(
         return FALSE;
     MapRegisters();
 
-    for (UINT Position = 0; Position < Program.size(); Position++)
+    AnySwizzle = !Pixel || Target.LegacyMinor >= 3;
+    for (Current = 0; Current < Program.size(); Current++)
     {
-        if (!Translate(Program[Position], Position))
+        if (!Translate(Program[Current]))
             return FALSE;
     }
+    Current = (UINT)Program.size();
+    Busy.clear();
 
     /* Pixel outputs leave their temps through a plain move */
     for (auto& Output : OutputTemp)
@@ -837,7 +1428,8 @@ HcLegacyTranslator::Run(
 
     UINT Start = 36 + (UINT)Tables.size();
     UINT CodeBytes = (UINT)Code2.size() * sizeof(UINT);
-    UINT Header[4] = { Start + CodeBytes, Version, CodeBytes, Start };
+    /* The header names the 2_0 model even when the code uses the 2_x token */
+    UINT Header[4] = { Start + CodeBytes, Version & ~0xFFu, CodeBytes, Start };
 
     Chunk.resize(Start + CodeBytes);
     memcpy(Chunk.data(), Header, sizeof(Header));
@@ -906,7 +1498,7 @@ HcAddPositionOffset(
 
         Scaled = Offset;
         if (W == HC_NONE || !Ir.IsConst(W) || Ir.ConstBits(W) != HC_L9_FLOAT_ONE)
-            Scaled = Op(HcIrMul, Offset, W == HC_NONE ? Ir.Float(0.0f) : W);
+            Scaled = Op(HcIrMul, W == HC_NONE ? Ir.Float(0.0f) : W, Offset);
         Write.Value = Op(HcIrAdd, Write.Value, Scaled);
     }
 
