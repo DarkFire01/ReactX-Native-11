@@ -72,6 +72,27 @@ HcSiteScope::HcSiteScope(
     Ir.Site = HcAddSite(Ir, Whole, HcSiteExpression(Stmt, Whole));
 }
 
+HcExprScope::HcExprScope(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_EXPR* Expr)
+    : Owner(Ir), Saved(Ir.Site)
+{
+    const HC_LOCATION& Where = Expr->Location;
+    HC_IR_SITE Site;
+
+    if (Ir.Site == HC_NONE || Where.Line == 0)
+        return;
+
+    Site = Ir.Sites[Ir.Site];
+    if (Site.Expression.Line == Where.Line && Site.Expression.Column == Where.Column &&
+        Site.Expression.EndLine == Where.EndLine && Site.Expression.EndColumn == Where.EndColumn)
+        return;
+
+    Site.Expression = Where;
+    Ir.Sites.push_back(Site);
+    Ir.Site = (UINT)Ir.Sites.size() - 1;
+}
+
 HcCallScope::HcCallScope(
     _Inout_ HcIr& Ir,
     _In_ HC_FUNCTION* Callee)
@@ -105,6 +126,22 @@ HcSiteAtEnd(
     End.Line = End.EndLine;
     End.Column = End.EndColumn;
     Ir.Site = HcAddSite(Ir, End, End);
+}
+
+VOID
+HcBindDebugValues(
+    _Inout_ HcIr& Ir,
+    _In_opt_ const HC_VARIABLE* Variable,
+    _In_opt_ const HC_FUNCTION* ReturnOf,
+    _In_ const std::vector<UINT>& Values)
+{
+    HC_IR_BINDING Binding;
+
+    Binding.Variable = Variable;
+    Binding.ReturnOf = ReturnOf;
+    Binding.Frame = Ir.SiteCaller;
+    Binding.Values = Values;
+    Ir.Bindings.push_back(Binding);
 }
 
 UINT

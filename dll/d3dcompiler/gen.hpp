@@ -12,6 +12,15 @@
 
 #include <set>
 
+/* Where the code of one queued instruction starts, its debug site and the values it reads and writes */
+struct HC_CODE_MARK
+{
+    UINT Token = 0;
+    UINT Site = HC_NONE;
+    std::vector<UINT> Reads;
+    std::vector<UINT> Writes;
+};
+
 /* What code generation hands to the reflection and signature writers */
 struct HC_SHADER_CODE
 {
@@ -27,8 +36,9 @@ struct HC_SHADER_CODE
     UINT TempCount = 0;
     /* D3D_SHADER_REQUIRES_* flags for the SFI0 chunk */
     UINT64 Requires = 0;
-    /* Token offset where the code of each debug site starts, in emission order */
-    std::vector<std::pair<UINT, UINT>> Sites;
+    /* Code of each debug site in emission order, and temp registers of the values it touches */
+    std::vector<HC_CODE_MARK> Sites;
+    std::vector<std::pair<UINT, UINT>> TempOf;
 };
 
 /* Packs signatures, assigns resource slots and emits the token stream */

@@ -308,6 +308,15 @@ struct HC_IR_SITE
     UINT Caller = HC_NONE;
 };
 
+/* A variable, or the value a function returns, taking new values inside an inlined call or the entry point */
+struct HC_IR_BINDING
+{
+    const HC_VARIABLE* Variable = nullptr;
+    const HC_FUNCTION* ReturnOf = nullptr;
+    UINT Frame = HC_NONE;
+    std::vector<UINT> Values;
+};
+
 /* A signature element before registers are packed */
 struct HC_IR_ELEMENT
 {
@@ -464,6 +473,7 @@ public:
     UINT SiteCaller = HC_NONE;
     HC_FUNCTION* SiteFunction = nullptr;
     UINT ReturnSite = HC_NONE;
+    std::vector<HC_IR_BINDING> Bindings;
 
     /* What a failed compile returns; recursion reports E_NOTIMPL like the reference */
     HRESULT Failure = E_FAIL;
@@ -496,6 +506,18 @@ private:
     UINT Saved;
 };
 
+/* Makes an expression the source of the instructions its evaluation emits until the scope ends */
+class HcExprScope
+{
+public:
+    HcExprScope(_Inout_ HcIr& Ir, _In_ const HC_EXPR* Expr);
+    ~HcExprScope(VOID) { Owner.Site = Saved; }
+
+private:
+    HcIr& Owner;
+    UINT Saved;
+};
+
 /* Statements of an inlined function name the current site as their caller until the scope ends */
 class HcCallScope
 {
@@ -515,6 +537,14 @@ VOID
 HcSiteAtEnd(
     _Inout_ HcIr& Ir,
     _In_ const HC_STMT* Stmt);
+
+/* Notes the values a variable holds from now on, for debug variable locations */
+VOID
+HcBindDebugValues(
+    _Inout_ HcIr& Ir,
+    _In_opt_ const HC_VARIABLE* Variable,
+    _In_opt_ const HC_FUNCTION* ReturnOf,
+    _In_ const std::vector<UINT>& Values);
 
 /* A site for the return itself and the output writes it implies, apart from computing the value */
 UINT

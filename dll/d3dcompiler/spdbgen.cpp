@@ -9,6 +9,7 @@
 
 #include <d3d11TokenizedProgramFormat.hpp>
 #include <map>
+#include <set>
 
 /* Primitive type indices the compiler uses for HLSL scalars */
 #define HC_CV_T_VOID 0x0003
@@ -42,18 +43,6 @@ struct HC_PDB_INSTRUCTION
     UINT Site;
 };
 
-/* The entry point or one inlined call, with the instructions that run on its behalf */
-struct HC_PDB_FRAME
-{
-    UINT Site = HC_NONE;
-    UINT Parent = HC_NONE;
-    const HC_FUNCTION* Callee = nullptr;
-    std::vector<UINT> Children;
-    UINT First = MAXUINT;
-    UINT Last = 0;
-    std::vector<UINT> Files;
-};
-
 /* Where one component of a variable lives over a range of code */
 struct HC_PDB_PIECE_RANGE
 {
@@ -63,6 +52,27 @@ struct HC_PDB_PIECE_RANGE
     UINT Offset;
     UINT Start;
     UINT Length;
+};
+
+/* A variable of one frame and the ranges its components live in */
+struct HC_PDB_LOCAL
+{
+    const HC_VARIABLE* Variable = nullptr;
+    const HC_FUNCTION* ReturnOf = nullptr;
+    std::vector<HC_PDB_PIECE_RANGE> Pieces;
+};
+
+/* The entry point or one inlined call, with the instructions that run on its behalf */
+struct HC_PDB_FRAME
+{
+    std::vector<HC_PDB_LOCAL> Locals;
+    UINT Site = HC_NONE;
+    UINT Parent = HC_NONE;
+    const HC_FUNCTION* Callee = nullptr;
+    std::vector<UINT> Children;
+    UINT First = MAXUINT;
+    UINT Last = 0;
+    std::vector<UINT> Files;
 };
 
 /* State of the binary annotation encoder: the previous position and code offset */
@@ -90,6 +100,8 @@ public:
 private:
     UINT AddType(_In_ HcCvBuffer& Record);
     UINT TypeOf(_In_ const HC_TYPE* Type);
+    UINT LayoutSize(_In_ const HC_TYPE* Type) const;
+    UINT ArrayStride(_In_ const HC_TYPE* Element) const;
     UINT Modified(_In_ UINT Type, _In_ UINT Modifier);
     UINT ConstOf(_In_ const HC_TYPE* Type);
     UINT FunctionType(_In_ const HC_FUNCTION* Function);
@@ -104,6 +116,8 @@ private:
     VOID EmitVariable(_Inout_ HcCvBuffer& Symbols, _In_ const std::string& Name, _In_ UINT Type, _In_ UINT Flags,
                       _In_ const std::vector<HC_PDB_PIECE_RANGE>& Pieces);
     VOID EmitSignatureVariables(_Inout_ HcCvBuffer& Symbols);
+    VOID BuildLocals(VOID);
+    VOID EmitLocals(_Inout_ HcCvBuffer& Symbols, _In_ UINT Frame);
     BOOL InFrame(_In_ UINT Frame, _In_ UINT Instruction) const;
     UINT SiteIn(_In_ UINT Frame, _In_ UINT Instruction) const;
     VOID Annotate(_In_ UINT Frame, _Inout_ HcCvBuffer& Annotations);
@@ -123,9 +137,12 @@ private:
     HC_PDB_CONTENT* Result = nullptr;
     std::vector<const std::string*> FileKeys;
     std::map<std::vector<BYTE>, UINT> TypeIndex;
+    /* Types of constant buffer variables use the register packed layout */
+    BOOL Packed = FALSE;
     std::vector<HC_PDB_INSTRUCTION> Instructions;
     std::vector<HC_PDB_FRAME> Frames;
     std::vector<std::vector<UINT>> Chains;
+    std::map<UINT, UINT> FrameOfSite;
     std::map<std::vector<BYTE>, UINT> IdIndex;
     HcCvBuffer Inlinees;
     UINT CodeStart = 0;
@@ -181,14 +198,86 @@ HcPdbBuilder::Modified(
     return AddType(Record);
 }
 
-/* Size of a value in the register layout the debug types describe */
+/* Size of a value without the constant buffer register alignment, the layout of locals and parameters */
 static UINT
-HcPdbTypeSize(
+HcPdbTightSize(
     _In_ const HC_TYPE* Type)
 {
+    UINT Scalar = Type->Base == HcBaseDouble ? 8 : 4;
+    UINT Size = 0;
+
+    switch (Type->Shape)
+    {
+        case HcShapeScalar:
+            return Scalar;
+        case HcShapeVector:
+            return Type->Columns * Scalar;
+        case HcShapeMatrix:
+            return Type->Rows * Type->Columns * Scalar;
+        case HcShapeArray:
+            return Type->Count * HcPdbTightSize(Type->Element);
+        case HcShapeStruct:
+            for (const HC_FIELD& Field : Type->Struct->Fields)
+                Size += HcPdbTightSize(Field.Type);
+            return Size;
+        default:
+            return 0;
+    }
+}
+
+/* Byte offset of a component, counted the way lowering lays values out, in the tight layout */
+static UINT
+HcPdbTightOffset(
+    _In_ const HC_TYPE* Type,
+    _In_ UINT Index)
+{
+    UINT Scalar = Type->Base == HcBaseDouble ? 8 : 4;
+    UINT Offset = 0;
+    UINT Count;
+
+    switch (Type->Shape)
+    {
+        case HcShapeVector:
+            return Index * Scalar;
+        case HcShapeMatrix:
+            if (HcIsRowMajor(Type))
+                return Index * Scalar;
+            return ((Index % Type->Columns) * Type->Rows + Index / Type->Columns) * Scalar;
+        case HcShapeArray:
+            Count = HcComponentCount(Type->Element);
+            return (Index / Count) * HcPdbTightSize(Type->Element) + HcPdbTightOffset(Type->Element, Index % Count);
+        case HcShapeStruct:
+            for (const HC_FIELD& Field : Type->Struct->Fields)
+            {
+                Count = HcComponentCount(Field.Type);
+                if (Index < Count)
+                    return Offset + HcPdbTightOffset(Field.Type, Index);
+                Index -= Count;
+                Offset += HcPdbTightSize(Field.Type);
+            }
+            return Offset;
+        default:
+            return 0;
+    }
+}
+
+/* Size of a value in the layout the debug types describe */
+UINT
+HcPdbBuilder::LayoutSize(
+    _In_ const HC_TYPE* Type) const
+{
+    if (!Packed)
+        return HcPdbTightSize(Type);
     if (Type->Shape == HcShapeMatrix)
         return (Type->Columns - 1) * 16 + Type->Rows * (Type->Base == HcBaseDouble ? 8 : 4);
     return HcBufferSize(Type);
+}
+
+UINT
+HcPdbBuilder::ArrayStride(
+    _In_ const HC_TYPE* Element) const
+{
+    return Packed ? (HcBufferSize(Element) + 15) & ~15u : HcPdbTightSize(Element);
 }
 
 UINT
@@ -239,7 +328,7 @@ HcPdbBuilder::TypeOf(
             Record.Ushort(HC_CV_LF_VECTOR);
             Record.Uint(Element);
             Record.Uint(Type->Columns);
-            HcCvNumeric(Record, HcPdbTypeSize(Type));
+            HcCvNumeric(Record, LayoutSize(Type));
             Record.String(HcTypeName(Type));
             return AddType(Record);
 
@@ -249,9 +338,9 @@ HcPdbBuilder::TypeOf(
             Record.Uint(Element);
             Record.Uint(Type->Rows);
             Record.Uint(Type->Columns);
-            Record.Uint(16);
+            Record.Uint(Packed ? 16 : (HcIsRowMajor(Type) ? Type->Columns : Type->Rows) * 4);
             Record.Byte(HcIsRowMajor(Type) ? 1 : 0);
-            HcCvNumeric(Record, HcPdbTypeSize(Type));
+            HcCvNumeric(Record, LayoutSize(Type));
             Record.String(HcFormat("%s%ux%u", HcBaseName(Type->Base), Type->Rows, Type->Columns));
             return AddType(Record);
 
@@ -260,8 +349,8 @@ HcPdbBuilder::TypeOf(
             Record.Ushort(HC_CV_LF_STRIDED_ARRAY);
             Record.Uint(Element);
             Record.Uint(HC_CV_T_INDEX);
-            Record.Uint((HcBufferSize(Type->Element) + 15) & ~15u);
-            HcCvNumeric(Record, HcPdbTypeSize(Type));
+            Record.Uint(ArrayStride(Type->Element));
+            HcCvNumeric(Record, LayoutSize(Type));
             Record.String("");
             return AddType(Record);
 
@@ -276,11 +365,11 @@ HcPdbBuilder::TypeOf(
             for (const HC_FIELD& Field : Type->Struct->Fields)
             {
                 UINT FieldType = TypeOf(Field.Type);
-                UINT FieldSize = HcBufferSize(Field.Type);
+                UINT FieldSize = Packed ? HcBufferSize(Field.Type) : HcPdbTightSize(Field.Type);
                 BOOL Aligned = Field.Type->Shape == HcShapeArray || Field.Type->Shape == HcShapeStruct ||
                                Field.Type->Shape == HcShapeMatrix;
 
-                if (Aligned || (Offset & 15) + FieldSize > 16)
+                if (Packed && (Aligned || (Offset & 15) + FieldSize > 16))
                     Offset = (Offset + 15) & ~15u;
 
                 Fields.Ushort(HC_CV_LF_MEMBER);
@@ -299,7 +388,7 @@ HcPdbBuilder::TypeOf(
             Record.Uint(FieldList);
             Record.Uint(0);
             Record.Uint(0);
-            HcCvNumeric(Record, HcBufferSize(Type));
+            HcCvNumeric(Record, LayoutSize(Type));
             Record.String(Type->Struct->Name);
             return AddType(Record);
         }
@@ -381,8 +470,8 @@ HcPdbBuilder::ConstOf(
         Record.Ushort(HC_CV_LF_STRIDED_ARRAY);
         Record.Uint(ConstOf(Type->Element));
         Record.Uint(HC_CV_T_INDEX);
-        Record.Uint((HcBufferSize(Type->Element) + 15) & ~15u);
-        HcCvNumeric(Record, HcPdbTypeSize(Type));
+        Record.Uint(ArrayStride(Type->Element));
+        HcCvNumeric(Record, LayoutSize(Type));
         Record.String("");
         return AddType(Record);
     }
@@ -446,7 +535,7 @@ HcPdbBuilder::CollectInstructions(VOID)
     if (Out.Sites.empty())
         return;
 
-    Token = Out.Sites[0].first;
+    Token = Out.Sites[0].Token;
     CodeStart = Token * sizeof(UINT);
     while (Token < Out.Tokens.size())
     {
@@ -458,10 +547,10 @@ HcPdbBuilder::CollectInstructions(VOID)
         if (Length == 0)
             break;
 
-        while (Mark < Out.Sites.size() && Out.Sites[Mark].first <= Token)
+        while (Mark < Out.Sites.size() && Out.Sites[Mark].Token <= Token)
         {
-            if (Out.Sites[Mark].second != HC_NONE || Site == HC_NONE)
-                Site = Out.Sites[Mark].second;
+            if (Out.Sites[Mark].Site != HC_NONE || Site == HC_NONE)
+                Site = Out.Sites[Mark].Site;
             Mark++;
         }
 
@@ -565,7 +654,7 @@ HcPdbBuilder::ProfileName(VOID) const
 VOID
 HcPdbBuilder::BuildFrames(VOID)
 {
-    std::map<UINT, UINT> BySite;
+    std::map<UINT, UINT>& BySite = FrameOfSite;
 
     Frames.assign(1, HC_PDB_FRAME());
     Chains.assign(Instructions.size(), {});
@@ -914,6 +1003,7 @@ HcPdbBuilder::EmitFrame(
         Inlinees.PutUint(CountAt, Extra);
     }
 
+    EmitLocals(Symbols, Frame);
     for (UINT Child : Frames[Frame].Children)
         EmitFrame(Symbols, Child, Start);
 
@@ -956,7 +1046,7 @@ HcPdbLeaves(
                 std::vector<UINT> Leaf;
 
                 for (UINT Item = 0; Item < Length; Item++)
-                    Leaf.push_back(Base + Vector * 16 + Item * 4);
+                    Leaf.push_back(Base + (Vector * Length + Item) * 4);
                 Leaves.push_back(Leaf);
             }
             break;
@@ -964,7 +1054,7 @@ HcPdbLeaves(
 
         case HcShapeArray:
         {
-            UINT Stride = (HcBufferSize(Type->Element) + 15) & ~15u;
+            UINT Stride = HcPdbTightSize(Type->Element);
 
             for (UINT Index = 0; Index < Type->Count; Index++)
                 HcPdbLeaves(Type->Element, Base + Index * Stride, Leaves);
@@ -977,14 +1067,8 @@ HcPdbLeaves(
 
             for (const HC_FIELD& Field : Type->Struct->Fields)
             {
-                UINT FieldSize = HcBufferSize(Field.Type);
-                BOOL Aligned = Field.Type->Shape == HcShapeArray || Field.Type->Shape == HcShapeStruct ||
-                               Field.Type->Shape == HcShapeMatrix;
-
-                if (Aligned || (Offset & 15) + FieldSize > 16)
-                    Offset = (Offset + 15) & ~15u;
                 HcPdbLeaves(Field.Type, Base + Offset, Leaves);
-                Offset += FieldSize;
+                Offset += HcPdbTightSize(Field.Type);
             }
             break;
         }
@@ -1109,8 +1193,184 @@ HcPdbBuilder::EmitSignatureVariables(
 
         NextOutput = 0;
         Place(Entry->ReturnType, TRUE, Pieces);
+
+        /* The return value lists its signature elements last to first */
+        {
+            std::vector<HC_PDB_PIECE_RANGE> Reversed;
+
+            for (size_t End = Pieces.size(); End > 0;)
+            {
+                size_t Begin = End - 1;
+
+                while (Begin > 0 && Pieces[Begin - 1].Register == Pieces[End - 1].Register)
+                    Begin--;
+                Reversed.insert(Reversed.end(), Pieces.begin() + Begin, Pieces.begin() + End);
+                End = Begin;
+            }
+            Pieces.swap(Reversed);
+        }
         EmitVariable(Symbols, "<" + Entry->Name + " return value>", Modified(TypeOf(Entry->ReturnType), HC_CV_MOD_CONST),
                      0x88, Pieces);
+    }
+}
+
+/* Variables declared anywhere in a statement tree */
+static VOID
+HcPdbCollectDeclared(
+    _In_opt_ const HC_STMT* Stmt,
+    _Inout_ std::set<const HC_VARIABLE*>& Known)
+{
+    if (Stmt == nullptr)
+        return;
+
+    for (const HC_VARIABLE* Variable : Stmt->Variables)
+        Known.insert(Variable);
+    for (const HC_STMT* Child : Stmt->List)
+        HcPdbCollectDeclared(Child, Known);
+    HcPdbCollectDeclared(Stmt->Init, Known);
+    HcPdbCollectDeclared(Stmt->Body, Known);
+    HcPdbCollectDeclared(Stmt->Else, Known);
+}
+
+/* Turns the values variables took during lowering into register ranges per frame */
+VOID
+HcPdbBuilder::BuildLocals(VOID)
+{
+    std::set<const HC_VARIABLE*> Known;
+    std::vector<UINT> Defined;
+    std::vector<UINT> LastRead;
+    std::set<std::pair<UINT, UINT>> Claimed;
+    UINT CodeEnd = CodeSize;
+
+    for (const HC_FUNCTION* Function : Program.Functions)
+    {
+        for (const HC_VARIABLE* Parameter : Function->Parameters)
+            Known.insert(Parameter);
+        HcPdbCollectDeclared(Function->Body, Known);
+    }
+
+    /* Where each value is ready and where its last reader ends */
+    Defined.assign(Ir.Values.size(), HC_NONE);
+    LastRead.assign(Ir.Values.size(), 0);
+    for (UINT Index = 0; Index < Out.Sites.size(); Index++)
+    {
+        const HC_CODE_MARK& Mark = Out.Sites[Index];
+        UINT End = Index + 1 < Out.Sites.size() ? Out.Sites[Index + 1].Token * (UINT)sizeof(UINT) : CodeEnd;
+
+        for (UINT Value : Mark.Writes)
+        {
+            if (Value < Defined.size() && Defined[Value] == HC_NONE)
+                Defined[Value] = End;
+        }
+        for (UINT Value : Mark.Reads)
+        {
+            Value = Ir.Resolve(Value);
+            if (Value < LastRead.size())
+                LastRead[Value] = std::max(LastRead[Value], End);
+        }
+    }
+
+    for (const HC_IR_BINDING& Binding : Ir.Bindings)
+    {
+        const HC_TYPE* Type;
+        HC_PDB_LOCAL* Local = nullptr;
+        UINT Frame = 0;
+
+        if (Binding.Variable != nullptr && !Known.count(Binding.Variable))
+            continue;
+        if (Binding.Frame != HC_NONE)
+        {
+            auto Found = FrameOfSite.find(Binding.Frame);
+
+            if (Found == FrameOfSite.end())
+                continue;
+            Frame = Found->second;
+        }
+        else if (Binding.Variable != nullptr && std::find(Entry->Parameters.begin(), Entry->Parameters.end(),
+                                                         Binding.Variable) != Entry->Parameters.end())
+        {
+            /* Entry point parameters already have their signature registers */
+            continue;
+        }
+
+        Type = Binding.Variable != nullptr ? Binding.Variable->Type : Binding.ReturnOf->ReturnType;
+        for (HC_PDB_LOCAL& Existing : Frames[Frame].Locals)
+        {
+            if (Existing.Variable == Binding.Variable && Existing.ReturnOf == Binding.ReturnOf)
+                Local = &Existing;
+        }
+        if (Local == nullptr)
+        {
+            Frames[Frame].Locals.emplace_back();
+            Local = &Frames[Frame].Locals.back();
+            Local->Variable = Binding.Variable;
+            Local->ReturnOf = Binding.ReturnOf;
+        }
+
+        for (UINT Component = 0; Component < Binding.Values.size(); Component++)
+        {
+            UINT Value = Ir.Resolve(Binding.Values[Component]);
+            HC_PDB_PIECE_RANGE Piece;
+            BOOL Seen = FALSE;
+
+            if (Value >= Out.TempOf.size() || Out.TempOf[Value].first == HC_NONE || Defined[Value] == HC_NONE ||
+                LastRead[Value] <= Defined[Value])
+                continue;
+
+            Piece.RegisterType = D3D10_SB_OPERAND_TYPE_TEMP;
+            Piece.Register = Out.TempOf[Value].first;
+            Piece.Component = Out.TempOf[Value].second;
+            Piece.Offset = HcPdbTightOffset(Type, Component);
+            Piece.Start = Defined[Value];
+            Piece.Length = LastRead[Value] - Defined[Value];
+            for (const HC_PDB_PIECE_RANGE& Other : Local->Pieces)
+                Seen = Seen || (Other.Offset == Piece.Offset && Other.Start == Piece.Start);
+
+            /* A register component written once names only the first variable that took it */
+            if (!Seen && Claimed.insert({ Piece.Start, Piece.Register * 4 + Piece.Component }).second)
+                Local->Pieces.push_back(Piece);
+        }
+    }
+
+    /* A component that takes a new value stops being where the old one was */
+    for (HC_PDB_FRAME& Frame : Frames)
+    {
+        for (HC_PDB_LOCAL& Local : Frame.Locals)
+        {
+            std::stable_sort(Local.Pieces.begin(), Local.Pieces.end(),
+                             [](const HC_PDB_PIECE_RANGE& Left, const HC_PDB_PIECE_RANGE& Right) {
+                                 return Left.Offset != Right.Offset ? Left.Offset < Right.Offset : Left.Start < Right.Start;
+                             });
+            for (UINT Index = 0; Index + 1 < Local.Pieces.size(); Index++)
+            {
+                HC_PDB_PIECE_RANGE& Piece = Local.Pieces[Index];
+                const HC_PDB_PIECE_RANGE& Next = Local.Pieces[Index + 1];
+
+                if (Next.Offset == Piece.Offset && Piece.Start + Piece.Length > Next.Start)
+                    Piece.Length = Next.Start - Piece.Start;
+            }
+        }
+    }
+}
+
+VOID
+HcPdbBuilder::EmitLocals(
+    _Inout_ HcCvBuffer& Symbols,
+    _In_ UINT Frame)
+{
+    for (const HC_PDB_LOCAL& Local : Frames[Frame].Locals)
+    {
+        if (Local.Variable != nullptr)
+        {
+            BOOL Parameter = Local.Variable->Kind == HcVarParameter;
+
+            EmitVariable(Symbols, Local.Variable->Name, TypeOf(Local.Variable->Type), Parameter ? 0x9 : 0x8, Local.Pieces);
+        }
+        else
+        {
+            EmitVariable(Symbols, "<" + Local.ReturnOf->Name + " return value>",
+                         Modified(TypeOf(Local.ReturnOf->ReturnType), HC_CV_MOD_CONST), 0x88, Local.Pieces);
+        }
     }
 }
 
@@ -1172,6 +1432,7 @@ HcPdbBuilder::BuildSymbols(VOID)
     Symbols.PutUshort(Procedure, Symbols.Size() - Procedure - 2);
 
     EmitSignatureVariables(Symbols);
+    EmitLocals(Symbols, 0);
     for (UINT Child : Frames[0].Children)
         EmitFrame(Symbols, Child, Procedure);
 
@@ -1246,10 +1507,12 @@ HcPdbBuilder::BuildGlobals(VOID)
             continue;
 
         /* Writable views are not const */
+        Packed = Kind == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER;
         if (Kind == D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW)
             Type = Modified(TypeOf(Variable->Type), HC_CV_MOD_UNIFORM);
         else
             Type = Modified(ConstOf(Variable->Type), HC_CV_MOD_UNIFORM);
+        Packed = FALSE;
 
         Start = Globals.Size();
         Globals.Ushort(0);
@@ -1286,6 +1549,7 @@ HcPdbBuilder::Build(
     Content.ModuleName = Entry->Name;
     CollectInstructions();
     BuildFrames();
+    BuildLocals();
     Content.CodeSize = CodeSize;
     Inlinees.Uint(Content.Files.size() > 1 ? 1 : 0);
 

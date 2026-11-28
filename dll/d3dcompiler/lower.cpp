@@ -2438,6 +2438,8 @@ HcLowerer::WritePlace(
                 Storage[Component] = Op3(HcIrMovc, Choice.first, Values[Lane], Storage[Component]);
         }
     }
+
+    HcBindDebugValues(Ir, static_cast<const HC_VARIABLE*>(Where.Root), nullptr, Storage);
 }
 
 VOID
@@ -2465,6 +2467,7 @@ HcLowerer::Expr(
     _In_ HC_EXPR* Node)
 {
     HC_VALUES Values;
+    HcExprScope Scope(Ir, Node);
 
     if (ExprDepth == 0)
         ExprLocation = Node->Location;
@@ -3437,7 +3440,10 @@ HcLowerer::Inline(
     {
         HcCallScope Call(Ir, Function);
 
+        for (HC_VARIABLE* Parameter : Function->Parameters)
+            HcBindDebugValues(Ir, Parameter, nullptr, State.Env[Parameter]);
         Statement(Function->Body);
+        HcBindDebugValues(Ir, nullptr, Function, State.Env[ValueKey]);
     }
 
     CallStack.pop_back();
@@ -5115,9 +5121,14 @@ HcLowerer::Statement(
                 }
 
                 if (Variable->Init != nullptr)
+                {
                     State.Env[Variable] = Expr(Variable->Init);
+                    HcBindDebugValues(Ir, Variable, nullptr, State.Env[Variable]);
+                }
                 else
+                {
                     State.Env[Variable] = Undefined(Variable->Type);
+                }
             }
             return;
 

@@ -4273,7 +4273,25 @@ HcCodegen::Emit(
     {
         const HC_VINST& Entry = Code[Position];
 
-        Out.Sites.push_back({ (UINT)Instruction.size() + 2, Entry.Site });
+        HC_CODE_MARK Mark;
+
+        Mark.Token = (UINT)Instruction.size() + 2;
+        Mark.Site = Entry.Site;
+        Mark.Reads = Entry.Src;
+        Mark.Writes = Entry.Dest;
+        if (Entry.Kind == HcVOp)
+        {
+            const HC_IR_INST& Inst = Ir.Insts[Entry.Inst];
+
+            Mark.Reads = Inst.Args;
+            for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+                Mark.Writes.push_back(Inst.Result[Lane]);
+        }
+        else if (Entry.Kind == HcVOutput)
+        {
+            Mark.Writes.clear();
+        }
+        Out.Sites.push_back(Mark);
         switch (Entry.Kind)
         {
             case HcVCall:
@@ -4526,6 +4544,8 @@ HcCodegen::BuildPhase(
 
     Early.Kind = HcVOutput;
     Final.Kind = HcVOutput;
+    Early.Site = Ir.ReturnSite;
+    Final.Site = Ir.ReturnSite;
     {
         /* Outputs are written in register order, so only a leading run of plain copies moves up */
         std::vector<UINT> Order;
@@ -4623,7 +4643,13 @@ HcCodegen::BuildPhase(
     EmitDeclarations();
     Deferred.clear();
     Emit(0, (UINT)Code.size());
-    Out.Sites.push_back({ (UINT)Instruction.size() + 2, Ir.ReturnSite });
+    {
+        HC_CODE_MARK Mark;
+
+        Mark.Token = (UINT)Instruction.size() + 2;
+        Mark.Site = Ir.ReturnSite;
+        Out.Sites.push_back(Mark);
+    }
     Begin(D3D10_SB_OPCODE_RET);
     End();
 
@@ -4787,6 +4813,14 @@ HcCodegen::Run(VOID)
         default:
             Type = D3D10_SB_PIXEL_SHADER;
             break;
+    }
+
+    /* Temp register and component of every value that has one, for debug variable locations */
+    Out.TempOf.assign(Location.size(), { HC_NONE, 0 });
+    for (UINT Value = 0; Value < Location.size() && Value < Placed.size(); Value++)
+    {
+        if (Placed[Value] && Location[Value].File == D3D10_SB_OPERAND_TYPE_TEMP)
+            Out.TempOf[Value] = { Location[Value].Index, Location[Value].Component };
     }
 
     Out.Tokens.clear();
