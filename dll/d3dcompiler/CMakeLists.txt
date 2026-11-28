@@ -22,6 +22,7 @@ nt_add_usermode_dll(d3dcompiler_47
         lexer.cpp
         libreflect.cpp
         lower.cpp
+        module.cpp
         opt.cpp
         parse.cpp
         parts.cpp

@@ -47,17 +47,6 @@ D3DCreateLinker(
 extern "C"
 HRESULT
 WINAPI
-D3DLoadModule(
-    _In_ LPCVOID pSrcData,
-    _In_ SIZE_T cbSrcDataSize,
-    _Out_ ID3D11Module** ppModule)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DCreateFunctionLinkingGraph(
     _In_ UINT uFlags,
     _Out_ ID3D11FunctionLinkingGraph** ppFunctionLinkingGraph)
