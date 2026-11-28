@@ -921,7 +921,7 @@ HcBuildContainer(
         hr = Writer.Add(HC_TAG_IFCE, Interfaces.Data.data(), Interfaces.Size());
     }
     if (SUCCEEDED(hr))
-        hr = Writer.Add(Target.Major >= 5 ? HC_TAG_SHEX : HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
+        hr = Writer.Add(Target.Major >= 5 || Target.Stage == 'c' ? HC_TAG_SHEX : HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
     if (SUCCEEDED(hr) && Code.Requires != 0)
         hr = Writer.Add(HC_TAG_SFI0, &Code.Requires, sizeof(Code.Requires));
     if (SUCCEEDED(hr))
