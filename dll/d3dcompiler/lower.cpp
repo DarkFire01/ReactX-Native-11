@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <functional>
+#include <list>
 #include <map>
 #include <set>
 
@@ -20,7 +21,95 @@
 #define HC_UNROLL_INSTRUCTIONS 16384
 
 typedef std::vector<UINT> HC_VALUES;
-typedef std::unordered_map<const void*, HC_VALUES> HC_ENV;
+
+/* Values of each variable, walked in the order the variables were first bound */
+class HC_ENV
+{
+public:
+    typedef std::pair<const void*, HC_VALUES> ENTRY;
+    typedef std::list<ENTRY>::iterator iterator;
+
+    HC_ENV() = default;
+
+    HC_ENV(
+        _In_ const HC_ENV& Other)
+        : Items(Other.Items)
+    {
+        Reindex();
+    }
+
+    HC_ENV(HC_ENV&& Other) = default;
+
+    HC_ENV&
+    operator=(
+        _In_ const HC_ENV& Other)
+    {
+        if (this != &Other)
+        {
+            Items = Other.Items;
+            Reindex();
+        }
+        return *this;
+    }
+
+    HC_ENV& operator=(HC_ENV&& Other) = default;
+
+    iterator begin() { return Items.begin(); }
+    iterator end() { return Items.end(); }
+
+    iterator
+    find(
+        _In_ const void* Key)
+    {
+        auto Found = Index.find(Key);
+
+        return Found != Index.end() ? Found->second : Items.end();
+    }
+
+    size_t
+    count(
+        _In_ const void* Key) const
+    {
+        return Index.count(Key);
+    }
+
+    HC_VALUES&
+    operator[](
+        _In_ const void* Key)
+    {
+        auto Found = Index.find(Key);
+
+        if (Found != Index.end())
+            return Found->second->second;
+        Items.emplace_back(Key, HC_VALUES());
+        Index[Key] = std::prev(Items.end());
+        return Items.back().second;
+    }
+
+    VOID
+    erase(
+        _In_ const void* Key)
+    {
+        auto Found = Index.find(Key);
+
+        if (Found == Index.end())
+            return;
+        Items.erase(Found->second);
+        Index.erase(Found);
+    }
+
+private:
+    VOID
+    Reindex(VOID)
+    {
+        Index.clear();
+        for (auto Item = Items.begin(); Item != Items.end(); ++Item)
+            Index[Item->first] = Item;
+    }
+
+    std::list<ENTRY> Items;
+    std::unordered_map<const void*, iterator> Index;
+};
 
 struct HC_STATE
 {
