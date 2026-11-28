@@ -136,6 +136,7 @@ private:
     std::vector<UINT> PhasePatch;
     std::vector<UINT> PhaseControl;
     std::vector<std::map<std::vector<UINT>, std::vector<UINT>>> GatherScopes;
+    std::vector<UINT> IrUses;
     std::set<std::string> PhaseSpecials;
     VOID BuildGroups(VOID);
     VOID BuildPhase(_In_ UINT EntryBlock);
@@ -353,6 +354,7 @@ HcIsFloatArithmetic(
         case HcIrDp3:
         case HcIrDp4:
         case HcIrMov:
+        case HcIrMovc:
         case HcIrSample:
         case HcIrSampleL:
         case HcIrSampleB:
@@ -978,26 +980,78 @@ HcCodegen::GatherOperands(
             HC_VINST Move;
 
             Groups.emplace_back();
+
+            /* A producer read only here writes straight into the gathered register */
+            std::vector<BOOL> Direct(Width, FALSE);
             for (UINT Lane = 0; Lane < Width; Lane++)
             {
+                UINT Value = Ir.Insts[Index].Args[Start + Lane];
+                const HC_IR_VALUE& Info = Ir.Values[Value];
+                BOOL Fits;
+
+                if (Info.Kind != HcValueInst || Value >= IrUses.size() || IrUses[Value] != 1 || Group[Value] == HC_NONE ||
+                    (Ir.Insts[Index].Mods.size() > Start + Lane && Ir.Insts[Index].Mods[Start + Lane] != 0))
+                {
+                    continue;
+                }
+
+                Fits = TRUE;
+                for (UINT Member : Groups[Group[Value]])
+                {
+                    BOOL Seen = FALSE;
+
+                    for (UINT Other = 0; Other < Width; Other++)
+                    {
+                        if (Ir.Insts[Index].Args[Start + Other] == Member)
+                            Seen = TRUE;
+                    }
+                    if (!Seen || Member >= IrUses.size() || IrUses[Member] != 1)
+                        Fits = FALSE;
+                }
+                Direct[Lane] = Fits;
+            }
+
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                UINT Value = Ir.Insts[Index].Args[Start + Lane];
+
+                if (Direct[Lane])
+                {
+                    std::vector<UINT>& Old = Groups[Group[Value]];
+
+                    Old.erase(std::remove(Old.begin(), Old.end(), Value), Old.end());
+                    Group[Value] = GroupId;
+                    Groups[GroupId].push_back(Value);
+                    Copies.push_back(Value);
+                    continue;
+                }
+
                 UINT Temp = NewTemp();
 
                 Group[Temp] = GroupId;
-                Groups.back().push_back(Temp);
+                Groups[GroupId].push_back(Temp);
                 Copies.push_back(Temp);
             }
 
             Move.Kind = HcVMove;
-            Move.Dest = Copies;
-            for (UINT Lane = 0; Lane < Width; Lane++)
-                Move.Src.push_back(Ir.Insts[Index].Args[Start + Lane]);
-
-            /* Keep the modifiers on the move */
+            std::vector<UINT> MoveLanes;
             for (UINT Lane = 0; Lane < Width; Lane++)
             {
+                if (Direct[Lane])
+                    continue;
+                Move.Dest.push_back(Copies[Lane]);
+                Move.Src.push_back(Ir.Insts[Index].Args[Start + Lane]);
+                MoveLanes.push_back(Lane);
+            }
+
+            /* Keep the modifiers on the move */
+            for (UINT Entry = 0; Entry < MoveLanes.size(); Entry++)
+            {
+                UINT Lane = MoveLanes[Entry];
+
                 if (Ir.Insts[Index].Mods.size() > Start + Lane && Ir.Insts[Index].Mods[Start + Lane] != 0)
                 {
-                    UINT Value = Move.Src[Lane];
+                    UINT Value = Move.Src[Entry];
                     HC_IR_INST Fix;
                     UINT FixId;
                     UINT Result;
@@ -1022,7 +1076,7 @@ HcCodegen::GatherOperands(
                     Pre.Kind = HcVOp;
                     Pre.Inst = FixId;
                     Code.push_back(Pre);
-                    Move.Src[Lane] = Result;
+                    Move.Src[Entry] = Result;
                     Ir.Insts[Index].Mods[Start + Lane] = 0;
                 }
             }
@@ -1433,11 +1487,40 @@ HcCodegen::Allocate(VOID)
 
     std::vector<std::array<UINT, 4>> Busy;
 
+    /* An instruction that stays one token can write over sources it reads for the last time */
+    auto SingleInstruction = [&](UINT GroupId) -> BOOL {
+        const HC_IR_VALUE& Info = Ir.Values[Groups[GroupId][0]];
+        const HC_IR_INST* Inst;
+
+        if (Info.Kind != HcValueInst || Info.Inst >= Ir.Insts.size())
+            return FALSE;
+        Inst = &Ir.Insts[Info.Inst];
+        if (Inst->Op == HcIrSin || Inst->Op == HcIrCos || Inst->Op == HcIrUDiv || Inst->Op == HcIrURem || Inst->Op == HcIrIMul)
+            return FALSE;
+        if (!HcIsLaneOp(Inst->Op))
+            return Inst->Op >= HcIrDp2 && Inst->Op <= HcIrLoadCb;
+        for (UINT Operand = 0; Operand < Inst->ArgCount; Operand++)
+        {
+            UINT First = SourceKey(Inst->Args[Operand * Inst->Width]);
+            UCHAR Mod = Inst->Mods.size() > Operand * Inst->Width ? Inst->Mods[Operand * Inst->Width] : 0;
+
+            for (UINT Lane = 1; Lane < Inst->Width; Lane++)
+            {
+                UINT Index = Operand * Inst->Width + Lane;
+
+                if (SourceKey(Inst->Args[Index]) != First || (Inst->Mods.size() > Index && Inst->Mods[Index] != Mod))
+                    return FALSE;
+            }
+        }
+        return TRUE;
+    };
+
     for (UINT GroupId : Order)
     {
         std::vector<UINT>& Lanes = Groups[GroupId];
         UINT Start = GroupStart[GroupId];
         std::vector<UINT> Live;
+        BOOL Share = SingleInstruction(GroupId);
 
         for (UINT Value : Lanes)
         {
@@ -1463,7 +1546,8 @@ HcCodegen::Allocate(VOID)
 
             for (UINT Component = 0; Component < 4; Component++)
             {
-                if (Busy[Register][Component] == 0 || Busy[Register][Component] - 1 < Start)
+                if (Busy[Register][Component] == 0 || Busy[Register][Component] - 1 < Start ||
+                    (Share && Busy[Register][Component] - 1 == Start))
                 {
                     FreeMask |= 1u << Component;
                     FreeCount++;
@@ -3282,6 +3366,35 @@ HcCodegen::Run(VOID)
     PackSignature(Ir.Patch, FALSE, FALSE);
 
     BuildGroups();
+
+    /* Readers of every value, for gathers that can take a producer's register */
+    IrUses.assign(Ir.Values.size(), 0);
+    for (const HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead)
+            continue;
+        for (UINT Arg : Inst.Args)
+            IrUses[Arg]++;
+    }
+    for (const HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            IrUses[Node.Condition]++;
+        for (const HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT Input : Phi.Inputs)
+                IrUses[Input]++;
+        }
+        for (const HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT Input : Phi.Inputs)
+                IrUses[Input]++;
+        }
+    }
+    for (const HC_IR_OUTPUT& Write : Ir.Writes)
+        IrUses[Write.Value]++;
+    for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+        IrUses[Write.Value]++;
 
     if (Target.Stage == 'h' || Target.Stage == 'd')
         EmitPatchDeclarations();
