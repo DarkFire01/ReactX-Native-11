@@ -27,6 +27,8 @@ struct HC_SHADER_CODE
     UINT TempCount = 0;
     /* D3D_SHADER_REQUIRES_* flags for the SFI0 chunk */
     UINT64 Requires = 0;
+    /* Token offset where the code of each debug site starts, in emission order */
+    std::vector<std::pair<UINT, UINT>> Sites;
 };
 
 /* Packs signatures, assigns resource slots and emits the token stream */

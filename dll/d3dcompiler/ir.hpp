@@ -231,6 +231,8 @@ struct HC_IR_INST
     std::vector<UCHAR> Mods;
     BOOL Saturate = FALSE;
     BOOL Dead = FALSE;
+    /* Source position for debug information, an index into HcIr::Sites */
+    UINT Site = HC_NONE;
 };
 
 /* Source modifier bits on HC_IR_INST::Mods */
@@ -287,11 +289,23 @@ struct HC_IR_NODE
     BOOL CaseDefault = FALSE;
     /* Interface calls: the block of each class, in function table order */
     std::vector<UINT> Bodies;
+    /* Debug positions of the node and of the copies that merge its branches */
+    UINT Site = HC_NONE;
+    UINT EndSite = HC_NONE;
 };
 
 struct HC_IR_BLOCK
 {
     std::vector<UINT> Nodes;
+};
+
+/* Statement and expression an instruction comes from, and the call that inlined its function */
+struct HC_IR_SITE
+{
+    HC_LOCATION Statement;
+    HC_LOCATION Expression;
+    HC_FUNCTION* Function = nullptr;
+    UINT Caller = HC_NONE;
 };
 
 /* A signature element before registers are packed */
@@ -444,6 +458,13 @@ public:
     BOOL Doubles = FALSE;
     BOOL DoubleExtensions = FALSE;
 
+    /* Debug positions; Site is where new instructions and nodes come from */
+    std::vector<HC_IR_SITE> Sites;
+    UINT Site = HC_NONE;
+    UINT SiteCaller = HC_NONE;
+    HC_FUNCTION* SiteFunction = nullptr;
+    UINT ReturnSite = HC_NONE;
+
     /* What a failed compile returns; recursion reports E_NOTIMPL like the reference */
     HRESULT Failure = E_FAIL;
 };
@@ -462,6 +483,38 @@ struct HC_TARGET
     UINT Flags1 = 0;
     UINT Flags2 = 0;
 };
+
+/* Makes the statement the source of what lowering emits until the scope ends */
+class HcSiteScope
+{
+public:
+    HcSiteScope(_Inout_ HcIr& Ir, _In_ const HC_STMT* Stmt);
+    ~HcSiteScope(VOID) { Owner.Site = Saved; }
+
+private:
+    HcIr& Owner;
+    UINT Saved;
+};
+
+/* Statements of an inlined function name the current site as their caller until the scope ends */
+class HcCallScope
+{
+public:
+    HcCallScope(_Inout_ HcIr& Ir, _In_ HC_FUNCTION* Function);
+    ~HcCallScope(VOID);
+
+private:
+    HcIr& Owner;
+    UINT Site;
+    UINT Caller;
+    HC_FUNCTION* Function;
+};
+
+/* Points the current site at the last character of a statement, where its branches merge */
+VOID
+HcSiteAtEnd(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_STMT* Stmt);
 
 /* Lowers the entry point to IR; FALSE with errors in Diag on failure */
 BOOL

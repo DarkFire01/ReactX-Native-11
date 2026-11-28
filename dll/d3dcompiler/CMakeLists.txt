@@ -41,6 +41,9 @@ nt_add_usermode_dll(d3dcompiler_47
         sm2gen.cpp
         sm4decode.cpp
         sm4gen.cpp
+        spdbgen.cpp
+        spdbmsf.cpp
+        spdbsite.cpp
         stubs.cpp
         types.cpp
         vector.cpp)

@@ -6,6 +6,7 @@
  */
 
 #include "effect.hpp"
+#include "spdb.hpp"
 
 /* Returned when a compile succeeded but warnings were treated as errors */
 #define HC_E_WARNINGS_AS_ERRORS ((HRESULT)0x88760B59L)
@@ -248,6 +249,8 @@ HcCompileShader(
         else if (Ok)
         {
             hr = HcBuildContainer(Program, Ir, Code, Target, Legacy, &Blob);
+            if (SUCCEEDED(hr) && (Target.Flags1 & D3DCOMPILE_DEBUG))
+                hr = HcAddDebugChunks(Pp, Program, Ir, Code, Entry, Target, &Blob);
             if (FAILED(hr))
                 Ok = FALSE;
         }

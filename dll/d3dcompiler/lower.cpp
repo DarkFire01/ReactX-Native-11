@@ -336,6 +336,7 @@ HcIr::NewNode(
 {
     Nodes.emplace_back();
     Nodes.back().Kind = Kind;
+    Nodes.back().Site = Site;
     return (UINT)Nodes.size() - 1;
 }
 
@@ -670,6 +671,7 @@ HcLowerer::Emit(
 
     Id = (UINT)Ir.Insts.size();
     Ir.Insts.push_back(Inst);
+    Ir.Insts[Id].Site = Ir.Site;
     for (UINT Lane = 0; Lane < Inst.Width; Lane++)
     {
         UINT Value = Ir.NewValue(HcValueInst);
@@ -3432,7 +3434,11 @@ HcLowerer::Inline(
     Frames.push_back(Frame);
     CallStack.push_back(Function);
 
-    Statement(Function->Body);
+    {
+        HcCallScope Call(Ir, Function);
+
+        Statement(Function->Body);
+    }
 
     CallStack.pop_back();
     Frames.pop_back();
@@ -5073,6 +5079,8 @@ HcLowerer::Statement(
     if (Stmt == nullptr || !State.Reachable || Failed)
         return;
 
+    HcSiteScope Scope(Ir, Stmt);
+
     switch (Stmt->Kind)
     {
         case HcStmtEmpty:
@@ -5160,6 +5168,9 @@ HcLowerer::Return(
     /* Copied because evaluating the value may inline calls that grow the frame list */
     HC_FRAME Frame = Frames.back();
 
+    if (Frames.size() == 1)
+        Ir.ReturnSite = Ir.Site;
+
     if (Stmt->Expr != nullptr)
     {
         HC_VALUES Value = Expr(Stmt->Expr);
@@ -5231,6 +5242,7 @@ HcLowerer::Conditional(
     ElseState = State;
 
     Block = Outer;
+    Ir.Nodes[Node].EndSite = Ir.Site;
     Merge(Node, Condition, ThenState, ElseState, FALSE);
 }
 
@@ -5304,7 +5316,11 @@ HcLowerer::IfStatement(
         Flat = !HasLoopExit(Stmt->Body, FALSE) && !HasLoopExit(Stmt->Else, FALSE);
 
     Conditional(
-        Condition, Flat, [&]() { Statement(Stmt->Body); }, [&]() { Statement(Stmt->Else); });
+        Condition, Flat, [&]() { Statement(Stmt->Body); },
+        [&]() {
+            Statement(Stmt->Else);
+            HcSiteAtEnd(Ir, Stmt);
+        });
 }
 
 VOID
@@ -6749,6 +6765,7 @@ HcLowerer::Run(
     HC_VALUES Result;
 
     Ir.Entry = Ir.NewBlock();
+    Ir.SiteFunction = Entry;
     Block = Ir.Entry;
     PushCse();
 

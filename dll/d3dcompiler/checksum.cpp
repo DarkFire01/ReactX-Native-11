@@ -133,3 +133,29 @@ HcHashDebugData(
 {
     HcHashWithLengthWords(Data, Size, (Size * 16) | 0xF, (Size * 4) | 0x10000000, Digest);
 }
+
+VOID
+HcHashMd5(
+    _In_reads_bytes_(Size) const BYTE* Data,
+    _In_ UINT Size,
+    _Out_writes_bytes_(16) BYTE* Digest)
+{
+    UINT State[4] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 };
+    BYTE Tail[128];
+    UINT Whole = Size & ~63u;
+    UINT Left = Size - Whole;
+    UINT TailSize = Left < 56 ? 64 : 128;
+    UINT64 Bits = (UINT64)Size * 8;
+
+    for (UINT Offset = 0; Offset < Whole; Offset += 64)
+        HcMd5Block(State, Data + Offset);
+
+    memset(Tail, 0, sizeof(Tail));
+    memcpy(Tail, Data + Whole, Left);
+    Tail[Left] = 0x80;
+    memcpy(Tail + TailSize - 8, &Bits, sizeof(Bits));
+    for (UINT Offset = 0; Offset < TailSize; Offset += 64)
+        HcMd5Block(State, Tail + Offset);
+
+    memcpy(Digest, State, sizeof(State));
+}

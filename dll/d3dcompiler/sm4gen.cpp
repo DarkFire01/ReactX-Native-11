@@ -49,6 +49,8 @@ struct HC_VINST
     std::vector<UINT> Dest;
     std::vector<UINT> Src;
     BOOL OnZero = FALSE;
+    /* Debug position, an index into HcIr::Sites */
+    UINT Site = HC_NONE;
 };
 
 /* Where one scalar lives */
@@ -98,6 +100,7 @@ private:
     VOID LinearizeNodes(_In_ UINT Block);
     VOID EmitPhiMoves(_In_ const std::vector<HC_IR_PHI>& Phis, _In_ UINT Input);
     VOID LoopEdgeMoves(_In_ UINT LoopNode, _In_ UINT Edge, _In_ BOOL Exit);
+    VOID MarkSites(_In_ size_t First, _In_ UINT Site);
     UINT NewTemp(VOID);
     VOID GatherOperands(_In_ UINT Inst);
     UINT SourceKey(_In_ UINT Value);
@@ -1566,6 +1569,19 @@ HcCodegen::LoopEdgeMoves(
         EmitPhiMoves(Loop.Phis, Edge + 1);
 }
 
+/* Gives the instructions queued since First the site when they have none yet */
+VOID
+HcCodegen::MarkSites(
+    _In_ size_t First,
+    _In_ UINT Site)
+{
+    for (size_t Index = First; Index < Code.size(); Index++)
+    {
+        if (Code[Index].Site == HC_NONE)
+            Code[Index].Site = Site;
+    }
+}
+
 VOID
 HcCodegen::Linearize(
     _In_ UINT Block)
@@ -1583,6 +1599,7 @@ HcCodegen::LinearizeNodes(
     {
         HC_IR_NODE& Node = Ir.Nodes[NodeId];
         HC_VINST Entry;
+        size_t First = Code.size();
 
         switch (Node.Kind)
         {
@@ -1597,6 +1614,7 @@ HcCodegen::LinearizeNodes(
                     GatherOperands(Node.Inst);
                 Entry.Kind = HcVOp;
                 Entry.Inst = Node.Inst;
+                Entry.Site = Inst.Site;
                 Code.push_back(Entry);
                 break;
             }
@@ -1619,7 +1637,12 @@ HcCodegen::LinearizeNodes(
                 Entry.OnZero = Node.OnZero;
                 Code.push_back(Entry);
                 Linearize(Node.Then);
-                EmitPhiMoves(Node.Phis, 0);
+                {
+                    size_t Merge = Code.size();
+
+                    EmitPhiMoves(Node.Phis, 0);
+                    MarkSites(Merge, Node.EndSite);
+                }
 
                 {
                     size_t Mark = Code.size();
@@ -1628,7 +1651,12 @@ HcCodegen::LinearizeNodes(
                     Else.Kind = HcVElse;
                     Code.push_back(Else);
                     Linearize(Node.Else);
-                    EmitPhiMoves(Node.Phis, 1);
+                    {
+                        size_t Merge = Code.size();
+
+                        EmitPhiMoves(Node.Phis, 1);
+                        MarkSites(Merge, Node.EndSite);
+                    }
                     if (Code.size() == Mark + 1)
                         Code.pop_back();
                 }
@@ -1778,6 +1806,8 @@ HcCodegen::LinearizeNodes(
             default:
                 break;
         }
+
+        MarkSites(First, Node.Kind == HcNodeInst ? Ir.Insts[Node.Inst].Site : Node.Site);
     }
 }
 
@@ -4243,6 +4273,7 @@ HcCodegen::Emit(
     {
         const HC_VINST& Entry = Code[Position];
 
+        Out.Sites.push_back({ (UINT)Instruction.size() + 2, Entry.Site });
         switch (Entry.Kind)
         {
             case HcVCall:
@@ -4592,6 +4623,7 @@ HcCodegen::BuildPhase(
     EmitDeclarations();
     Deferred.clear();
     Emit(0, (UINT)Code.size());
+    Out.Sites.push_back({ (UINT)Instruction.size() + 2, Ir.ReturnSite });
     Begin(D3D10_SB_OPCODE_RET);
     End();
 

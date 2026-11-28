@@ -1,0 +1,98 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Source positions lowering attaches to instructions for debug information
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#include "ir.hpp"
+
+/* The expression a statement reports next to its own span */
+static HC_LOCATION
+HcSiteExpression(
+    _In_ const HC_STMT* Stmt,
+    _In_ const HC_LOCATION& Whole)
+{
+    switch (Stmt->Kind)
+    {
+        case HcStmtExpr:
+            return Stmt->Expr != nullptr ? Stmt->Expr->Location : Whole;
+
+        case HcStmtDecl:
+            for (const HC_VARIABLE* Variable : Stmt->Variables)
+            {
+                if (Variable->Init != nullptr)
+                    return Variable->Init->Location;
+            }
+            return Whole;
+
+        case HcStmtIf:
+        case HcStmtWhile:
+        case HcStmtDo:
+        case HcStmtFor:
+        case HcStmtSwitch:
+            return Stmt->Condition != nullptr ? Stmt->Condition->Location : Whole;
+
+        default:
+            return Whole;
+    }
+}
+
+static UINT
+HcAddSite(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_LOCATION& Statement,
+    _In_ const HC_LOCATION& Expression)
+{
+    HC_IR_SITE Site;
+
+    Site.Statement = Statement;
+    Site.Expression = Expression;
+    Site.Function = Ir.SiteFunction;
+    Site.Caller = Ir.SiteCaller;
+    Ir.Sites.push_back(Site);
+    return (UINT)Ir.Sites.size() - 1;
+}
+
+HcSiteScope::HcSiteScope(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_STMT* Stmt)
+    : Owner(Ir), Saved(Ir.Site)
+{
+    HC_LOCATION Whole;
+
+    /* Blocks hand the position on to the statements they hold */
+    if (Stmt->Kind == HcStmtBlock || Stmt->Kind == HcStmtEmpty)
+        return;
+
+    Whole = Stmt->HeaderLocation.Line != 0 ? Stmt->HeaderLocation : Stmt->Location;
+    Ir.Site = HcAddSite(Ir, Whole, HcSiteExpression(Stmt, Whole));
+}
+
+HcCallScope::HcCallScope(
+    _Inout_ HcIr& Ir,
+    _In_ HC_FUNCTION* Callee)
+    : Owner(Ir), Site(Ir.Site), Caller(Ir.SiteCaller), Function(Ir.SiteFunction)
+{
+    Ir.SiteCaller = Ir.Site;
+    Ir.SiteFunction = Callee;
+}
+
+HcCallScope::~HcCallScope(VOID)
+{
+    Owner.Site = Site;
+    Owner.SiteCaller = Caller;
+    Owner.SiteFunction = Function;
+}
+
+VOID
+HcSiteAtEnd(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_STMT* Stmt)
+{
+    HC_LOCATION End = Stmt->Location;
+
+    End.Line = End.EndLine;
+    End.Column = End.EndColumn;
+    Ir.Site = HcAddSite(Ir, End, End);
+}

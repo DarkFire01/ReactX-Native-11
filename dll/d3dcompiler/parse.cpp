@@ -1955,6 +1955,7 @@ HcParser::ParseStatement(VOID)
         Statement->Condition = ParseExpression();
         if (Statement->Condition == nullptr || !ExpectPunct(")"))
             return nullptr;
+        Statement->HeaderLocation = SpanFrom(Start);
         Statement->Condition = ToCondition(Statement->Condition);
         Statement->Body = ParseStatement();
         if (Statement->Body == nullptr)

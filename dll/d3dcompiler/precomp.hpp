@@ -78,6 +78,13 @@ HcHashDebugData(
     _In_ UINT Size,
     _Out_writes_bytes_(16) BYTE* Digest);
 
+/* Plain RFC 1321 digest */
+VOID
+HcHashMd5(
+    _In_reads_bytes_(Size) const BYTE* Data,
+    _In_ UINT Size,
+    _Out_writes_bytes_(16) BYTE* Digest);
+
 /* ID3DBlob backed by a heap buffer */
 class HcBlob final : public ID3DBlob
 {
