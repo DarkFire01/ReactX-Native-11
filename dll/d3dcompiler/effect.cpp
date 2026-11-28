@@ -111,6 +111,13 @@ HcFxBuilder::ConvertType(
         case HcShapeScalar:
         case HcShapeVector:
         case HcShapeMatrix:
+            /* Effects keep only 32 bit components */
+            if (Type->Base == HcBaseDouble || Type->Base >= HcBaseMin16Float)
+            {
+                Diag.Error(&Location, 0, "Unexpected component type");
+                Failed = TRUE;
+                return nullptr;
+            }
             return NumericType(Type, Offset);
 
         case HcShapeArray:
