@@ -110,6 +110,8 @@ private:
     VOID WidenOutputs(VOID);
     BOOL AssignSlots(VOID);
     VOID PackSignature(_Inout_ std::vector<HC_IR_ELEMENT>& Elements, _In_ BOOL PerRegister, _In_ BOOL Targets);
+    BOOL Schedule(_In_ UINT Block);
+    VOID PlaceOutputs(_In_ UINT Before);
     VOID Linearize(_In_ UINT Block);
     VOID LinearizeNodes(_In_ UINT Block);
     VOID EmitPhiMoves(_In_ const std::vector<HC_IR_PHI>& Phis, _In_ UINT Input);
@@ -201,6 +203,10 @@ private:
     std::set<UINT> Paired;
     /* Function bodies met while emitting, as their id and range of linear code */
     std::vector<std::array<UINT, 3>> Deferred;
+    /* A scheduled block: each output element goes after this many of its nodes */
+    UINT ScheduledBlock = HC_NONE;
+    std::vector<std::pair<UINT, UINT>> OutputSlots;
+    size_t NextOutputSlot = 0;
 };
 
 static UINT
@@ -2121,6 +2127,317 @@ HcCodegen::MarkSites(
     }
 }
 
+/*
+ * Orders a block without control flow the way the reference does: the roots (results nobody reads,
+ * side effects and output writes) in program order, each after the work it reads. The inputs of an
+ * instruction go cheapest first, and a producer whose last pending reader becomes ready is followed
+ * by that reader at once.
+ */
+BOOL
+HcCodegen::Schedule(
+    _In_ UINT Block)
+{
+    struct HC_SCHED_ITEM
+    {
+        UINT Node = HC_NONE;
+        std::vector<UINT> Parents;
+        std::vector<UINT> Children;
+        INT Weight = 0;
+        UINT Mark = HC_NONE;
+        BOOL Done = FALSE;
+        BOOL Root = FALSE;
+    };
+    std::vector<HC_SCHED_ITEM> Items;
+    std::vector<UINT> ItemOf(Ir.Insts.size(), HC_NONE);
+    std::vector<UINT> Dead;
+    std::vector<UINT> Order;
+    std::vector<UINT> Depth;
+    std::vector<UINT> ElementOf;
+    std::function<VOID(UINT, UINT, UINT&)> MarkAncestors;
+    std::function<VOID(UINT)> Place;
+    std::function<VOID(UINT)> FollowLoneChild;
+    BOOL WritesMemory = FALSE;
+    BOOL ReadsMemory = FALSE;
+
+    /* Shader models 1 to 3 order their outputs differently; double halves are kept as they were lowered */
+    if (Target.Stage == 'h' || Target.Stage == 'g' || Target.LegacyMajor != 0 || Ir.Doubles || !Ir.Indexables.empty())
+        return FALSE;
+
+    for (UINT NodeId : Ir.Blocks[Block].Nodes)
+    {
+        const HC_IR_NODE& Node = Ir.Nodes[NodeId];
+
+        if (Node.Kind != HcNodeInst)
+            return FALSE;
+
+        const HC_IR_INST& Inst = Ir.Insts[Node.Inst];
+
+        if (Inst.Dead)
+        {
+            Dead.push_back(NodeId);
+            continue;
+        }
+        switch (Inst.Op)
+        {
+            case HcIrStoreUavTyped:
+            case HcIrStoreRaw:
+            case HcIrStoreStructured:
+            case HcIrAtomic:
+            case HcIrImmAtomic:
+            case HcIrAllocCounter:
+            case HcIrConsumeCounter:
+            case HcIrSync:
+                WritesMemory = TRUE;
+                break;
+
+            case HcIrLdUavTyped:
+                ReadsMemory = TRUE;
+                break;
+
+            case HcIrLdRaw:
+            case HcIrLdStructured:
+                if (Inst.Resource != HC_NONE &&
+                    (Ir.Resources[Inst.Resource].Shared || HcIsUavType(Ir.Resources[Inst.Resource].Type)))
+                {
+                    ReadsMemory = TRUE;
+                }
+                break;
+
+            default:
+                break;
+        }
+        ItemOf[Node.Inst] = (UINT)Items.size();
+        Items.emplace_back();
+        Items.back().Node = NodeId;
+    }
+    /* Loads could pass the stores before them */
+    if (WritesMemory && ReadsMemory)
+        return FALSE;
+
+    auto AddParent = [&](UINT Item, UINT Value) {
+        const HC_IR_VALUE& Info = Ir.Values[Ir.Resolve(Value)];
+
+        if (Info.Kind == HcValueInst && ItemOf[Info.Inst] != HC_NONE)
+            Items[Item].Parents.push_back(ItemOf[Info.Inst]);
+        if (Info.Index != HC_NONE)
+        {
+            const HC_IR_VALUE& Index = Ir.Values[Ir.Resolve(Info.Index)];
+
+            if (Index.Kind == HcValueInst && ItemOf[Index.Inst] != HC_NONE)
+                Items[Item].Parents.push_back(ItemOf[Index.Inst]);
+        }
+    };
+
+    for (UINT Item = 0; Item < Items.size(); Item++)
+    {
+        for (UINT Arg : Ir.Insts[Ir.Nodes[Items[Item].Node].Inst].Args)
+            AddParent(Item, Arg);
+    }
+
+    /* Each output element is one copy at the end in register order, after any earlier copy into the same register */
+    {
+        std::vector<UINT> Elements;
+        UINT Previous = HC_NONE;
+        UINT PreviousElement = HC_NONE;
+
+        for (const HC_IR_OUTPUT& Write : *WriteList)
+        {
+            if (std::find(Elements.begin(), Elements.end(), Write.Element) == Elements.end())
+                Elements.push_back(Write.Element);
+        }
+        std::stable_sort(Elements.begin(), Elements.end(), [&](UINT Left, UINT Right) {
+            const HC_IR_ELEMENT& A = (*OutList)[Left];
+            const HC_IR_ELEMENT& B = (*OutList)[Right];
+
+            if (A.Register != B.Register)
+                return A.Register < B.Register;
+            return A.FirstComponent < B.FirstComponent;
+        });
+        for (UINT Element : Elements)
+        {
+            UINT Item = (UINT)Items.size();
+
+            Items.emplace_back();
+            ElementOf.resize(Items.size(), HC_NONE);
+            ElementOf[Item] = Element;
+            for (const HC_IR_OUTPUT& Write : *WriteList)
+            {
+                if (Write.Element != Element)
+                    continue;
+                AddParent(Item, Write.Value);
+                if (Write.Index != HC_NONE)
+                    AddParent(Item, Write.Index);
+            }
+            if (Previous != HC_NONE && (*OutList)[PreviousElement].Register == (*OutList)[Element].Register)
+                Items[Item].Parents.push_back(Previous);
+            Previous = Item;
+            PreviousElement = Element;
+        }
+    }
+
+    for (UINT Item = 0; Item < Items.size(); Item++)
+    {
+        std::vector<UINT>& Parents = Items[Item].Parents;
+
+        std::sort(Parents.begin(), Parents.end());
+        Parents.erase(std::unique(Parents.begin(), Parents.end()), Parents.end());
+        for (UINT Parent : Parents)
+            Items[Parent].Children.push_back(Item);
+    }
+
+    /* Very long chains are cut into separate roots */
+    Depth.assign(Items.size(), 0);
+    for (UINT Item = 0; Item < Items.size(); Item++)
+    {
+        for (UINT Parent : Items[Item].Parents)
+            Depth[Item] = std::max(Depth[Item], Depth[Parent] + 1);
+        if (Depth[Item] > 128)
+        {
+            Depth[Item] = 0;
+            Items[Item].Root = TRUE;
+        }
+        if (Items[Item].Children.empty())
+            Items[Item].Root = TRUE;
+    }
+
+    MarkAncestors = [&](UINT Item, UINT Owner, UINT& Count) {
+        for (;;)
+        {
+            if (Items[Item].Mark == Owner)
+                return;
+            Count++;
+            Items[Item].Mark = Owner;
+            if (Items[Item].Parents.size() != 1)
+            {
+                for (UINT Parent : Items[Item].Parents)
+                    MarkAncestors(Parent, Owner, Count);
+                return;
+            }
+            Item = Items[Item].Parents[0];
+        }
+    };
+
+    Place = [&](UINT Item) {
+        std::vector<UINT>& Parents = Items[Item].Parents;
+
+        if (Items[Item].Done)
+            return;
+
+        /* Cost of an input: pending work over its tree that reads finished values lowers it, pending
+           work elsewhere that reads into its tree raises it */
+        for (UINT Parent : Parents)
+        {
+            UINT Count = 0;
+            INT Score = 0;
+
+            MarkAncestors(Parent, Parent, Count);
+            for (const HC_SCHED_ITEM& Other : Items)
+            {
+                if (Other.Done)
+                    continue;
+                for (UINT Input : Other.Parents)
+                {
+                    if (Other.Mark == Parent)
+                    {
+                        if (Items[Input].Done)
+                            Score -= 0x10000;
+                    }
+                    else if (Items[Input].Mark == Parent)
+                    {
+                        Score += 0x10000;
+                    }
+                }
+            }
+            Items[Parent].Weight = Score / (INT)(Count + 1);
+        }
+        std::sort(Parents.begin(), Parents.end(), [&](UINT Left, UINT Right) {
+            if (Items[Left].Weight != Items[Right].Weight)
+                return Items[Left].Weight < Items[Right].Weight;
+            return Left < Right;
+        });
+        for (UINT Index = 0; Index < Parents.size(); Index++)
+            Place(Parents[Index]);
+        if (Items[Item].Done)
+            return;
+        Items[Item].Done = TRUE;
+        Order.push_back(Item);
+        for (UINT Index = 0; Index < Items[Item].Parents.size(); Index++)
+            FollowLoneChild(Items[Item].Parents[Index]);
+    };
+
+    FollowLoneChild = [&](UINT Item) {
+        UINT Pending = HC_NONE;
+
+        for (UINT Child : Items[Item].Children)
+        {
+            if (Items[Child].Done)
+                continue;
+            if (Pending != HC_NONE)
+                return;
+            Pending = Child;
+        }
+        if (Pending == HC_NONE)
+            return;
+        for (UINT Parent : Items[Pending].Parents)
+        {
+            if (!Items[Parent].Done)
+                return;
+        }
+        Place(Pending);
+        FollowLoneChild(Pending);
+    };
+
+    {
+        std::vector<UINT> Roots;
+
+        for (UINT Item = 0; Item < Items.size(); Item++)
+        {
+            if (Items[Item].Root)
+                Roots.push_back(Item);
+        }
+        for (UINT Root : Roots)
+            Place(Root);
+    }
+
+    Ir.Blocks[Block].Nodes.clear();
+    OutputSlots.clear();
+    NextOutputSlot = 0;
+    for (UINT Item : Order)
+    {
+        if (Items[Item].Node != HC_NONE)
+            Ir.Blocks[Block].Nodes.push_back(Items[Item].Node);
+        else
+            OutputSlots.emplace_back((UINT)Ir.Blocks[Block].Nodes.size(), ElementOf[Item]);
+    }
+    Ir.Blocks[Block].Nodes.insert(Ir.Blocks[Block].Nodes.end(), Dead.begin(), Dead.end());
+    ScheduledBlock = Block;
+    return TRUE;
+}
+
+/* Writes the output elements of a scheduled block that go after its first Before nodes */
+VOID
+HcCodegen::PlaceOutputs(
+    _In_ UINT Before)
+{
+    while (NextOutputSlot < OutputSlots.size() && OutputSlots[NextOutputSlot].first <= Before)
+    {
+        HC_VINST Entry;
+
+        Entry.Kind = HcVOutput;
+        Entry.Site = Ir.ReturnSite;
+        for (UINT Index = 0; Index < WriteList->size(); Index++)
+        {
+            if ((*WriteList)[Index].Element != OutputSlots[NextOutputSlot].second)
+                continue;
+            Entry.Dest.push_back(Index);
+            Entry.Src.push_back(LocalPoint((*WriteList)[Index].Value));
+        }
+        if (!Entry.Dest.empty())
+            Code.push_back(Entry);
+        NextOutputSlot++;
+    }
+}
+
 VOID
 HcCodegen::Linearize(
     _In_ UINT Block)
@@ -2134,6 +2451,10 @@ VOID
 HcCodegen::LinearizeNodes(
     _In_ UINT Block)
 {
+    UINT Position = 0;
+
+    if (Block == ScheduledBlock)
+        PlaceOutputs(0);
     for (UINT NodeId : Ir.Blocks[Block].Nodes)
     {
         HC_IR_NODE& Node = Ir.Nodes[NodeId];
@@ -2349,6 +2670,8 @@ HcCodegen::LinearizeNodes(
         }
 
         MarkSites(First, Node.Kind == HcNodeInst ? Ir.Insts[Node.Inst].Site : Node.Site);
+        if (Block == ScheduledBlock)
+            PlaceOutputs(++Position);
     }
 }
 
@@ -5368,53 +5691,67 @@ HcCodegen::BuildPhase(
     /* Index copies the early output writes need go with the next instruction reading through them, the others
        with the writes */
     GatherScopes.emplace_back();
-    First = Code.size();
-    for (UINT& Value : Early.Src)
-        Value = LocalPoint(Value);
-    if (!Early.Src.empty())
-        Code.push_back(Early);
-    EarlyEnd = Code.size();
-    LinearizeNodes(EntryBlock);
-    for (size_t Index = First; Index < EarlyEnd; Index++)
+    ScheduledBlock = HC_NONE;
+    WriteIndex.assign(WriteList->size(), HC_NONE);
+    if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION) && Schedule(EntryBlock))
     {
-        UINT CopySite = ReturnSite;
-
-        if (Code[Index].Site != HC_NONE)
-            continue;
-        if (Code[Index].Kind == HcVMove && !Code[Index].Dest.empty())
+        /* Each output element is written where the schedule put it */
+        First = Code.size();
+        LinearizeNodes(EntryBlock);
+        PlaceOutputs(HC_NONE);
+        ScheduledBlock = HC_NONE;
+        MarkSites(First, ReturnSite);
+        GatherScopes.pop_back();
+    }
+    else
+    {
+        First = Code.size();
+        for (UINT& Value : Early.Src)
+            Value = LocalPoint(Value);
+        if (!Early.Src.empty())
+            Code.push_back(Early);
+        EarlyEnd = Code.size();
+        LinearizeNodes(EntryBlock);
+        for (size_t Index = First; Index < EarlyEnd; Index++)
         {
-            UINT Temp = Code[Index].Dest[0];
-            auto Through = [&](UINT Value) { return Value < Ir.Values.size() && Ir.Values[Value].Index == Temp; };
+            UINT CopySite = ReturnSite;
 
-            for (size_t Later = EarlyEnd; Later < Code.size(); Later++)
+            if (Code[Index].Site != HC_NONE)
+                continue;
+            if (Code[Index].Kind == HcVMove && !Code[Index].Dest.empty())
             {
-                const HC_VINST& Entry = Code[Later];
-                BOOL Reads = std::any_of(Entry.Src.begin(), Entry.Src.end(), Through);
+                UINT Temp = Code[Index].Dest[0];
+                auto Through = [&](UINT Value) { return Value < Ir.Values.size() && Ir.Values[Value].Index == Temp; };
 
-                if (Entry.Kind == HcVOp)
-                    Reads = Reads || std::any_of(Ir.Insts[Entry.Inst].Args.begin(), Ir.Insts[Entry.Inst].Args.end(), Through);
-                if (Reads)
+                for (size_t Later = EarlyEnd; Later < Code.size(); Later++)
                 {
-                    if (Entry.Site != HC_NONE)
-                        CopySite = Entry.Site;
-                    break;
+                    const HC_VINST& Entry = Code[Later];
+                    BOOL Reads = std::any_of(Entry.Src.begin(), Entry.Src.end(), Through);
+
+                    if (Entry.Kind == HcVOp)
+                        Reads = Reads || std::any_of(Ir.Insts[Entry.Inst].Args.begin(), Ir.Insts[Entry.Inst].Args.end(), Through);
+                    if (Reads)
+                    {
+                        if (Entry.Site != HC_NONE)
+                            CopySite = Entry.Site;
+                        break;
+                    }
                 }
             }
+            Code[Index].Site = CopySite;
         }
-        Code[Index].Site = CopySite;
+        First = Code.size();
+        for (UINT& Value : Final.Src)
+            Value = LocalPoint(Value);
+        for (UINT Write : Final.Dest)
+        {
+            if ((*WriteList)[Write].Index != HC_NONE)
+                WriteIndex[Write] = LocalIndex((*WriteList)[Write].Index);
+        }
+        GatherScopes.pop_back();
+        Code.push_back(Final);
+        MarkSites(First, ReturnSite);
     }
-    First = Code.size();
-    for (UINT& Value : Final.Src)
-        Value = LocalPoint(Value);
-    WriteIndex.assign(WriteList->size(), HC_NONE);
-    for (UINT Write : Final.Dest)
-    {
-        if ((*WriteList)[Write].Index != HC_NONE)
-            WriteIndex[Write] = LocalIndex((*WriteList)[Write].Index);
-    }
-    GatherScopes.pop_back();
-    Code.push_back(Final);
-    MarkSites(First, ReturnSite);
 
     Allocate();
 
