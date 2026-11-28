@@ -5,13 +5,17 @@ nt_add_usermode_dll(d3dcompiler_47
         checksum.cpp
         container.cpp
         diag.cpp
+        directive.cpp
         disasm.cpp
         disasm4.cpp
         disasm9.cpp
         disasminfo.cpp
         disasmpdb.cpp
         disasmtext.cpp
+        include.cpp
+        lexer.cpp
         parts.cpp
+        preproc.cpp
         rdef.cpp
         reflect.cpp
         sm4decode.cpp
