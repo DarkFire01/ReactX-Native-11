@@ -7,61 +7,76 @@
 
 #include "gen.hpp"
 
-/* Splits names like ps_4_0, vs_5_0 or ps_4_0_level_9_1 into stage and model */
-static BOOL
-HcParseTarget(
+/* Returned when a compile succeeded but warnings were treated as errors */
+#define HC_E_WARNINGS_AS_ERRORS ((HRESULT)0x88760B59L)
+
+/* Flags D3DCompile refuses outright */
+#define HC_FLAGS1_INVALID 0xDF0301C0u
+#define HC_FLAGS1_DEBUG_NAMES (D3DCOMPILE_DEBUG_NAME_FOR_SOURCE | D3DCOMPILE_DEBUG_NAME_FOR_BINARY)
+
+/* How the compiler can handle a target name */
+enum HC_TARGET_KIND
+{
+    HcTargetUnknown,
+    HcTargetShader,
+    HcTargetLibrary,
+    HcTargetEffect,
+    HcTargetOther,
+};
+
+/* Profile names D3DCompile accepts */
+static const PCSTR HcProfiles[] = {
+    "cs_4_0", "cs_4_1", "cs_5_0", "cs_5_1", "ds_5_0", "ds_5_1", "gs_4_0", "gs_4_1", "gs_5_0", "gs_5_1", "hs_5_0",
+    "hs_5_1", "lib_4_0", "lib_4_1", "lib_4_0_level_9_1", "lib_4_0_level_9_1_vs_only", "lib_4_0_level_9_1_ps_only",
+    "lib_4_0_level_9_3", "lib_4_0_level_9_3_vs_only", "lib_4_0_level_9_3_ps_only", "lib_5_0", "ps.1.0", "ps.1.1",
+    "ps.1.2", "ps.1.3", "ps.1.4", "ps.2.0", "ps.2.a", "ps.2.b", "ps.2.sw", "ps.2.x", "ps.3.0", "ps.3.sw", "ps_1_0",
+    "ps_1_1", "ps_1_2", "ps_1_3", "ps_1_4", "ps_2_0", "ps_2_a", "ps_2_b", "ps_2_sw", "ps_3_0", "ps_3_sw", "ps_4_0",
+    "ps_4_0_level_9_1", "ps_4_0_level_9_3", "ps_4_0_level_9_0", "ps_4_1", "ps_5_0", "ps_5_1", "rootsig_1_0",
+    "rootsig_1_1", "tx_1_0", "vs.1.0", "vs.1.1", "vs.2.0", "vs.2.a", "vs.2.sw", "vs.2.x", "vs.3.0", "vs.3.sw", "vs_1_0",
+    "vs_1_1", "vs_2_0", "vs_2_a", "vs_2_sw", "vs_3_0", "vs_3_sw", "vs_4_0", "vs_4_0_level_9_1", "vs_4_0_level_9_3",
+    "vs_4_0_level_9_0", "vs_4_1", "vs_5_0", "vs_5_1",
+};
+
+static HC_TARGET_KIND
+HcClassifyTarget(
     _In_opt_z_ PCSTR Name,
     _Out_ HC_TARGET* Target)
 {
+    BOOL Known = FALSE;
     std::string Text;
 
     *Target = HC_TARGET();
     if (Name == nullptr)
-        return FALSE;
+        return HcTargetUnknown;
 
     Text = Name;
-    if (Text.size() < 6 || Text[1] != 's' || Text[2] != '_' || Text[4] != '_')
-        return FALSE;
+    if (Text == "fx_2_0" || Text == "fx_4_0" || Text == "fx_4_1" || Text == "fx_5_0")
+        return HcTargetEffect;
 
-    switch (Text[0])
+    for (PCSTR Profile : HcProfiles)
     {
-        case 'v':
-        case 'p':
-        case 'g':
-        case 'h':
-        case 'd':
-        case 'c':
-            Target->Stage = Text[0];
-            break;
-        default:
-            return FALSE;
+        if (Text == Profile)
+            Known = TRUE;
     }
 
-    if (Text[3] < '4' || Text[3] > '5' || Text[5] < '0' || Text[5] > '1')
-        return FALSE;
+    if (!Known)
+        return HcTargetUnknown;
+    if (Text.compare(0, 4, "lib_") == 0)
+        return HcTargetLibrary;
 
+    /* What this compiler generates so far: SM4 and SM5 vertex, pixel and compute shaders */
+    if (Text.size() != 6 || Text[1] != 's' || Text[2] != '_' || Text[4] != '_')
+        return HcTargetOther;
+
+    Target->Stage = Text[0];
     Target->Major = Text[3] - '0';
     Target->Minor = Text[5] - '0';
+    if (Target->Major < 4 || Target->Major > 5 || (Target->Major == 5 && Target->Minor != 0))
+        return HcTargetOther;
+    if (Target->Stage != 'v' && Target->Stage != 'p' && Target->Stage != 'c')
+        return HcTargetOther;
 
-    if (Text.size() == 6)
-    {
-        if (Target->Major == 5 && Target->Minor == 1)
-            return FALSE;
-        if ((Target->Stage == 'h' || Target->Stage == 'd') && Target->Major < 5)
-            return FALSE;
-        if (Target->Stage == 'c' && Target->Major < 5)
-            return FALSE;
-        return TRUE;
-    }
-
-    if (Text.compare(6, 7, "_level_") == 0 && Target->Major == 4 && Target->Minor == 0 &&
-        (Target->Stage == 'v' || Target->Stage == 'p'))
-    {
-        Target->Level9 = TRUE;
-        return FALSE;
-    }
-
-    return FALSE;
+    return HcTargetShader;
 }
 
 /* Default values of uniforms laid out the way the constant buffer stores them */
@@ -92,6 +107,22 @@ HcFillDefaults(
     }
 }
 
+/* Reports a message without a location and hands the blob back like the reference does */
+static HRESULT
+HcFailEarly(
+    _In_ HRESULT Result,
+    _In_ UINT Number,
+    _In_z_ PCSTR Text,
+    _Out_opt_ ID3DBlob** ppErrorMsgs)
+{
+    HcDiagnostics Diag;
+
+    Diag.Error(nullptr, Number, "%s", Text);
+    if (ppErrorMsgs != nullptr)
+        Diag.ToBlob(ppErrorMsgs);
+    return Result;
+}
+
 static HRESULT
 HcCompileShader(
     _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
@@ -101,7 +132,7 @@ HcCompileShader(
     _In_opt_ ID3DInclude* pInclude,
     _In_opt_z_ LPCSTR pEntrypoint,
     _In_ const HC_TARGET& Target,
-    _Out_ ID3DBlob** ppCode,
+    _Out_opt_ ID3DBlob** ppCode,
     _Out_opt_ ID3DBlob** ppErrorMsgs)
 {
     HcDiagnostics Diag;
@@ -111,7 +142,8 @@ HcCompileShader(
     HC_FUNCTION* Entry = nullptr;
     HcIr Ir;
     HC_SHADER_CODE Code;
-    BOOL Ok;
+    ID3DBlob* Blob = nullptr;
+    BOOL Ok = FALSE;
     HRESULT hr;
 
     Diag.SetWarningsAreErrors((Target.Flags1 & D3DCOMPILE_WARNINGS_ARE_ERRORS) != 0);
@@ -131,70 +163,86 @@ HcCompileShader(
     hr = Pp.Initialize(Input);
     if (SUCCEEDED(hr))
     {
-        Ok = HcParseProgram(Pp, Diag, Program);
-        Pp.Finish();
-    }
-    else
-    {
-        Ok = FALSE;
+        if (Target.Flags1 & HC_FLAGS1_INVALID)
+        {
+            Diag.Error(nullptr, 0, "D3DCompile: Invalid flags specified");
+            hr = HC_E_INVALIDCALL;
+        }
+        else if ((Target.Flags1 & HC_FLAGS1_DEBUG_NAMES) == HC_FLAGS1_DEBUG_NAMES)
+        {
+            Diag.Error(nullptr, 0, "D3DCompile: cannot specify source and binary debug names");
+            hr = HC_E_INVALIDCALL;
+        }
+        else if (pEntrypoint == nullptr)
+        {
+            Diag.Error(nullptr, 0, "D3DCompile: pEntrypoint pointer is invalid");
+            hr = HC_E_INVALIDCALL;
+        }
     }
 
-    if (Ok && pEntrypoint != nullptr)
+    if (SUCCEEDED(hr))
     {
-        for (HC_FUNCTION* Function : Program.Functions)
+        Ok = HcParseProgram(Pp, Diag, Program);
+        Pp.Finish();
+
+        if (Ok)
         {
-            if (Function->Name == pEntrypoint && Function->Defined)
+            for (HC_FUNCTION* Function : Program.Functions)
             {
-                Entry = Function;
-                break;
+                if (Function->Name == pEntrypoint && Function->Defined)
+                {
+                    Entry = Function;
+                    break;
+                }
+            }
+
+            if (Entry == nullptr)
+            {
+                Diag.Error(nullptr, 3501, "'%s': entrypoint not found", pEntrypoint);
+                Ok = FALSE;
             }
         }
 
-        if (Entry == nullptr)
+        if (Ok)
         {
-            Diag.Error(nullptr, 3501, "'%s': entrypoint not found", pEntrypoint);
-            Ok = FALSE;
+            HcFillDefaults(Program);
+            Ok = HcLowerProgram(Program, Entry, Target, Diag, Ir) && Diag.GetRealErrorCount() == 0;
         }
-    }
-    else if (Ok)
-    {
-        Diag.Error(nullptr, 3501, "'%s': entrypoint not found", "");
-        Ok = FALSE;
+
+        if (Ok)
+        {
+            HcOptimize(Ir, Target);
+            Ok = HcGenerateCode(Program, Ir, Entry, Target, Diag, Code);
+        }
+
+        if (Ok)
+        {
+            hr = HcBuildContainer(Program, Ir, Code, Target, &Blob);
+            if (FAILED(hr))
+                Ok = FALSE;
+        }
+
+        if (!Ok && SUCCEEDED(hr))
+            hr = E_FAIL;
     }
 
-    if (Ok)
+    /* Warnings turned into errors fail the call only after the shader was built */
+    if (SUCCEEDED(hr) && Diag.GetErrorCount() != 0)
+        hr = HC_E_WARNINGS_AS_ERRORS;
+
+    if (SUCCEEDED(hr) && ppCode != nullptr)
     {
-        HcFillDefaults(Program);
-        Ok = HcLowerProgram(Program, Entry, Target, Diag, Ir) && Diag.GetErrorCount() == 0;
+        *ppCode = Blob;
+        Blob = nullptr;
     }
 
-    if (Ok)
-    {
-        HcOptimize(Ir, Target);
-        Ok = HcGenerateCode(Program, Ir, Entry, Target, Diag, Code);
-    }
-
-    if (Ok)
-    {
-        hr = HcBuildContainer(Program, Ir, Code, Target, ppCode);
-        if (FAILED(hr))
-            Ok = FALSE;
-    }
+    if (Blob != nullptr)
+        Blob->Release();
 
     if (ppErrorMsgs != nullptr)
         Diag.ToBlob(ppErrorMsgs);
 
-    if (!Ok)
-    {
-        if (*ppCode != nullptr)
-        {
-            (*ppCode)->Release();
-            *ppCode = nullptr;
-        }
-        return FAILED(hr) && hr != E_FAIL ? hr : E_FAIL;
-    }
-
-    return S_OK;
+    return hr;
 }
 
 extern "C"
@@ -217,6 +265,7 @@ D3DCompile2(
     _Out_opt_ ID3DBlob** ppErrorMsgs)
 {
     HC_TARGET Target;
+    HC_TARGET_KIND Kind;
     std::string SourceName;
 
     if (ppCode != nullptr)
@@ -227,18 +276,26 @@ D3DCompile2(
     if ((SecondaryDataFlags & ~7u) != 0 || (SecondaryDataFlags == 0 && (pSecondaryData != nullptr || SecondaryDataSize != 0)))
         return E_INVALIDARG;
 
-    if (ppCode == nullptr)
-        return E_INVALIDARG;
-
-    if (!HcParseTarget(pTarget, &Target))
+    Kind = HcClassifyTarget(pTarget, &Target);
+    if (Kind == HcTargetUnknown)
     {
-        HcDiagnostics Diag;
+        std::string Text = HcFormat("unrecognized compiler target '%s'", pTarget != nullptr ? pTarget : "(null)");
 
-        Diag.Error(nullptr, 3501, "'%s': invalid or unsupported target", pTarget != nullptr ? pTarget : "");
-        if (ppErrorMsgs != nullptr)
-            Diag.ToBlob(ppErrorMsgs);
-        return E_FAIL;
+        return HcFailEarly(HC_E_INVALIDCALL, 3506, Text.c_str(), ppErrorMsgs);
     }
+
+    if (Kind == HcTargetLibrary && pEntrypoint != nullptr)
+    {
+        return HcFailEarly(HC_E_INVALIDCALL, 3713,
+                           "D3DCompile: Entry point cannot be specified for a library (mark library entry points with "
+                           "the export keyword)",
+                           ppErrorMsgs);
+    }
+
+    /* Effects, libraries, root signatures and the older models are not generated yet */
+    if (Kind != HcTargetShader)
+        return HcFailEarly(E_NOTIMPL, 3506, HcFormat("compiler target '%s' is not supported yet", pTarget).c_str(),
+                           ppErrorMsgs);
 
     Target.Flags1 = Flags1;
     Target.Flags2 = Flags2;

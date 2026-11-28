@@ -2832,7 +2832,7 @@ HcCodegen::Run(VOID)
     Out.TempCount = Temps;
     Out.Stat[HcStatTemps] = Temps;
     (VOID)Body2;
-    return Diag.GetErrorCount() == 0;
+    return Diag.GetRealErrorCount() == 0;
 }
 
 BOOL

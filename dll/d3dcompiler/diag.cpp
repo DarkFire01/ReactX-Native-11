@@ -200,9 +200,13 @@ HcDiagnostics::WarningV(
     if (WarningsAreErrors && Flags != 0)
     {
         if (ErrorCount == 0)
+        {
             Error(Where, HC_ERROR_WARNING_PROMOTED, "warning treated as error");
+            PromotedCount++;
+        }
 
         ErrorCount++;
+        PromotedCount++;
         Emit(Where, Number, "error", Format, Arguments);
         return;
     }
@@ -210,6 +214,7 @@ HcDiagnostics::WarningV(
     if (Level == HC_WARNING_LEVEL_ERROR)
     {
         ErrorCount++;
+        PromotedCount++;
         Emit(Where, Number, "error", Format, Arguments);
         return;
     }

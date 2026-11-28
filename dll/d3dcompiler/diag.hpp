@@ -70,6 +70,8 @@ public:
     const std::map<UINT, UINT>& GetWarningTable(VOID) const { return WarningStates; }
 
     UINT GetErrorCount(VOID) const { return ErrorCount; }
+    /* Errors that did not come from warnings turned into errors */
+    UINT GetRealErrorCount(VOID) const { return ErrorCount - PromotedCount; }
     UINT GetWarningCount(VOID) const { return WarningCount; }
     BOOL HasMessages(VOID) const { return !Messages.empty(); }
 
@@ -88,6 +90,7 @@ private:
     std::vector<std::map<UINT, UINT>> SavedStates;
     UINT ErrorCount = 0;
     UINT WarningCount = 0;
+    UINT PromotedCount = 0;
     BOOL WarningsAreErrors = FALSE;
 };
 

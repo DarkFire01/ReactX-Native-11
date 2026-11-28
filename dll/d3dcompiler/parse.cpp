@@ -2611,7 +2611,7 @@ HcParser::Run(VOID)
     for (HC_BUFFER* Buffer : Program.Buffers)
         HcLayoutBuffer(Buffer);
 
-    return !Fatal && Diag.GetErrorCount() == 0;
+    return !Fatal && Diag.GetRealErrorCount() == 0;
 }
 
 BOOL
