@@ -21,6 +21,7 @@
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
+#include <d3d12shader.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -782,6 +783,28 @@ HkReflectLines(
                                                              Bind.ReturnType,
                                                              Bind.Dimension,
                                                              Bind.NumSamples) });
+    }
+
+    /* Shader model 5.1 bindings carry a register space and range id only D3D12 reflection shows */
+    if ((Desc.Version & 0xFF) == 0x51)
+    {
+        ComPtr<ID3D12ShaderReflection> Reflection12;
+
+        hr = HkRef.Reflect(Code->GetBufferPointer(), Code->GetBufferSize(), IID_ID3D12ShaderReflection,
+                           reinterpret_cast<void**>(Reflection12.GetAddressOf()));
+        Lines.push_back({ "reflect12", HkHr(hr) });
+        for (UINT Index = 0; SUCCEEDED(hr) && Index < Desc.BoundResources; Index++)
+        {
+            D3D12_SHADER_INPUT_BIND_DESC Bind;
+
+            if (FAILED(Reflection12->GetResourceBindingDesc(Index, &Bind)))
+                continue;
+            Lines.push_back({ HkFormat("res%u.d3d12", Index), HkFormat("name %s point %u count %u space %u id %u",
+                                                                       Bind.Name, Bind.BindPoint, Bind.BindCount,
+                                                                       Bind.Space, Bind.uID) });
+        }
+        if (SUCCEEDED(hr))
+            Lines.push_back({ "requires12", HkFormat("%llX", Reflection12->GetRequiresFlags()) });
     }
 
     for (UINT Index = 0; Index < Desc.InputParameters; Index++)
