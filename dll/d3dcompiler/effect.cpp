@@ -791,7 +791,16 @@ HcCompileEffect(
     UINT Version = strcmp(pTarget, "fx_5_0") == 0 ? 50 : strcmp(pTarget, "fx_4_1") == 0 ? 41 : 40;
     HRESULT hr;
 
-    Diag.SetWarningsAreErrors((Flags1 & D3DCOMPILE_WARNINGS_ARE_ERRORS) != 0);
+    /* D3D9 effects use a binary of their own that is not written yet */
+    if (strcmp(pTarget, "fx_2_0") == 0)
+    {
+        Diag.Error(nullptr, 3506, "compiler target '%s' is not supported yet", pTarget);
+        if (ppErrorMsgs != nullptr)
+            Diag.ToBlob(ppErrorMsgs);
+        return E_NOTIMPL;
+    }
+
+    /* Effects keep warnings as warnings, D3DCOMPILE_WARNINGS_ARE_ERRORS has no effect on them */
     Diag.Warning(nullptr, 4717, "Effects deprecated for D3DCompiler_47");
 
     Input.Source = pSrcData;
