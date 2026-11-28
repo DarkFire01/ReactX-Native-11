@@ -22,65 +22,6 @@ HcClearOutputs(
 extern "C"
 HRESULT
 WINAPI
-D3DCompile2(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_opt_ LPCSTR pSourceName,
-    _In_opt_ const D3D_SHADER_MACRO* pDefines,
-    _In_opt_ ID3DInclude* pInclude,
-    _In_ LPCSTR pEntrypoint,
-    _In_ LPCSTR pTarget,
-    _In_ UINT Flags1,
-    _In_ UINT Flags2,
-    _In_ UINT SecondaryDataFlags,
-    _In_reads_bytes_opt_(SecondaryDataSize) LPCVOID pSecondaryData,
-    _In_ SIZE_T SecondaryDataSize,
-    _Out_ ID3DBlob** ppCode,
-    _Out_opt_ ID3DBlob** ppErrorMsgs)
-{
-    return HcClearOutputs(ppCode, ppErrorMsgs);
-}
-
-extern "C"
-HRESULT
-WINAPI
-D3DCompile(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_opt_ LPCSTR pSourceName,
-    _In_opt_ const D3D_SHADER_MACRO* pDefines,
-    _In_opt_ ID3DInclude* pInclude,
-    _In_opt_ LPCSTR pEntrypoint,
-    _In_ LPCSTR pTarget,
-    _In_ UINT Flags1,
-    _In_ UINT Flags2,
-    _Out_ ID3DBlob** ppCode,
-    _Out_opt_ ID3DBlob** ppErrorMsgs)
-{
-    return D3DCompile2(pSrcData, SrcDataSize, pSourceName, pDefines, pInclude, pEntrypoint, pTarget, Flags1, Flags2, 0,
-                       nullptr, 0, ppCode, ppErrorMsgs);
-}
-
-extern "C"
-HRESULT
-WINAPI
-D3DCompileFromFile(
-    _In_ LPCWSTR pFileName,
-    _In_opt_ const D3D_SHADER_MACRO* pDefines,
-    _In_opt_ ID3DInclude* pInclude,
-    _In_ LPCSTR pEntrypoint,
-    _In_ LPCSTR pTarget,
-    _In_ UINT Flags1,
-    _In_ UINT Flags2,
-    _Out_ ID3DBlob** ppCode,
-    _Out_opt_ ID3DBlob** ppErrorMsgs)
-{
-    return HcClearOutputs(ppCode, ppErrorMsgs);
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DAssemble(
     _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
     _In_ SIZE_T SrcDataSize,

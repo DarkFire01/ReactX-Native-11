@@ -3,6 +3,7 @@ nt_add_usermode_dll(d3dcompiler_47
     SOURCES
         blob.cpp
         checksum.cpp
+        compile.cpp
         container.cpp
         diag.cpp
         directive.cpp
@@ -12,15 +13,23 @@ nt_add_usermode_dll(d3dcompiler_47
         disasminfo.cpp
         disasmpdb.cpp
         disasmtext.cpp
+        dxbcgen.cpp
         include.cpp
+        intrin.cpp
         lexer.cpp
+        lower.cpp
+        opt.cpp
+        parse.cpp
         parts.cpp
         preproc.cpp
         preprocess.cpp
         rdef.cpp
         reflect.cpp
+        sema.cpp
         sm4decode.cpp
-        stubs.cpp)
+        sm4gen.cpp
+        stubs.cpp
+        types.cpp)
 
 target_link_libraries(d3dcompiler_47 PRIVATE dxguid uuid)
 
