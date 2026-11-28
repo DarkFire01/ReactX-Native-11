@@ -1238,8 +1238,174 @@ ScCheckKeyedMutex(
     Check.CheckName = Name;
 }
 
+/* nv12: the hand off of OBS's texture encoders, a shared NV12 frame copied into the encoder's own texture */
+
+constexpr BYTE ScLuma = 64;
+constexpr BYTE ScChromaU = 128;
+constexpr BYTE ScChromaV = 191;
+
+/* Reads both planes of an NV12 texture on its device; counts texels that differ from the expected values */
+static
+HRESULT
+ScReadNv12(
+    _In_ ID3D11Device* Device,
+    _In_ ID3D11Texture2D* Texture,
+    _Out_ std::string& Summary)
+{
+    ComPtr<ID3D11DeviceContext> Context;
+    ComPtr<ID3D11Texture2D> Staging;
+    D3D11_MAPPED_SUBRESOURCE Mapped;
+    D3D11_TEXTURE2D_DESC Desc;
+    const BYTE* Row;
+    UINT LumaWrong = 0;
+    UINT ChromaWrong = 0;
+    BYTE FirstY;
+    BYTE FirstU;
+    BYTE FirstV;
+    UINT X;
+    UINT Y;
+    CHAR Text[160];
+    HRESULT hr;
+
+    Summary.clear();
+    Texture->GetDesc(&Desc);
+    Desc.Usage = D3D11_USAGE_STAGING;
+    Desc.BindFlags = 0;
+    Desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Desc.MiscFlags = 0;
+    hr = Device->CreateTexture2D(&Desc, nullptr, &Staging);
+    if (FAILED(hr))
+        return hr;
+
+    Device->GetImmediateContext(&Context);
+    Context->CopyResource(Staging.Get(), Texture);
+    hr = Context->Map(Staging.Get(), 0, D3D11_MAP_READ, 0, &Mapped);
+    if (FAILED(hr))
+        return hr;
+
+    for (Y = 0; Y < Desc.Height; Y++)
+    {
+        Row = static_cast<const BYTE*>(Mapped.pData) + Y * Mapped.RowPitch;
+        for (X = 0; X < Desc.Width; X++)
+            LumaWrong += (Row[X] != ScLuma);
+    }
+    for (Y = 0; Y < Desc.Height / 2; Y++)
+    {
+        Row = static_cast<const BYTE*>(Mapped.pData) + (Desc.Height + Y) * Mapped.RowPitch;
+        for (X = 0; X < Desc.Width; X += 2)
+            ChromaWrong += (Row[X] != ScChromaU) || (Row[X + 1] != ScChromaV);
+    }
+
+    FirstY = static_cast<const BYTE*>(Mapped.pData)[0];
+    FirstU = static_cast<const BYTE*>(Mapped.pData)[Desc.Height * Mapped.RowPitch];
+    FirstV = static_cast<const BYTE*>(Mapped.pData)[Desc.Height * Mapped.RowPitch + 1];
+    Context->Unmap(Staging.Get(), 0);
+
+    sprintf_s(Text, "y %u uv %u,%u, wrong luma %u of %u, wrong chroma %u of %u",
+              FirstY, FirstU, FirstV, LumaWrong, Desc.Width * Desc.Height, ChromaWrong, Desc.Width * Desc.Height / 4);
+    Summary = Text;
+    return S_OK;
+}
+
+static
+VOID
+ScCheckNv12(
+    _In_ ShareCheck& Check)
+{
+    static const FLOAT LumaColor[4] = { ScLuma / 255.0f, 0.0f, 0.0f, 0.0f };
+    static const FLOAT ChromaColor[4] = { ScChromaU / 255.0f, ScChromaV / 255.0f, 0.0f, 0.0f };
+    ComPtr<ID3D11Device> Creator;
+    ComPtr<ID3D11Device> Opener;
+    ComPtr<ID3D11DeviceContext> CreatorContext;
+    ComPtr<ID3D11DeviceContext> OpenerContext;
+    ComPtr<ID3D11Texture2D> Frame;
+    ComPtr<ID3D11Texture2D> Opened;
+    ComPtr<ID3D11Texture2D> EncoderInput;
+    ComPtr<ID3D11RenderTargetView> LumaView;
+    ComPtr<ID3D11RenderTargetView> ChromaView;
+    ComPtr<IDXGIKeyedMutex> CreatorMutex;
+    ComPtr<IDXGIKeyedMutex> OpenerMutex;
+    ComPtr<IDXGIResource> Resource;
+    D3D11_RENDER_TARGET_VIEW_DESC ViewDesc = {};
+    D3D11_TEXTURE2D_DESC Desc = {};
+    HANDLE Handle = NULL;
+    std::string Summary;
+    HRESULT hr;
+
+    if (!Check.Expect(SUCCEEDED(Check.MakeDevice(&Creator)), "creator device") ||
+        !Check.Expect(SUCCEEDED(Check.MakeDevice(&Opener)), "opener device"))
+    {
+        return;
+    }
+    Creator->GetImmediateContext(&CreatorContext);
+    Opener->GetImmediateContext(&OpenerContext);
+
+    /* What OBS makes for a texture encoder: NV12, rendered to plane by plane, shared under a keyed mutex */
+    Desc.Width = ScWidth;
+    Desc.Height = ScHeight;
+    Desc.MipLevels = 1;
+    Desc.ArraySize = 1;
+    Desc.Format = DXGI_FORMAT_NV12;
+    Desc.SampleDesc.Count = 1;
+    Desc.Usage = D3D11_USAGE_DEFAULT;
+    Desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    Desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    hr = Creator->CreateTexture2D(&Desc, nullptr, &Frame);
+    Check.ReportResult("create", hr);
+    if (FAILED(hr))
+        return;
+
+    ViewDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    ViewDesc.Format = DXGI_FORMAT_R8_UNORM;
+    Check.ReportResult("luma_view", Creator->CreateRenderTargetView(Frame.Get(), &ViewDesc, &LumaView));
+    ViewDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    Check.ReportResult("chroma_view", Creator->CreateRenderTargetView(Frame.Get(), &ViewDesc, &ChromaView));
+    if (!LumaView || !ChromaView)
+        return;
+
+    Frame.As(&CreatorMutex);
+    Frame.As(&Resource);
+    Check.ReportResult("shared_handle", Resource->GetSharedHandle(&Handle));
+    Check.ReportResult("creator_acquire_0", CreatorMutex->AcquireSync(0, INFINITE));
+    CreatorContext->ClearRenderTargetView(LumaView.Get(), LumaColor);
+    CreatorContext->ClearRenderTargetView(ChromaView.Get(), ChromaColor);
+    ScFinish(Creator.Get());
+
+    hr = ScReadNv12(Creator.Get(), Frame.Get(), Summary);
+    Check.ReportResult("creator_read", hr);
+    Check.Report("creator_planes", "%s", Summary.c_str());
+    Check.ReportResult("creator_release_1", CreatorMutex->ReleaseSync(1));
+
+    /* The encoder's device opens the frame, takes key 1 and copies it into its own input texture */
+    hr = Opener->OpenSharedResource(Handle, IID_PPV_ARGS(&Opened));
+    Check.ReportResult("open", hr);
+    if (FAILED(hr))
+        return;
+    Opened.As(&OpenerMutex);
+    Check.ReportResult("opener_acquire_1", OpenerMutex->AcquireSync(1, INFINITE));
+
+    hr = ScReadNv12(Opener.Get(), Opened.Get(), Summary);
+    Check.ReportResult("opened_read", hr);
+    Check.Report("opened_planes", "%s", Summary.c_str());
+
+    Desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Desc.MiscFlags = 0;
+    hr = Opener->CreateTexture2D(&Desc, nullptr, &EncoderInput);
+    Check.ReportResult("encoder_input", hr);
+    if (SUCCEEDED(hr))
+    {
+        OpenerContext->CopyResource(EncoderInput.Get(), Opened.Get());
+        ScFinish(Opener.Get());
+        hr = ScReadNv12(Opener.Get(), EncoderInput.Get(), Summary);
+        Check.ReportResult("encoder_read", hr);
+        Check.Report("encoder_planes", "%s", Summary.c_str());
+    }
+    Check.ReportResult("opener_release_0", OpenerMutex->ReleaseSync(0));
+}
+
 static const CheckInfo Checks[] =
 {
+    { "nv12", ScCheckNv12 },
     { "kmt", ScCheckKmt },
     { "nt", ScCheckNt },
     { "lifetime", ScCheckLifetime },
