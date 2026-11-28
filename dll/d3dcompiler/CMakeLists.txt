@@ -17,6 +17,7 @@ nt_add_usermode_dll(d3dcompiler_47
         disasmtext.cpp
         disasmtrace.cpp
         dxbcgen.cpp
+        graph.cpp
         include.cpp
         intrin.cpp
         lexer.cpp

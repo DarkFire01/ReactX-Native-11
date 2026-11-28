@@ -207,6 +207,8 @@ HcBoundModule::~HcBoundModule(VOID)
 {
     if (Module != nullptr)
         Module->Release();
+    if (Graph != nullptr)
+        Graph->Release();
 
     DeleteCriticalSection(&Lock);
 }

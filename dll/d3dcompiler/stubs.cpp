@@ -44,16 +44,6 @@ D3DCreateLinker(
     return E_NOTIMPL;
 }
 
-extern "C"
-HRESULT
-WINAPI
-D3DCreateFunctionLinkingGraph(
-    _In_ UINT uFlags,
-    _Out_ ID3D11FunctionLinkingGraph** ppFunctionLinkingGraph)
-{
-    return E_NOTIMPL;
-}
-
 /* Exported by ordinal 2 and does nothing in release builds */
 extern "C"
 VOID
