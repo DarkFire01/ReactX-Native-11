@@ -3220,6 +3220,9 @@ HcLowerer::Method(
         Inst.Offsets[0] = Offsets[0];
         Inst.Offsets[1] = Offsets[1];
         Inst.Offsets[2] = Offsets[2];
+        /* An offset argument is encoded even when it is zero */
+        if (HasOffset && Op != HcIrResInfo && Op != HcIrBufInfo)
+            Inst.Aux2 |= 0x80000000u;
         Inst.ArgCount = (UCHAR)Args.size();
         for (size_t Index = 0; Index < Args.size(); Index++)
         {
@@ -3242,7 +3245,6 @@ HcLowerer::Method(
     if (Sampler != HC_NONE)
         Ir.Resources[Sampler].Used = TRUE;
     (VOID)Element;
-    (VOID)HasOffset;
 
     switch (Node->Intrinsic)
     {

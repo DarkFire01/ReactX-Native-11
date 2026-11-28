@@ -2337,7 +2337,8 @@ HcCodegen::EmitOp(
     auto TextureOffsets = [&]() {
         std::vector<UINT> Extended;
 
-        if (Inst.Offsets[0] != 0 || Inst.Offsets[1] != 0 || Inst.Offsets[2] != 0)
+        if (Inst.Offsets[0] != 0 || Inst.Offsets[1] != 0 || Inst.Offsets[2] != 0 ||
+            ((Inst.Aux2 & 0x80000000u) && Inst.Op != HcIrLdStructured && Inst.Op != HcIrLdRaw))
         {
             Extended.push_back(ENCODE_D3D10_SB_EXTENDED_OPCODE_TYPE(D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS) |
                                ENCODE_IMMEDIATE_D3D10_SB_ADDRESS_OFFSET(D3D10_SB_IMMEDIATE_ADDRESS_OFFSET_U, Inst.Offsets[0]) |
