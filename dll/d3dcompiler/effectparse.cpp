@@ -384,10 +384,11 @@ HcFxParseAssign(
         return FALSE;
     }
 
-    /* The grammar knows these words as types, so they cannot name a state */
+    /* The grammar knows these words as types, so they cannot name a state; the message spans the whole word */
     if (HcFxObjectWord(P.Peek(), &PassKeyword) != HcFxObjectNone && (!Pass || PassKeyword))
     {
-        P.SyntaxError();
+        P.Diag.Error(&P.Peek().Location, 3000, "syntax error: unexpected token '%s'", P.Peek().Text.c_str());
+        P.Fatal = TRUE;
         return FALSE;
     }
 
