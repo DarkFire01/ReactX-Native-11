@@ -7,8 +7,11 @@
 
 #include "ir.hpp"
 
+#include <d3d11TokenizedProgramFormat.hpp>
+
 #include <cmath>
 #include <functional>
+#include <map>
 #include <set>
 
 #define HC_TRUE 0xFFFFFFFFu
@@ -154,6 +157,8 @@ private:
     BOOL AddElements(_In_ const HC_TYPE* Type, _In_ const HC_SEMANTIC& Semantic, _In_ UINT Storage, _In_ BOOL Output,
                      _In_ const HC_LOCATION& Location, _Inout_ HC_VALUES& Values, _Inout_ UINT& NextIndex,
                      _In_ BOOL Inherit);
+    UINT PerVertex(_In_ UINT Value, _In_ UINT Vertex);
+    UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset);
     BOOL MakeElement(_In_ const HC_TYPE* Type, _In_ const std::string& Name, _In_ UINT Index, _In_ UINT Storage,
                      _In_ BOOL Output, _In_ const HC_LOCATION& Location, _Inout_ HC_VALUES& Values);
 
@@ -173,6 +178,7 @@ private:
     std::vector<std::pair<UINT, UINT>> OutputSlots;
     std::vector<HC_FUNCTION*> CallStack;
     std::set<std::pair<UINT, UINT>> PowWarnings;
+    std::map<std::pair<UINT, UINT>, UINT> BufferValues;
 };
 
 /* Ir helpers */
@@ -702,6 +708,23 @@ HcLowerer::LaneOp(
 
     for (const HC_VALUES* Operand : Operands)
         Width = std::max<UINT>(Width, (UINT)Operand->size());
+
+    /* x * -1 is a negation */
+    if (Op == HcIrMul && Operands.size() == 2)
+    {
+        for (UINT Side = 0; Side < 2; Side++)
+        {
+            BOOL Minus = !Operands[Side]->empty();
+
+            for (UINT Value : *Operands[Side])
+            {
+                if (!Ir.IsConst(Value) || Ir.ConstBits(Value) != 0xBF800000u)
+                    Minus = FALSE;
+            }
+            if (Minus)
+                return Lanes(HcIrNeg, *Operands[1 - Side]);
+        }
+    }
 
     /* Constants go last in commutative ops, the way the reference compiler orders them */
     std::vector<const HC_VALUES*> Ordered = Operands;
@@ -1388,11 +1411,7 @@ HcLowerer::UniformAccess(
                     /* Materialize the row now since the matrix layout does not carry over */
                     for (UINT Pick : Offsets)
                     {
-                        UINT Value = Ir.NewValue(HcValueBuffer);
-
-                        Ir.Values[Value].Element = BufferIndex;
-                        Ir.Values[Value].Offset = Offset + Pick;
-                        Values.push_back(Value);
+                        Values.push_back(BufferValue(BufferIndex, Offset + Pick));
                     }
 
                     if (Step == 0 && Dynamic == HC_NONE)
@@ -1468,11 +1487,7 @@ HcLowerer::UniformAccess(
 
                 for (UINT Component : Components)
                 {
-                    UINT Value = Ir.NewValue(HcValueBuffer);
-
-                    Ir.Values[Value].Element = BufferIndex;
-                    Ir.Values[Value].Offset = Offset + HcBufferComponentOffset(Type, Component);
-                    Whole.push_back(Value);
+                    Whole.push_back(BufferValue(BufferIndex, Offset + HcBufferComponentOffset(Type, Component)));
                 }
 
                 if (Dynamic != HC_NONE)
@@ -1493,11 +1508,7 @@ HcLowerer::UniformAccess(
 
         if (Dynamic == HC_NONE)
         {
-            UINT Value = Ir.NewValue(HcValueBuffer);
-
-            Ir.Values[Value].Element = BufferIndex;
-            Ir.Values[Value].Offset = ByteOffset;
-            Values.push_back(Value);
+            Values.push_back(BufferValue(BufferIndex, ByteOffset));
         }
         else
         {
@@ -2955,7 +2966,7 @@ HcLowerer::Method(
     _In_ HC_EXPR* Node)
 {
     UINT Element;
-    UINT Resource = ResourceIndex(Node->Args[0], &Element);
+    UINT Resource;
     UINT Sampler = HC_NONE;
     std::vector<HC_VALUES> Args;
     HC_VALUES Results;
@@ -2966,6 +2977,32 @@ HcLowerer::Method(
     BOOL HasOffset = FALSE;
     INT Offsets[3] = {};
 
+    /* Stream output of geometry shaders */
+    if (Node->Args[0]->Type->Shape == HcShapeObject && Node->Args[0]->Type->Object >= HcObjectPointStream &&
+        Node->Args[0]->Type->Object <= HcObjectTriangleStream)
+    {
+        HC_IR_INST Inst;
+
+        if (Node->Intrinsic == HcMethodAppend)
+        {
+            HC_VALUES Vertex = Expr(Node->Args[1]);
+
+            Inst.Op = HcIrEmit;
+            Inst.ArgCount = 1;
+            Inst.ArgWidth[0] = (UCHAR)std::min<size_t>(Vertex.size(), 255);
+            Inst.Args = Vertex;
+        }
+        else
+        {
+            Inst.Op = HcIrCut;
+        }
+        Inst.Width = 0;
+        Inst.Flags = HC_INST_SIDE_EFFECT;
+        Emit(Inst);
+        return HC_VALUES();
+    }
+
+    Resource = ResourceIndex(Node->Args[0], &Element);
     if (Resource == HC_NONE)
     {
         Diag.Error(&Node->Location, 4500, "resource objects must be global variables");
@@ -4457,6 +4494,56 @@ HcLowerer::MakeElement(
     return TRUE;
 }
 
+/* One value per constant buffer component so repeated reads fold together */
+UINT
+HcLowerer::BufferValue(
+    _In_ UINT Buffer,
+    _In_ UINT Offset)
+{
+    auto Found = BufferValues.find(std::make_pair(Buffer, Offset));
+    UINT Value;
+
+    if (Found != BufferValues.end() && Found->second < Ir.Values.size())
+        return Found->second;
+
+    Value = Ir.NewValue(HcValueBuffer);
+    Ir.Values[Value].Element = Buffer;
+    Ir.Values[Value].Offset = Offset;
+    BufferValues[std::make_pair(Buffer, Offset)] = Value;
+    return Value;
+}
+
+/* The same input read from another vertex, keeping the bool test around it */
+UINT
+HcLowerer::PerVertex(
+    _In_ UINT Value,
+    _In_ UINT Vertex)
+{
+    const HC_IR_VALUE& Info = Ir.Values[Value];
+    UINT Copy;
+
+    if (Info.Kind == HcValueInst)
+    {
+        UINT Source = PerVertex(Ir.Insts[Info.Inst].Args[0], Vertex);
+
+        return Op2(HcIrINe, Source, Ir.Constant(0));
+    }
+
+    if (Info.Kind != HcValueInput)
+        return Value;
+
+    if (Vertex == 0)
+    {
+        Ir.Values[Value].Vertex = 0;
+        return Value;
+    }
+
+    Copy = Ir.NewValue(HcValueInput);
+    Ir.Values[Copy] = Ir.Values[Value];
+    Ir.Values[Copy].Vertex = Vertex;
+    return Copy;
+}
+
 /* Flattens a parameter into signature elements, structs by member semantics */
 BOOL
 HcLowerer::AddElements(
@@ -4608,7 +4695,73 @@ HcLowerer::Run(
         UINT Index = Parameter->Semantic.Index;
 
         if (Parameter->Type->Shape == HcShapeObject)
+        {
+            HC_OBJECT Object = Parameter->Type->Object;
+            HC_VALUES Ignored;
+            UINT Slot = Parameter->Semantic.Index;
+            size_t First = OutputSlots.size();
+            UINT Handle;
+
+            if (Object < HcObjectPointStream || Object > HcObjectTriangleStream)
+                continue;
+
+            /* The stream's vertex type becomes the output signature */
+            if (!AddElements(Parameter->Type->Inner, Parameter->Semantic, 0, TRUE, Parameter->Location, Ignored, Slot, FALSE))
+            {
+                Diag.Error(&Parameter->Location, 3502, "'%s': output parameter '%s' missing semantics", Entry->Name.c_str(),
+                           Parameter->Name.c_str());
+                Failed = TRUE;
+                break;
+            }
+
+            for (size_t Index2 = First; Index2 < OutputSlots.size(); Index2++)
+            {
+                HC_IR_OUTPUT Slot2;
+
+                Slot2.Element = OutputSlots[Index2].first;
+                Slot2.Component = OutputSlots[Index2].second;
+                Ir.StreamSlots.push_back(Slot2);
+            }
+            OutputSlots.resize(First);
+
+            Ir.OutputTopology = Object == HcObjectPointStream ? D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST
+                                : Object == HcObjectLineStream ? D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP
+                                                               : D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+            Handle = Ir.NewValue(HcValueResource);
+            Ir.Values[Handle].Bits = HC_NONE;
+            State.Env[Parameter] = HC_VALUES{ Handle };
             continue;
+        }
+
+        /* Geometry shader vertices: one set of elements read once per vertex */
+        if (Model.Stage == 'g' && Parameter->Type->Shape == HcShapeArray && (Parameter->Storage & HC_STORE_PRIMITIVE))
+        {
+            HC_VALUES First;
+            UINT Vertices = Parameter->Type->Count;
+
+            Ir.InputVertices = Vertices;
+            Ir.InputPrimitive = (Parameter->Storage & HC_STORE_POINT)         ? D3D10_SB_PRIMITIVE_POINT
+                                : (Parameter->Storage & HC_STORE_LINE)        ? D3D10_SB_PRIMITIVE_LINE
+                                : (Parameter->Storage & HC_STORE_TRIANGLE)    ? D3D10_SB_PRIMITIVE_TRIANGLE
+                                : (Parameter->Storage & HC_STORE_LINEADJ)     ? D3D10_SB_PRIMITIVE_LINE_ADJ
+                                                                              : D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
+            if (!AddElements(Parameter->Type->Element, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location,
+                             First, Index, FALSE))
+            {
+                Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Entry->Name.c_str(),
+                           Parameter->Name.c_str());
+                Failed = TRUE;
+                break;
+            }
+
+            for (UINT Vertex = 0; Vertex < Vertices; Vertex++)
+            {
+                for (UINT Value : First)
+                    Values.push_back(PerVertex(Value, Vertex));
+            }
+            State.Env[Parameter] = Values;
+            continue;
+        }
 
         if ((Parameter->Storage & HC_STORE_IN) || !(Parameter->Storage & HC_STORE_OUT))
         {
@@ -4640,6 +4793,7 @@ HcLowerer::Run(
 
     State.Env[Frame.ReturnedKey] = HC_VALUES{ Ir.Constant(0) };
     State.Env[Frame.ValueKey] = Zeroes(Entry->ReturnType);
+    Ir.MaxVertices = Entry->Attributes.MaxVertexCount;
 
     if (!Failed)
         Statement(Entry->Body);
@@ -4683,7 +4837,7 @@ HcLowerer::Run(
         UINT Index = Parameter->Semantic.Index;
         size_t First = OutputSlots.size();
 
-        if (!(Parameter->Storage & HC_STORE_OUT))
+        if (!(Parameter->Storage & HC_STORE_OUT) || Parameter->Type->Shape == HcShapeObject)
             continue;
 
         if (!AddElements(Parameter->Type, Parameter->Semantic, Parameter->Storage, TRUE, Parameter->Location, Ignored,

@@ -52,6 +52,8 @@ struct HC_LOC
     UINT Bits = 0;
     /* Dynamic constant buffer reads keep the index value and the base register */
     BOOL Relative = FALSE;
+    /* Per vertex inputs of geometry and patch stages */
+    UINT Vertex = HC_NONE;
 };
 
 /* Operand token builders */
@@ -874,7 +876,7 @@ HcCodegen::SourceKey(
         case HcValueInput:
             if (Ir.Inputs[Info.Element].Special)
                 return 0x30000000u | Info.Element;
-            return 0x20000000u | Ir.Inputs[Info.Element].Register;
+            return 0x20000000u | Ir.Inputs[Info.Element].Register | ((Info.Vertex + 1) << 12);
         case HcValueBuffer:
             return 0x40000000u | (Info.Element << 16) | (Info.Offset / 16);
         default:
@@ -1050,7 +1052,8 @@ HcCodegen::Linearize(
 
                 if (Inst.Dead)
                     break;
-                if (!HcIsLaneOp(Inst.Op))
+                /* Emit writes each output with its own moves, so its operands may come from anywhere */
+                if (!HcIsLaneOp(Inst.Op) && Inst.Op != HcIrEmit)
                     GatherOperands(Node.Inst);
                 Entry.Kind = HcVOp;
                 Entry.Inst = Node.Inst;
@@ -1455,6 +1458,7 @@ HcCodegen::Where(
             Location2.File = D3D10_SB_OPERAND_TYPE_INPUT;
             Location2.Index = Element.Register;
             Location2.Component = Element.FirstComponent + Info.Offset;
+            Location2.Vertex = Info.Vertex;
             return Location2;
         }
         case HcValueBuffer:
@@ -1609,6 +1613,8 @@ HcCodegen::Source(
     }
 
     Dimension = HcIndexDimension(First.File);
+    if (First.Vertex != HC_NONE)
+        Dimension = D3D10_SB_OPERAND_INDEX_2D;
     if (HcIsScalarFile(First.File))
     {
         Token = HcOperandToken(First.File, Dimension) | ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT);
@@ -1643,6 +1649,11 @@ HcCodegen::Source(
 
     if (Dimension == D3D10_SB_OPERAND_INDEX_1D)
         Instruction.push_back(First.Index);
+    else if (Dimension == D3D10_SB_OPERAND_INDEX_2D && First.Vertex != HC_NONE)
+    {
+        Instruction.push_back(First.Vertex);
+        Instruction.push_back(First.Index);
+    }
     else if (Dimension == D3D10_SB_OPERAND_INDEX_2D)
     {
         Instruction.push_back(First.Index);
@@ -2187,6 +2198,63 @@ HcCodegen::EmitOp(
             return;
         }
 
+        case HcIrEmit:
+        {
+            std::vector<UINT> Dest;
+            std::vector<UINT> Sources;
+
+            /* Write every output the stream vertex covers, then emit it */
+            for (UINT Index2 = 0; Index2 < Inst.Args.size() && Index2 < Ir.StreamSlots.size(); Index2++)
+            {
+                const HC_IR_ELEMENT& Element = Ir.Outputs[Ir.StreamSlots[Index2].Element];
+                UINT Pseudo = Ir.NewValue(HcValueUndef);
+                HC_LOC To;
+
+                To.File = D3D10_SB_OPERAND_TYPE_OUTPUT;
+                To.Index = Element.Register;
+                To.Component = Element.FirstComponent + Ir.StreamSlots[Index2].Component;
+                Placed.resize(Ir.Values.size(), FALSE);
+                Location.resize(Ir.Values.size());
+                Group.resize(Ir.Values.size(), HC_NONE);
+                Placed[Pseudo] = TRUE;
+                Location[Pseudo] = To;
+                Dest.push_back(Pseudo);
+                Sources.push_back(Ir.Insts[Index].Args[Index2]);
+            }
+
+            EmitMove(Dest, Sources);
+            if (Sm5)
+            {
+                Begin(D3D11_SB_OPCODE_EMIT_STREAM);
+                Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_STREAM, D3D10_SB_OPERAND_INDEX_1D) |
+                                      ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+                Instruction.push_back(0);
+            }
+            else
+            {
+                Begin(D3D10_SB_OPCODE_EMIT);
+            }
+            End();
+            Out.Stat[HcStatEmits]++;
+            return;
+        }
+
+        case HcIrCut:
+            if (Sm5)
+            {
+                Begin(D3D11_SB_OPCODE_CUT_STREAM);
+                Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_STREAM, D3D10_SB_OPERAND_INDEX_1D) |
+                                      ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+                Instruction.push_back(0);
+            }
+            else
+            {
+                Begin(D3D10_SB_OPCODE_CUT);
+            }
+            End();
+            Out.Stat[HcStatCuts]++;
+            return;
+
         case HcIrDiscard:
             Begin(D3D10_SB_OPCODE_DISCARD);
             Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(D3D10_SB_INSTRUCTION_TEST_NONZERO);
@@ -2426,6 +2494,21 @@ HcCodegen::EmitDeclarations(VOID)
         End();
     }
 
+    /* Geometry shaders declare inputs per vertex */
+    auto InputOperand = [&](UINT Register, UINT Mask) {
+        if (Target.Stage != 'g')
+        {
+            DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_INPUT, Register }, Mask);
+            return;
+        }
+        Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_INPUT, D3D10_SB_OPERAND_INDEX_2D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                              (Mask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT));
+        Instruction.push_back(Ir.InputVertices);
+        Instruction.push_back(Register);
+    };
+
     /* Inputs by register and component */
     std::vector<HC_IR_ELEMENT*> Inputs;
     for (HC_IR_ELEMENT& Element : Ir.Inputs)
@@ -2513,60 +2596,97 @@ HcCodegen::EmitDeclarations(VOID)
                           Element->SystemValue == D3D_NAME_PRIMITIVE_ID
                       ? D3D10_SB_OPCODE_DCL_INPUT_SGV
                       : D3D10_SB_OPCODE_DCL_INPUT_SIV);
-            DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_INPUT, Element->Register }, Mask);
+            InputOperand(Element->Register, Mask);
             Instruction.push_back(ENCODE_D3D10_SB_NAME(HcSbName(Element->SystemValue)));
             End();
             continue;
         }
 
         Begin(D3D10_SB_OPCODE_DCL_INPUT);
-        DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_INPUT, Element->Register }, Mask);
+        InputOperand(Element->Register, Mask);
         End();
     }
 
-    /* Outputs */
-    std::vector<HC_IR_ELEMENT*> Outputs;
-    for (HC_IR_ELEMENT& Element : Ir.Outputs)
-        Outputs.push_back(&Element);
-    std::stable_sort(Outputs.begin(), Outputs.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
-        if (Left->Register != Right->Register)
-            return Left->Register < Right->Register;
-        return Left->FirstComponent < Right->FirstComponent;
-    });
+    auto EmitOutputs = [&]() {
+        /* Outputs */
+        std::vector<HC_IR_ELEMENT*> Outputs;
+        for (HC_IR_ELEMENT& Element : Ir.Outputs)
+            Outputs.push_back(&Element);
+        std::stable_sort(Outputs.begin(), Outputs.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
+            if (Left->Register != Right->Register)
+                return Left->Register < Right->Register;
+            return Left->FirstComponent < Right->FirstComponent;
+        });
 
-    for (HC_IR_ELEMENT* Element : Outputs)
-    {
-        UINT Mask = ((1u << Element->Components) - 1) << Element->FirstComponent;
-
-        if (Element->Register == HC_NONE)
+        for (HC_IR_ELEMENT* Element : Outputs)
         {
-            D3D10_SB_OPERAND_TYPE File = Element->SystemValue == D3D_NAME_DEPTH ? D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH
-                                         : Element->SystemValue == D3D_NAME_COVERAGE ? D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK
-                                         : Element->SystemValue == D3D_NAME_DEPTH_GREATER_EQUAL
-                                             ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL
-                                         : Element->SystemValue == D3D_NAME_DEPTH_LESS_EQUAL ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL
-                                                                                           : HC_OPERAND_STENCIL_REF;
+            UINT Mask = ((1u << Element->Components) - 1) << Element->FirstComponent;
+
+            if (Element->Register == HC_NONE)
+            {
+                D3D10_SB_OPERAND_TYPE File = Element->SystemValue == D3D_NAME_DEPTH ? D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH
+                                             : Element->SystemValue == D3D_NAME_COVERAGE ? D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK
+                                             : Element->SystemValue == D3D_NAME_DEPTH_GREATER_EQUAL
+                                                 ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL
+                                             : Element->SystemValue == D3D_NAME_DEPTH_LESS_EQUAL ? D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL
+                                                                                               : HC_OPERAND_STENCIL_REF;
+
+                Begin(D3D10_SB_OPCODE_DCL_OUTPUT);
+                Instruction.push_back(HcOperandToken(File, D3D10_SB_OPERAND_INDEX_0D) |
+                                      ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+                End();
+                continue;
+            }
+
+            if (Element->SystemValue != D3D_NAME_UNDEFINED && Element->SystemValue != D3D_NAME_TARGET)
+            {
+                Begin(D3D10_SB_OPCODE_DCL_OUTPUT_SIV);
+                DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_OUTPUT, Element->Register }, Mask);
+                Instruction.push_back(ENCODE_D3D10_SB_NAME(HcSbName(Element->SystemValue)));
+                End();
+                continue;
+            }
 
             Begin(D3D10_SB_OPCODE_DCL_OUTPUT);
-            Instruction.push_back(HcOperandToken(File, D3D10_SB_OPERAND_INDEX_0D) |
-                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
-            End();
-            continue;
-        }
-
-        if (Element->SystemValue != D3D_NAME_UNDEFINED && Element->SystemValue != D3D_NAME_TARGET)
-        {
-            Begin(D3D10_SB_OPCODE_DCL_OUTPUT_SIV);
             DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_OUTPUT, Element->Register }, Mask);
-            Instruction.push_back(ENCODE_D3D10_SB_NAME(HcSbName(Element->SystemValue)));
             End();
-            continue;
         }
 
-        Begin(D3D10_SB_OPCODE_DCL_OUTPUT);
-        DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_OUTPUT, Element->Register }, Mask);
+
+    };
+
+    if (Target.Stage == 'g')
+    {
+        if (Temps != 0)
+        {
+            Begin(D3D10_SB_OPCODE_DCL_TEMPS);
+            Instruction.push_back(Temps);
+            End();
+        }
+
+
+        Begin(D3D10_SB_OPCODE_DCL_GS_INPUT_PRIMITIVE);
+        Instruction.back() |= ENCODE_D3D10_SB_GS_INPUT_PRIMITIVE((D3D10_SB_PRIMITIVE)Ir.InputPrimitive);
         End();
+        if (Sm5)
+        {
+            Begin(D3D11_SB_OPCODE_DCL_STREAM);
+            Instruction.push_back(HcOperandToken(D3D11_SB_OPERAND_TYPE_STREAM, D3D10_SB_OPERAND_INDEX_1D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+            Instruction.push_back(0);
+            End();
+        }
+        Begin(D3D10_SB_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY);
+        Instruction.back() |= ENCODE_D3D10_SB_GS_OUTPUT_PRIMITIVE_TOPOLOGY((D3D10_SB_PRIMITIVE_TOPOLOGY)Ir.OutputTopology);
+        End();
+        EmitOutputs();
+        Begin(D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT);
+        Instruction.push_back(Ir.MaxVertices);
+        End();
+        return;
     }
+
+    EmitOutputs();
 
     if (Temps != 0)
     {
@@ -2797,6 +2917,20 @@ HcCodegen::Run(VOID)
     }
     for (const HC_IR_OUTPUT& Write : Ir.Writes)
         Ir.Outputs[Write.Element].UsedMask |= 1u << Write.Component;
+    for (const HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead || Inst.Op != HcIrEmit)
+            continue;
+        for (UINT Index = 0; Index < Inst.Args.size() && Index < Ir.StreamSlots.size(); Index++)
+            Ir.Outputs[Ir.StreamSlots[Index].Element].UsedMask |= 1u << Ir.StreamSlots[Index].Component;
+    }
+
+    if (Target.Stage == 'g')
+    {
+        Out.Stat[HcStatInputPrimitive] = Ir.InputPrimitive;
+        Out.Stat[HcStatOutputTopology] = Ir.OutputTopology;
+        Out.Stat[HcStatMaxVertices] = Ir.MaxVertices;
+    }
 
     EmitDeclarations();
     Emit();

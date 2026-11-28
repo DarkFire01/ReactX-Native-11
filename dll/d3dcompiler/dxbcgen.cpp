@@ -513,8 +513,10 @@ HcWriteSignature(
     _In_ const std::vector<HC_IR_ELEMENT>& Elements,
     _In_ BOOL Output,
     _In_ BOOL PixelOutput,
+    _In_ BOOL Streams,
     _Out_ HcChunkBuilder& Chunk)
 {
+    UINT Stride = Streams ? 28 : 24;
     std::vector<const HC_IR_ELEMENT*> Sorted;
     UINT List;
 
@@ -533,13 +535,13 @@ HcWriteSignature(
     Chunk.Reserve(8);
     Chunk.Put(0, (UINT)Sorted.size());
     Chunk.Put(4, 8);
-    List = Chunk.Reserve((UINT)Sorted.size() * 24);
+    List = Chunk.Reserve((UINT)Sorted.size() * Stride);
 
     std::map<std::string, UINT> Names;
     for (size_t Index = 0; Index < Sorted.size(); Index++)
     {
         const HC_IR_ELEMENT* Element = Sorted[Index];
-        UINT Record = List + (UINT)Index * 24;
+        UINT Record = List + (UINT)Index * Stride;
         UINT Mask = ((1u << Element->Components) - 1) << Element->FirstComponent;
         UINT Used = (Element->UsedMask << Element->FirstComponent) & Mask;
         UINT NameOffset;
@@ -558,6 +560,13 @@ HcWriteSignature(
         /* Outputs record the components that are never written */
         if (Output)
             Used = 0xF & ~Used;
+
+        /* SM5 geometry outputs start each element with its stream */
+        if (Streams)
+        {
+            Chunk.Put(Record, 0);
+            Record += 4;
+        }
 
         Chunk.Put(Record, NameOffset);
         Chunk.Put(Record + 4, Element->Index);
@@ -608,8 +617,8 @@ HcBuildContainer(
     }
 
     Rdef.Build();
-    HcWriteSignature(Ir.Inputs, FALSE, FALSE, Inputs);
-    HcWriteSignature(Ir.Outputs, TRUE, Target.Stage == 'p', Outputs);
+    HcWriteSignature(Ir.Inputs, FALSE, FALSE, FALSE, Inputs);
+    HcWriteSignature(Ir.Outputs, TRUE, Target.Stage == 'p', Target.Stage == 'g' && Target.Major >= 5, Outputs);
 
     Stat.assign(Target.Major >= 5 ? 37 : 29, 0);
     for (UINT Index = 0; Index < Stat.size() && Index < HcStatFieldCount; Index++)
@@ -619,7 +628,7 @@ HcBuildContainer(
     if (SUCCEEDED(hr))
         hr = Writer.Add(HC_TAG_ISGN, Inputs.Data.data(), Inputs.Size());
     if (SUCCEEDED(hr))
-        hr = Writer.Add(HC_TAG_OSGN, Outputs.Data.data(), Outputs.Size());
+        hr = Writer.Add(Target.Stage == 'g' && Target.Major >= 5 ? HC_TAG_OSG5 : HC_TAG_OSGN, Outputs.Data.data(), Outputs.Size());
     if (SUCCEEDED(hr))
         hr = Writer.Add(Target.Major >= 5 ? HC_TAG_SHEX : HC_TAG_SHDR, Code.Tokens.data(), (UINT)Code.Tokens.size() * sizeof(UINT));
     if (SUCCEEDED(hr))

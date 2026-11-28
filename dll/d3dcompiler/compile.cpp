@@ -64,7 +64,7 @@ HcClassifyTarget(
     if (Text.compare(0, 4, "lib_") == 0)
         return HcTargetLibrary;
 
-    /* What this compiler generates so far: SM4 and SM5 vertex, pixel and compute shaders */
+    /* What this compiler generates so far: SM4 and SM5 vertex, pixel, geometry and compute shaders */
     if (Text.size() != 6 || Text[1] != 's' || Text[2] != '_' || Text[4] != '_')
         return HcTargetOther;
 
@@ -73,7 +73,7 @@ HcClassifyTarget(
     Target->Minor = Text[5] - '0';
     if (Target->Major < 4 || Target->Major > 5 || (Target->Major == 5 && Target->Minor != 0))
         return HcTargetOther;
-    if (Target->Stage != 'v' && Target->Stage != 'p' && Target->Stage != 'c')
+    if (Target->Stage != 'v' && Target->Stage != 'p' && Target->Stage != 'c' && Target->Stage != 'g')
         return HcTargetOther;
 
     return HcTargetShader;

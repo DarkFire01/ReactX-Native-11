@@ -156,6 +156,8 @@ struct HC_IR_VALUE
     UINT Node = HC_NONE;
     /* Inputs that are a system value generated per invocation, like SV_PrimitiveID */
     BOOL Float = TRUE;
+    /* Inputs of primitive or patch stages: which vertex or control point */
+    UINT Vertex = HC_NONE;
 };
 
 struct HC_IR_INST
@@ -315,6 +317,13 @@ public:
     std::vector<UINT> ImmediateConstants;
     /* Indexable temps: component count and register count per array */
     std::vector<std::pair<UINT, UINT>> Indexables;
+
+    /* Geometry shaders: output components in the order Emit instructions list them */
+    std::vector<HC_IR_OUTPUT> StreamSlots;
+    UINT InputPrimitive = 0;
+    UINT InputVertices = 0;
+    UINT OutputTopology = 0;
+    UINT MaxVertices = 0;
 
     std::unordered_map<UINT, UINT> ConstantMap;
 };
