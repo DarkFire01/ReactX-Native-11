@@ -195,8 +195,9 @@ HcPragmaHeader(
     for (const HC_PRAGMA_DEF& Def : Pp.GetPragmaDefs())
     {
         hr = HcAppendLine(Header,
-                          HcFormat("#pragma def (%s, %s, %g, %g, %g, %g)\n", Def.Target->c_str(), Def.Register->c_str(),
-                                   Def.Values[0], Def.Values[1], Def.Values[2], Def.Values[3]),
+                          HcFormat("#pragma def (%s, %s, %s, %s, %s, %s)\n", Def.Target->c_str(), Def.Register->c_str(),
+                                   HcFormatFloat(Def.Values[0]).c_str(), HcFormatFloat(Def.Values[1]).c_str(),
+                                   HcFormatFloat(Def.Values[2]).c_str(), HcFormatFloat(Def.Values[3]).c_str()),
                           0x200);
         if (FAILED(hr))
             return hr;

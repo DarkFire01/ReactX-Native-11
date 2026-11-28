@@ -114,13 +114,13 @@ HcDescribeToken(
         case HcPpUint64:
             return HcFormat("integer '%I64uu64'", Token.Value);
         case HcPpFloat:
-            return HcFormat("float '%g'", Real);
+            return HcFormat("float '%s'", HcFormatFloat(Real).c_str());
         case HcPpHalf:
-            return HcFormat("float '%gh'", Real);
+            return HcFormat("float '%sh'", HcFormatFloat(Real).c_str());
         case HcPpFloatF:
-            return HcFormat("float '%gf'", Real);
+            return HcFormat("float '%sf'", HcFormatFloat(Real).c_str());
         case HcPpDouble:
-            return HcFormat("float '%gl'", Real);
+            return HcFormat("float '%sl'", HcFormatFloat(Real).c_str());
         case HcPpIdentifier:
             return HcFormat("token '%s'", Token.Name->c_str());
         case HcPpString:
@@ -1527,8 +1527,6 @@ HcDirective::Parse(VOID)
             break;
 
         default:
-            Ready = TRUE;
-            Look = Word;
             return Fail();
     }
 

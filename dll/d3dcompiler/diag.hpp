@@ -104,3 +104,8 @@ std::string
 HcFormat(
     _In_z_ _Printf_format_string_ PCSTR Format,
     ...);
+
+/* %g the way the system C runtime prints it: three digit exponents and 1.#INF style specials */
+std::string
+HcFormatFloat(
+    _In_ double Value);

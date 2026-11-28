@@ -42,6 +42,41 @@ HcFormat(
     return Text;
 }
 
+std::string
+HcFormatFloat(
+    _In_ double Value)
+{
+    UINT64 Bits;
+    UINT64 Mantissa;
+    PCSTR Sign;
+    std::string Text;
+    size_t Exponent;
+
+    memcpy(&Bits, &Value, sizeof(Bits));
+    Sign = (Bits >> 63) ? "-" : "";
+    Mantissa = Bits & 0x000FFFFFFFFFFFFFull;
+    if (((Bits >> 52) & 0x7FF) == 0x7FF)
+    {
+        if (Mantissa == 0)
+            return std::string(Sign) + "1.#INF";
+        if ((Bits >> 63) && Mantissa == 0x0008000000000000ull)
+            return "-1.#IND";
+        return std::string(Sign) + ((Mantissa & 0x0008000000000000ull) ? "1.#QNAN" : "1.#SNAN");
+    }
+
+    Text = HcFormat("%g", Value);
+    Exponent = Text.find_first_of("eE");
+    if (Exponent != std::string::npos && Exponent + 2 <= Text.size())
+    {
+        size_t Digits = Text.size() - (Exponent + 2);
+
+        if (Digits < 3)
+            Text.insert(Exponent + 2, 3 - Digits, '0');
+    }
+
+    return Text;
+}
+
 /* File names are kept as UTF-8 and shown in the ANSI code page */
 static std::string
 HcFileForDisplay(
