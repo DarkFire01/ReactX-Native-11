@@ -1176,7 +1176,7 @@ HcParser::ParseBuffer(
     Buffer->Name = Peek().Text;
     Advance();
     ParseSemanticsAndRegisters(&Ignored, &Buffer->Binding);
-    ParseAnnotations(Buffer);
+    HcFxParseBufferStart(*this, Buffer);
     if (!ExpectPunct("{"))
         return;
 

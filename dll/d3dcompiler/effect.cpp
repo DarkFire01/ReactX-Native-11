@@ -368,6 +368,14 @@ HcFxBuilder::AddObject(
     UINT Count;
     const HC_FX_SOURCE* Source = Program.Effect.get();
 
+    if (Source != nullptr &&
+        std::find(Source->BufferObjects.begin(), Source->BufferObjects.end(), Variable) != Source->BufferObjects.end())
+    {
+        Diag.Error(&Variable->Location, 0, "Only numeric variables ('%s') can be added to a cbuffer", Variable->Name.c_str());
+        Failed = TRUE;
+        return FALSE;
+    }
+
     Var.Name = Variable->Name;
     Var.Order = Variable->Order;
     Var.Semantic = Variable->Semantic.Text;

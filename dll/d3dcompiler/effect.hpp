@@ -160,6 +160,9 @@ struct HC_FX_SOURCE
     std::vector<HC_FX_GROUP> Groups;
     UINT LooseGroup = MAXUINT;
     std::vector<const HC_BUFFER*> SharedBuffers;
+    /* Buffer whose declarations are being parsed, and objects declared inside a buffer */
+    const HC_BUFFER* OpenBuffer = nullptr;
+    std::vector<const HC_VARIABLE*> BufferObjects;
 
     HC_FX_VALUE* NewValue(_In_ HC_FX_VALUE_KIND Kind, _In_ const HC_LOCATION& Location);
 };
@@ -274,6 +277,11 @@ VOID
 HcFxParseStateBlocks(
     _Inout_ HcParser& P,
     _In_ HC_VARIABLE* Variable);
+
+VOID
+HcFxParseBufferStart(
+    _Inout_ HcParser& P,
+    _In_ const HC_BUFFER* Buffer);
 
 BOOL
 HcFxParseStrings(

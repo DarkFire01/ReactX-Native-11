@@ -495,6 +495,14 @@ HcFxParseAnnotations(
     _Out_opt_ HC_FX_ANNOTATIONS* Into)
 {
     HC_FX_ANNOTATIONS List;
+    HC_FX_SOURCE& Source = HcFxSource(P);
+
+    /* Objects cannot live in a buffer; the effect compiler reports them */
+    if (Source.OpenBuffer != nullptr && Owner != nullptr && Owner != Source.OpenBuffer &&
+        HcFxElementType(((const HC_VARIABLE*)Owner)->Type)->Shape >= HcShapeObject)
+    {
+        Source.BufferObjects.push_back((const HC_VARIABLE*)Owner);
+    }
 
     if (!P.AcceptPunct("<"))
         return;
@@ -569,6 +577,17 @@ HcFxParseAnnotations(
         *Into = List;
     else if (Owner != nullptr)
         HcFxSource(P).Annotations[Owner] = List;
+}
+
+/* Annotations after a cbuffer name; the declarations that follow belong to the buffer */
+VOID
+HcFxParseBufferStart(
+    _Inout_ HcParser& P,
+    _In_ const HC_BUFFER* Buffer)
+{
+    HcFxSource(P).OpenBuffer = nullptr;
+    HcFxParseAnnotations(P, Buffer, nullptr);
+    HcFxSource(P).OpenBuffer = Buffer;
 }
 
 /* State blocks after a sampler declaration, { ... } or = sampler_state { ... } */
@@ -805,6 +824,7 @@ HcFxParseTopLevel(
 {
     HC_FX_SOURCE& Source = HcFxSource(P);
 
+    Source.OpenBuffer = nullptr;
     if (P.IsWord("technique") || P.IsWord("technique10") || P.IsWord("technique11"))
     {
         if (Source.LooseGroup == MAXUINT)
