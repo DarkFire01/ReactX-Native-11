@@ -45,6 +45,8 @@ private:
 
     HcIr& Ir;
     std::vector<UINT64> PhiKey;
+    /* Hull shader phases write each patch constant register on its own, so their writers stay apart */
+    std::set<UINT> PatchResults;
 };
 
 /* Where the value will sit before registers exist: its producer, input element, buffer register or an immediate */
@@ -63,8 +65,12 @@ HcVectorizer::SourceKey(
         case HcValueInst:
             return (2ull << 60) | Mod | Info.Inst;
         case HcValueInput:
+            if (Info.Index != HC_NONE)
+                return (7ull << 60) | Mod | ((UINT64)(Info.Index & 0xFFFFFF) << 28) | ((UINT64)Info.Space << 24) | Info.Element;
             return (3ull << 60) | Mod | ((UINT64)Info.Space << 40) | ((UINT64)(Info.Vertex + 1) << 20) | Info.Element;
         case HcValueBuffer:
+            if (Info.Index != HC_NONE)
+                return (7ull << 60) | Mod | ((UINT64)(Info.Index & 0xFFFFFF) << 28) | (1ull << 27) | Info.Offset;
             return (4ull << 60) | Mod | ((UINT64)Info.Element << 20) | (Info.Offset / 16);
         case HcValuePhi:
             return (5ull << 60) | Mod | (Value < PhiKey.size() ? PhiKey[Value] : Value);
@@ -107,12 +113,15 @@ HcVectorizer::Available(
 {
     for (UINT Arg : Inst.Args)
     {
-        const HC_IR_VALUE& Info = Ir.Values[Arg];
+        const HC_IR_VALUE* Info = &Ir.Values[Arg];
 
-        if (Info.Kind != HcValueInst)
+        /* A value read through a relative index needs its index first */
+        if (Info->Index != HC_NONE)
+            Info = &Ir.Values[Info->Index];
+        if (Info->Kind != HcValueInst)
             continue;
 
-        auto Found = Positions.find(Info.Inst);
+        auto Found = Positions.find(Info->Inst);
 
         if (Found != Positions.end() && Found->second >= Position)
             return FALSE;
@@ -152,8 +161,13 @@ HcVectorizer::TryBlock(
 
             HC_IR_INST& A = Ir.Insts[Left.Inst];
             HC_IR_INST& B = Ir.Insts[Right.Inst];
+            BOOL Patch = FALSE;
 
-            if (!Compatible(A, B) || !Available(B, First, Positions))
+            for (UINT Lane = 0; Lane < A.Width; Lane++)
+                Patch = Patch || PatchResults.count(A.Result[Lane]) != 0;
+            for (UINT Lane = 0; Lane < B.Width; Lane++)
+                Patch = Patch || PatchResults.count(B.Result[Lane]) != 0;
+            if (Patch || !Compatible(A, B) || !Available(B, First, Positions))
                 continue;
 
             /* B moves up next to A and both become one instruction */
@@ -245,8 +259,16 @@ HcVectorizer::Run(VOID)
             PhiKey[Phi.Result] = ((UINT64)Node << 8) | 0x80 | (Index++ / 4);
     }
 
+    if (!Ir.Phases.empty())
+    {
+        for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+            PatchResults.insert(Ir.Resolve(Write.Value));
+    }
+
     Block(Ir.Entry);
     Block(Ir.PatchEntry);
+    for (const HC_IR_PHASE& Phase : Ir.Phases)
+        Block(Phase.Block);
 }
 
 VOID

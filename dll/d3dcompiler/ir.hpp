@@ -196,6 +196,10 @@ struct HC_IR_VALUE
     BOOL Float = TRUE;
     /* Inputs of primitive or patch stages: which vertex or control point */
     UINT Vertex = HC_NONE;
+    /* Read through a relative index: the value holding it (control point, buffer register or icb row) */
+    UINT Index = HC_NONE;
+    /* Buffer registers a relative constant buffer read may reach from Offset */
+    UINT Reach = 0;
     /* Which register file an input comes from, one of HC_SPACE_* */
     UINT Space = 0;
     /* A double before HcSplitDoubles; constants keep their upper half in High */
@@ -208,6 +212,8 @@ struct HC_IR_VALUE
 #define HC_SPACE_CONTROL_IN 1
 #define HC_SPACE_CONTROL_OUT 2
 #define HC_SPACE_PATCH 3
+/* Columns of the immediate constant buffer an instanced hull shader phase reads by instance */
+#define HC_SPACE_ICB 4
 
 struct HC_IR_INST
 {
@@ -395,6 +401,21 @@ struct HC_IR_OUTPUT
     UINT Element = 0;
     UINT Component = 0;
     UINT Value = HC_NONE;
+    /* Instanced hull shader phases: the instance index picking one of Count registers from Element */
+    UINT Index = HC_NONE;
+    UINT Count = 1;
+};
+
+/* A fork or join phase of a hull shader's patch function */
+struct HC_IR_PHASE
+{
+    UINT Block = HC_NONE;
+    /* Indices into HcIr::PatchWrites */
+    std::vector<UINT> Writes;
+    BOOL Join = FALSE;
+    UINT Instances = 1;
+    /* The special input element of the instance ID */
+    UINT InstanceInput = HC_NONE;
 };
 
 class HcIr
@@ -437,6 +458,9 @@ public:
     std::vector<HC_IR_ELEMENT> Patch;
     std::vector<HC_IR_OUTPUT> PatchWrites;
     UINT PatchEntry = HC_NONE;
+    /* The patch function split into phases, and the empty join phases declared UAVs leave behind */
+    std::vector<HC_IR_PHASE> Phases;
+    UINT EmptyJoins = 0;
     UINT InputControlPoints = 0;
     UINT OutputControlPoints = 0;
     UINT Domain = 0;
@@ -568,6 +592,16 @@ VOID
 HcOptimize(
     _Inout_ HcIr& Ir,
     _In_ const HC_TARGET& Target);
+
+/* Splits a hull shader's patch function into fork and join phases */
+VOID
+HcSplitPatchPhases(
+    _Inout_ HcIr& Ir);
+
+/* Puts the work of instanced phases that does not depend on the instance first */
+VOID
+HcSchedulePatchPhases(
+    _Inout_ HcIr& Ir);
 
 /* Merges independent lane ops that read the same registers into wider ones */
 VOID

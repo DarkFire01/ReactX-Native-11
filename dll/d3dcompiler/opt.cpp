@@ -47,6 +47,8 @@ HcWalkAll(
 {
     HcWalkBlock(Ir, Ir.Entry, Visit);
     HcWalkBlock(Ir, Ir.PatchEntry, Visit);
+    for (const HC_IR_PHASE& Phase : std::vector<HC_IR_PHASE>(Ir.Phases))
+        HcWalkBlock(Ir, Phase.Block, Visit);
 }
 
 /* Phis whose inputs are all the same value or the phi itself disappear */
@@ -125,6 +127,11 @@ HcResolveAll(
         Write.Value = Ir.Resolve(Write.Value);
     for (HC_IR_OUTPUT& Write : Ir.PatchWrites)
         Write.Value = Ir.Resolve(Write.Value);
+    for (HC_IR_VALUE& Value : Ir.Values)
+    {
+        if (Value.Index != HC_NONE)
+            Value.Index = Ir.Resolve(Value.Index);
+    }
 }
 
 /* Liveness per value with lane precision for lane ops */
@@ -172,6 +179,8 @@ HcRemoveDeadCode(
 
     Link(Ir.Entry, HC_NONE);
     Link(Ir.PatchEntry, HC_NONE);
+    for (const HC_IR_PHASE& Phase : Ir.Phases)
+        Link(Phase.Block, HC_NONE);
 
     auto MarkValue = [&](UINT Value) {
         Value = Ir.Resolve(Value);
@@ -302,6 +311,10 @@ HcRemoveDeadCode(
                 }
             }
         }
+        else if (Info.Index != HC_NONE)
+        {
+            MarkValue(Info.Index);
+        }
     }
 
     /* Drop dead lanes, instructions, phis and nodes */
@@ -430,6 +443,13 @@ HcCountUses(
     for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
         Uses[Ir.Resolve(Write.Value)]++;
 
+    /* Control points picked at run time read their index wherever they are read */
+    for (UINT Value = 0; Value < Ir.Values.size(); Value++)
+    {
+        if (Uses[Value] != 0 && Ir.Values[Value].Index != HC_NONE)
+            Uses[Ir.Resolve(Ir.Values[Value].Index)] += Uses[Value];
+    }
+
     return Uses;
 }
 
@@ -507,6 +527,8 @@ HcReassociate(
 
     HcNumberBlock(Ir, Ir.Entry, InstPos, ValuePos, Next);
     HcNumberBlock(Ir, Ir.PatchEntry, InstPos, ValuePos, Next);
+    for (const HC_IR_PHASE& Phase : Ir.Phases)
+        HcNumberBlock(Ir, Phase.Block, InstPos, ValuePos, Next);
 
     HcWalkAll(Ir, [&](UINT Node) {
         HC_IR_NODE& Entry = Ir.Nodes[Node];
@@ -765,6 +787,14 @@ HcOptimize(
     HcResolveAll(Ir);
     HcRemoveDeadCode(Ir);
 
+    /* Hull shaders: the patch function becomes fork and join phases before the arithmetic is reshaped */
+    if (Target.Stage == 'h' && !(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
+    {
+        HcSplitPatchPhases(Ir);
+        HcResolveAll(Ir);
+        HcRemoveDeadCode(Ir);
+    }
+
     if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
     {
         Rounds = 0;
@@ -775,5 +805,6 @@ HcOptimize(
             HcRemoveDeadCode(Ir);
         if (HcFormMad(Ir, TRUE))
             HcRemoveDeadCode(Ir);
+        HcSchedulePatchPhases(Ir);
     }
 }

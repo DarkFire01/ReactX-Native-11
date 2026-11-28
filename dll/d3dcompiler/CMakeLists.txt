@@ -26,6 +26,7 @@ nt_add_usermode_dll(d3dcompiler_47
         effectstate.cpp
         effectwrite.cpp
         graph.cpp
+        hsphase.cpp
         include.cpp
         intrin.cpp
         lexer.cpp

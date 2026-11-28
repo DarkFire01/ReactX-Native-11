@@ -65,6 +65,8 @@ struct HC_LOC
     BOOL Relative = FALSE;
     /* Per vertex inputs of geometry and patch stages */
     UINT Vertex = HC_NONE;
+    /* Control points picked at run time: the temp value holding the point number */
+    UINT PointIndex = HC_NONE;
     /* Shader model 5.1 constant buffers: the range id */
     UINT Range = 0;
 };
@@ -104,6 +106,8 @@ private:
     UINT NewTemp(VOID);
     VOID GatherOperands(_In_ UINT Inst);
     UINT SourceKey(_In_ UINT Value);
+    UINT LocalIndex(_In_ UINT Index);
+    UINT LocalPoint(_In_ UINT Value);
     BOOL Allocatable(_In_ UINT Value);
     VOID Allocate(VOID);
     HC_LOC Where(_In_ UINT Value);
@@ -164,8 +168,17 @@ private:
     std::vector<std::map<std::vector<UINT>, std::vector<UINT>>> GatherScopes;
     std::vector<UINT> IrUses;
     std::set<std::string> PhaseSpecials;
+    /* Keys of relative control point reads and their copies indexed by a temp */
+    std::map<std::pair<UINT, UINT>, UINT> PointKeys;
+    std::map<std::pair<UINT, UINT>, UINT> PointCopies;
+    /* Hull shader phases: the phase being made, its output masks and the temps holding instance indices */
+    const HC_IR_PHASE* Phase = nullptr;
+    std::vector<UINT> PhaseOutputs;
+    std::vector<UINT> WriteIndex;
+    std::vector<HC_IR_OUTPUT> PhaseWrites;
     VOID BuildGroups(VOID);
     VOID BuildPhase(_In_ UINT EntryBlock);
+    BOOL PassThrough(VOID);
     VOID EmitGlobalDeclarations(VOID);
     VOID EmitPatchDeclarations(VOID);
     std::vector<std::vector<UINT>> LoopBreakNodes;
@@ -323,6 +336,19 @@ HcOpcodeOf(
 }
 
 /* Float ops whose sources take neg and abs modifiers */
+/* Counts a read of Value, and of the index of a control point picked at run time */
+static VOID
+HcCountUse(
+    _In_ const HcIr& Ir,
+    _Inout_ std::vector<UINT>& Count,
+    _In_ UINT Value,
+    _In_ UINT Step)
+{
+    Count[Value] += Step;
+    if (Ir.Values[Value].Index != HC_NONE)
+        Count[Ir.Values[Value].Index] += Step;
+}
+
 static BOOL
 HcTakesFloatModifiers(
     _In_ HC_IR_OP Op)
@@ -427,7 +453,7 @@ HcCodegen::FoldModifiers(VOID)
         if (Inst.Dead)
             continue;
         for (UINT Arg : Inst.Args)
-            Count[Arg]++;
+            HcCountUse(Ir, Count, Arg, 1);
     }
     for (HC_IR_NODE& Node : Ir.Nodes)
     {
@@ -436,18 +462,18 @@ HcCodegen::FoldModifiers(VOID)
         for (HC_IR_PHI& Phi : Node.Phis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
         for (HC_IR_PHI& Phi : Node.ExitPhis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
     }
     for (HC_IR_OUTPUT& Write : Ir.Writes)
-        Count[Write.Value]++;
+        HcCountUse(Ir, Count, Write.Value, 1);
     for (HC_IR_OUTPUT& Write : Ir.PatchWrites)
-        Count[Write.Value]++;
+        HcCountUse(Ir, Count, Write.Value, 1);
 
     for (HC_IR_INST& Inst : Ir.Insts)
     {
@@ -620,7 +646,7 @@ HcCodegen::FoldModifiers(VOID)
         if (Inst.Dead)
             continue;
         for (UINT Arg : Inst.Args)
-            Count[Arg]++;
+            HcCountUse(Ir, Count, Arg, 1);
     }
     for (HC_IR_NODE& Node : Ir.Nodes)
     {
@@ -629,18 +655,18 @@ HcCodegen::FoldModifiers(VOID)
         for (HC_IR_PHI& Phi : Node.Phis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
         for (HC_IR_PHI& Phi : Node.ExitPhis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
     }
     for (HC_IR_OUTPUT& Write : Ir.Writes)
-        Count[Write.Value]++;
+        HcCountUse(Ir, Count, Write.Value, 1);
     for (HC_IR_OUTPUT& Write : Ir.PatchWrites)
-        Count[Write.Value]++;
+        HcCountUse(Ir, Count, Write.Value, 1);
 
     /* Neg and abs instructions with no readers left are gone; repeat until stable */
     for (BOOL Changed = TRUE; Changed;)
@@ -661,7 +687,7 @@ HcCodegen::FoldModifiers(VOID)
                 continue;
             Inst.Dead = TRUE;
             for (UINT Arg : Inst.Args)
-                Count[Arg]--;
+                HcCountUse(Ir, Count, Arg, (UINT)-1);
             Changed = TRUE;
         }
     }
@@ -691,7 +717,7 @@ HcCodegen::NegatedMads(VOID)
         if (Inst.Dead)
             continue;
         for (UINT Arg : Inst.Args)
-            Count[Arg]++;
+            HcCountUse(Ir, Count, Arg, 1);
     }
     for (const HC_IR_NODE& Node : Ir.Nodes)
     {
@@ -700,18 +726,18 @@ HcCodegen::NegatedMads(VOID)
         for (const HC_IR_PHI& Phi : Node.Phis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
         for (const HC_IR_PHI& Phi : Node.ExitPhis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
     }
     for (const HC_IR_OUTPUT& Write : Ir.Writes)
-        Count[Write.Value]++;
+        HcCountUse(Ir, Count, Write.Value, 1);
     for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
-        Count[Write.Value]++;
+        HcCountUse(Ir, Count, Write.Value, 1);
 
     for (HC_IR_INST& Add : Ir.Insts)
     {
@@ -811,7 +837,7 @@ HcCodegen::WidenOutputs(VOID)
         if (Inst.Dead)
             continue;
         for (UINT Arg : Inst.Args)
-            Count[Arg]++;
+            HcCountUse(Ir, Count, Arg, 1);
     }
     for (const HC_IR_NODE& Node : Ir.Nodes)
     {
@@ -820,12 +846,12 @@ HcCodegen::WidenOutputs(VOID)
         for (const HC_IR_PHI& Phi : Node.Phis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
         for (const HC_IR_PHI& Phi : Node.ExitPhis)
         {
             for (UINT Input : Phi.Inputs)
-                Count[Input]++;
+                HcCountUse(Ir, Count, Input, 1);
         }
     }
     for (UINT Index = 0; Index < Ir.Writes.size(); Index++)
@@ -902,6 +928,34 @@ HcCodegen::AssignSlots(VOID)
     std::vector<BOOL> Used(Ir.Resources.size(), FALSE);
     std::map<CHAR, std::set<UINT>> Taken;
 
+    /* A buffer value marks its register and variables; read through an index, every register it reaches */
+    std::function<VOID(UINT)> NoteBuffer = [&](UINT Arg) {
+        const HC_IR_VALUE& Value = Ir.Values[Arg];
+        UINT Reach = Value.Index != HC_NONE ? std::max<UINT>(Value.Reach, 1) : 1;
+
+        if (Value.Index != HC_NONE && Ir.Values[Value.Index].Kind == HcValueBuffer)
+            NoteBuffer(Value.Index);
+        if (Value.Kind != HcValueBuffer)
+            return;
+        HC_BUFFER* Buffer = Program.Buffers[Value.Element];
+
+        if (Out.BufferSlot[Value.Element] == HC_NONE)
+            Out.BufferSlot[Value.Element] = 0;
+        Out.BufferRegisters[Value.Element] = std::max(Out.BufferRegisters[Value.Element], Value.Offset / 16 + Reach);
+        if (Value.Index != HC_NONE)
+            Out.BufferDynamic[Value.Element] = TRUE;
+        for (UINT Step = 0; Step < Reach; Step++)
+        {
+            UINT Offset = Value.Offset + Step * 16;
+
+            for (HC_VARIABLE* Variable : Buffer->Variables)
+            {
+                if (Offset >= Variable->Offset && Offset < Variable->Offset + Variable->Size)
+                    Out.UsedVariables.insert(Variable);
+            }
+        }
+    };
+
     Out.BufferSlot.assign(Program.Buffers.size(), HC_NONE);
     Out.BufferRegisters.assign(Program.Buffers.size(), 0);
     Out.BufferDynamic.assign(Program.Buffers.size(), FALSE);
@@ -939,37 +993,10 @@ HcCodegen::AssignSlots(VOID)
             const HC_IR_VALUE& Value = Ir.Values[Arg];
 
             if (Value.Kind == HcValueBuffer)
-            {
-                HC_BUFFER* Buffer = Program.Buffers[Value.Element];
-
-                if (Out.BufferSlot[Value.Element] == HC_NONE)
-                    Out.BufferSlot[Value.Element] = 0;
-                Out.BufferRegisters[Value.Element] = std::max(Out.BufferRegisters[Value.Element], Value.Offset / 16 + 1);
-                for (HC_VARIABLE* Variable : Buffer->Variables)
-                {
-                    if (Value.Offset >= Variable->Offset && Value.Offset < Variable->Offset + Variable->Size)
-                        Out.UsedVariables.insert(Variable);
-                }
-            }
+                NoteBuffer(Arg);
         }
     }
 
-    auto NoteBuffer = [&](UINT Arg) {
-        const HC_IR_VALUE& Value = Ir.Values[Arg];
-
-        if (Value.Kind != HcValueBuffer)
-            return;
-        HC_BUFFER* Buffer = Program.Buffers[Value.Element];
-
-        if (Out.BufferSlot[Value.Element] == HC_NONE)
-            Out.BufferSlot[Value.Element] = 0;
-        Out.BufferRegisters[Value.Element] = std::max(Out.BufferRegisters[Value.Element], Value.Offset / 16 + 1);
-        for (HC_VARIABLE* Variable : Buffer->Variables)
-        {
-            if (Value.Offset >= Variable->Offset && Value.Offset < Variable->Offset + Variable->Size)
-                Out.UsedVariables.insert(Variable);
-        }
-    };
 
     for (HC_IR_NODE& Node : Ir.Nodes)
     {
@@ -991,9 +1018,111 @@ HcCodegen::AssignSlots(VOID)
     for (HC_IR_OUTPUT& Write : Ir.PatchWrites)
         NoteBuffer(Write.Value);
 
-    /* Variables only instanced fork phases read stay unmarked, as the reference leaves them */
-    for (const HC_VARIABLE* Variable : Ir.ForkOnly)
-        Out.UsedVariables.erase(const_cast<HC_VARIABLE*>(Variable));
+    if (!Ir.Phases.empty())
+    {
+        /* Each constant buffer keeps the variables of the last patch phase that read it, besides the control points' */
+        std::set<const HC_VARIABLE*> Kept;
+        std::vector<std::set<const HC_VARIABLE*>> PerPhase(Ir.Phases.size());
+        std::function<VOID(UINT, std::set<const HC_VARIABLE*>&)> Value;
+        std::function<VOID(UINT, std::set<const HC_VARIABLE*>&)> Walk;
+
+        Value = [&](UINT Arg, std::set<const HC_VARIABLE*>& Into) {
+            const HC_IR_VALUE& Info = Ir.Values[Arg];
+
+            if (Info.Index != HC_NONE)
+                Value(Info.Index, Into);
+            if (Info.Kind != HcValueBuffer)
+                return;
+            for (UINT Step = 0; Step < (Info.Index != HC_NONE ? std::max<UINT>(Info.Reach, 1) : 1); Step++)
+            {
+                for (HC_VARIABLE* Variable : Program.Buffers[Info.Element]->Variables)
+                {
+                    if (Info.Offset + Step * 16 >= Variable->Offset && Info.Offset + Step * 16 < Variable->Offset + Variable->Size)
+                        Into.insert(Variable);
+                }
+            }
+        };
+        Walk = [&](UINT Block, std::set<const HC_VARIABLE*>& Into) {
+            if (Block == HC_NONE)
+                return;
+            for (UINT NodeId : Ir.Blocks[Block].Nodes)
+            {
+                const HC_IR_NODE& Node = Ir.Nodes[NodeId];
+
+                if (Node.Kind == HcNodeInst && !Ir.Insts[Node.Inst].Dead)
+                {
+                    const HC_IR_INST& Inst = Ir.Insts[Node.Inst];
+
+                    for (UINT Arg : Inst.Args)
+                        Value(Arg, Into);
+                    if (Inst.Op == HcIrLoadCb)
+                    {
+                        for (HC_VARIABLE* Variable : Program.Buffers[Inst.Aux]->Variables)
+                        {
+                            if (Inst.Aux2 >= Variable->Offset / 16 && Inst.Aux2 < (Variable->Offset + Variable->Size + 15) / 16)
+                                Into.insert(Variable);
+                        }
+                    }
+                }
+                if (Node.Condition != HC_NONE)
+                    Value(Node.Condition, Into);
+                for (const HC_IR_PHI& Phi : Node.Phis)
+                {
+                    for (UINT Input : Phi.Inputs)
+                        Value(Input, Into);
+                }
+                for (const HC_IR_PHI& Phi : Node.ExitPhis)
+                {
+                    for (UINT Input : Phi.Inputs)
+                        Value(Input, Into);
+                }
+                Walk(Node.Then, Into);
+                Walk(Node.Else, Into);
+                Walk(Node.Body, Into);
+            }
+        };
+
+        Walk(Ir.Entry, Kept);
+        for (const HC_IR_OUTPUT& Write : Ir.Writes)
+            Value(Write.Value, Kept);
+        for (UINT Index = 0; Index < Ir.Phases.size(); Index++)
+        {
+            Walk(Ir.Phases[Index].Block, PerPhase[Index]);
+            for (UINT Write : Ir.Phases[Index].Writes)
+                Value(Ir.PatchWrites[Write].Value, PerPhase[Index]);
+        }
+        for (HC_BUFFER* Buffer : Program.Buffers)
+        {
+            for (size_t Index = PerPhase.size(); Index > 0; Index -= 1)
+            {
+                BOOL Reads = FALSE;
+
+                for (const HC_VARIABLE* Variable : PerPhase[Index - 1])
+                {
+                    if (Variable->Buffer == Buffer)
+                    {
+                        Kept.insert(Variable);
+                        Reads = TRUE;
+                    }
+                }
+                if (Reads)
+                    break;
+            }
+        }
+        for (auto Entry = Out.UsedVariables.begin(); Entry != Out.UsedVariables.end();)
+        {
+            if (!Kept.count(*Entry))
+                Entry = Out.UsedVariables.erase(Entry);
+            else
+                ++Entry;
+        }
+    }
+    else
+    {
+        /* Variables only instanced fork phases read stay unmarked, as the reference leaves them */
+        for (const HC_VARIABLE* Variable : Ir.ForkOnly)
+            Out.UsedVariables.erase(const_cast<HC_VARIABLE*>(Variable));
+    }
 
     /* Class instances can be reached through any interface slot */
     for (HC_VARIABLE* Variable : Program.Globals)
@@ -1259,6 +1388,18 @@ HcCodegen::SourceKey(
                 return 0x10000000u | Group[Value];
             return 0;
         case HcValueInput:
+            if (Info.Index != HC_NONE)
+            {
+                UINT Register = Info.Space == HC_SPACE_CONTROL_OUT ? Ir.Outputs[Info.Element].Register
+                                : Info.Space == HC_SPACE_ICB       ? 0
+                                                                   : Ir.Inputs[Info.Element].Register;
+                auto Key = std::make_pair(Info.Index, (Info.Space << 16) | Register);
+                auto Found = PointKeys.find(Key);
+
+                if (Found == PointKeys.end())
+                    Found = PointKeys.emplace(Key, 0x08000000u | (UINT)PointKeys.size()).first;
+                return Found->second;
+            }
             if (Info.Space == HC_SPACE_PATCH)
                 return 0x50000000u | Ir.Patch[Info.Element].Register;
             if (Info.Space == HC_SPACE_CONTROL_OUT)
@@ -1267,12 +1408,84 @@ HcCodegen::SourceKey(
                 return 0x30000000u | Info.Element;
             return 0x20000000u | (Info.Space << 24) | Ir.Inputs[Info.Element].Register | ((Info.Vertex + 1) << 12);
         case HcValueBuffer:
+            if (Info.Index != HC_NONE)
+            {
+                auto Key = std::make_pair(Info.Index, 0x80000000u | (Info.Element << 16) | (Info.Offset / 16));
+                auto Found = PointKeys.find(Key);
+
+                if (Found == PointKeys.end())
+                    Found = PointKeys.emplace(Key, 0x08000000u | (UINT)PointKeys.size()).first;
+                return Found->second;
+            }
             return 0x40000000u | (Info.Element << 16) | (Info.Offset / 16);
         default:
             if (Value < Group.size() && Group[Value] != HC_NONE)
                 return 0x10000000u | Group[Value];
             return 0x70000000u | Value;
     }
+}
+
+/* A relative index in a temp: the value itself, or a copy made where it is first needed */
+UINT
+HcCodegen::LocalIndex(
+    _In_ UINT Index)
+{
+    UINT Temp = HC_NONE;
+    std::vector<UINT> Wanted;
+
+    Index = Ir.Resolve(Index);
+    if (Allocatable(Index))
+        return Index;
+
+    Wanted = { HC_NONE, HC_NONE, Index };
+    for (size_t Level = GatherScopes.size(); Level > 0 && Temp == HC_NONE; Level -= 1)
+    {
+        auto Found = GatherScopes[Level - 1].find(Wanted);
+
+        if (Found != GatherScopes[Level - 1].end())
+            Temp = Found->second[0];
+    }
+    if (Temp == HC_NONE)
+    {
+        HC_VINST Move;
+
+        Temp = NewTemp();
+        Group[Temp] = (UINT)Groups.size();
+        Groups.emplace_back(std::vector<UINT>{ Temp });
+        Move.Kind = HcVMove;
+        Move.Dest.push_back(Temp);
+        Move.Src.push_back(Index);
+        Code.push_back(Move);
+        if (!GatherScopes.empty())
+            GatherScopes.back()[Wanted] = std::vector<UINT>{ Temp };
+    }
+    return Temp;
+}
+
+/* A relative read whose index sits in a temp */
+UINT
+HcCodegen::LocalPoint(
+    _In_ UINT Value)
+{
+    UINT Temp;
+
+    if (Ir.Values[Value].Index == HC_NONE)
+        return Value;
+    Temp = LocalIndex(Ir.Values[Value].Index);
+    if (Temp == Ir.Resolve(Ir.Values[Value].Index))
+        return Value;
+
+    auto Copy = PointCopies.find(std::make_pair(Value, Temp));
+    if (Copy != PointCopies.end())
+        return Copy->second;
+
+    UINT Local = Ir.NewValue(Ir.Values[Value].Kind);
+
+    Ir.Values[Local] = Ir.Values[Value];
+    Ir.Values[Local].Index = Temp;
+    Group.resize(Ir.Values.size(), HC_NONE);
+    PointCopies[std::make_pair(Value, Temp)] = Local;
+    return Local;
 }
 
 /* Non lane instructions need each operand in one register */
@@ -1526,7 +1739,7 @@ HcCodegen::EmitPhiMoves(
         if (Ir.Resolve(Phi.Inputs[Input]) == Phi.Result)
             continue;
         Move.Dest.push_back(Phi.Result);
-        Move.Src.push_back(Phi.Inputs[Input]);
+        Move.Src.push_back(LocalPoint(Phi.Inputs[Input]));
     }
 
     if (Move.Dest.empty())
@@ -1609,6 +1822,8 @@ HcCodegen::LinearizeNodes(
 
                 if (Inst.Dead)
                     break;
+                for (UINT Lane = 0; Lane < Ir.Insts[Node.Inst].Args.size(); Lane++)
+                    Ir.Insts[Node.Inst].Args[Lane] = LocalPoint(Ir.Insts[Node.Inst].Args[Lane]);
                 /* Emit writes each output with its own moves, so its operands may come from anywhere */
                 if (!HcIsLaneOp(Inst.Op) && Inst.Op != HcIrEmit)
                     GatherOperands(Node.Inst);
@@ -1855,7 +2070,11 @@ HcCodegen::Allocate(VOID)
             HC_IR_INST& Inst = Ir.Insts[Entry.Inst];
 
             for (UINT Arg : Inst.Args)
+            {
                 Touch(Arg, Position, FALSE);
+                if (Ir.Values[Arg].Index != HC_NONE)
+                    Touch(Ir.Values[Arg].Index, Position, FALSE);
+            }
             for (UINT Lane = 0; Lane < Inst.Width; Lane++)
             {
                 if (Inst.Result[Lane] != HC_NONE)
@@ -1865,11 +2084,22 @@ HcCodegen::Allocate(VOID)
         }
 
         for (UINT Value : Entry.Src)
+        {
             Touch(Value, Position, FALSE);
+            if (Ir.Values[Value].Index != HC_NONE)
+                Touch(Ir.Values[Value].Index, Position, FALSE);
+        }
 
-        /* Output writes list write numbers, not values */
+        /* Output writes list write numbers, not values; instanced ones read the instance index */
         if (Entry.Kind == HcVOutput)
+        {
+            for (UINT Write : Entry.Dest)
+            {
+                if (Write < WriteIndex.size() && WriteIndex[Write] != HC_NONE)
+                    Touch(WriteIndex[Write], Position, FALSE);
+            }
             continue;
+        }
         for (UINT Value : Entry.Dest)
             Touch(Value, Position, TRUE);
     }
@@ -1912,6 +2142,8 @@ HcCodegen::Allocate(VOID)
             const HC_IR_OUTPUT& Write = (*WriteList)[Entry.Dest[Index]];
             const HC_IR_ELEMENT& Element = (*OutList)[Write.Element];
 
+            if (Write.Index != HC_NONE)
+                continue;
             OutputRegister[Entry.Src[Index]] = Element.Register == HC_NONE ? 0xFFFF0000u | Write.Element : Element.Register;
             OutputComponent[Entry.Src[Index]] = Element.FirstComponent + Write.Component;
         }
@@ -2160,6 +2392,14 @@ HcCodegen::Where(
             return Location2;
         case HcValueInput:
         {
+            if (Info.Space == HC_SPACE_ICB)
+            {
+                Location2.File = D3D10_SB_OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER;
+                Location2.Component = Info.Offset;
+                Location2.PointIndex = Info.Index;
+                return Location2;
+            }
+
             /* Patch constants and control point outputs index other element lists */
             const HC_IR_ELEMENT& Element = Info.Space == HC_SPACE_PATCH         ? Ir.Patch[Info.Element]
                                            : Info.Space == HC_SPACE_CONTROL_OUT ? Ir.Outputs[Info.Element]
@@ -2178,6 +2418,8 @@ HcCodegen::Where(
                                  : Name == "SV_GSINSTANCEID"   ? D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID
                                  : Name == "SV_DOMAINLOCATION" ? D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT
                                  : Name == "SV_PRIMITIVEID"    ? D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID
+                                 : Name == "VFORKINSTANCEID"   ? D3D11_SB_OPERAND_TYPE_INPUT_FORK_INSTANCE_ID
+                                 : Name == "VJOININSTANCEID"   ? D3D11_SB_OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID
                                                                : D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID;
                 Location2.Component = Info.Offset;
                 return Location2;
@@ -2201,6 +2443,7 @@ HcCodegen::Where(
                 Location2.Component = Point.FirstComponent + Info.Offset;
                 Location2.Vertex = Info.Vertex;
                 Location2.Register = Info.Vertex + 1;
+                Location2.PointIndex = Info.Index;
                 return Location2;
             }
 
@@ -2210,6 +2453,7 @@ HcCodegen::Where(
             Location2.Component = Element.FirstComponent + Info.Offset;
             Location2.Vertex = Info.Vertex;
             Location2.Register = Info.Vertex + 1;
+            Location2.PointIndex = Info.Index;
             return Location2;
         }
         case HcValueBuffer:
@@ -2218,6 +2462,7 @@ HcCodegen::Where(
             Location2.Range = Out.BufferRange.size() > Info.Element ? Out.BufferRange[Info.Element] : 0;
             Location2.Register = Info.Offset / 16;
             Location2.Component = (Info.Offset / 4) & 3;
+            Location2.PointIndex = Info.Index;
             return Location2;
         default:
             Location2.File = D3D10_SB_OPERAND_TYPE_IMMEDIATE32;
@@ -2269,6 +2514,8 @@ HcIndexDimension(
         case D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT:
         case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
         case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_FORK_INSTANCE_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID:
             return D3D10_SB_OPERAND_INDEX_0D;
         default:
             return D3D10_SB_OPERAND_INDEX_1D;
@@ -2297,6 +2544,22 @@ HcCodegen::DestRegister(
     {
         Instruction.push_back(HcOperandToken(Location2.File, Dimension) |
                               ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+        return;
+    }
+
+    if (Location2.PointIndex != HC_NONE)
+    {
+        /* An instanced phase's output register picked by the instance index */
+        Instruction.push_back(HcOperandToken(Location2.File, Dimension) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                              (Mask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT) |
+                              ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+                                  0, Location2.Index != 0 ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE
+                                                          : D3D10_SB_OPERAND_INDEX_RELATIVE));
+        if (Location2.Index != 0)
+            Instruction.push_back(Location2.Index);
+        RelativeIndex(Location2.PointIndex);
         return;
     }
 
@@ -2411,6 +2674,20 @@ HcCodegen::Source(
                 ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]);
     }
 
+    if (First.PointIndex != HC_NONE && First.File == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER)
+    {
+        Token |= ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+            Dimension == D3D10_SB_OPERAND_INDEX_3D ? 2 : 1,
+            First.Register != 0 ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE : D3D10_SB_OPERAND_INDEX_RELATIVE);
+    }
+    else if (First.PointIndex != HC_NONE)
+    {
+        UINT Offset = First.Vertex != HC_NONE ? First.Vertex : First.Index;
+
+        Token |= ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+            0, Offset != 0 ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE : D3D10_SB_OPERAND_INDEX_RELATIVE);
+    }
+
     if (Mod != D3D10_SB_OPERAND_MODIFIER_NONE)
     {
         Instruction.push_back(Token | ENCODE_D3D10_SB_OPERAND_EXTENDED(1));
@@ -2422,23 +2699,38 @@ HcCodegen::Source(
         Instruction.push_back(Token);
     }
 
-    if (Dimension == D3D10_SB_OPERAND_INDEX_1D)
+    if (Dimension == D3D10_SB_OPERAND_INDEX_1D && First.PointIndex != HC_NONE)
+    {
+        if (First.Index != 0)
+            Instruction.push_back(First.Index);
+        RelativeIndex(First.PointIndex);
+    }
+    else if (Dimension == D3D10_SB_OPERAND_INDEX_1D)
         Instruction.push_back(First.Index);
     else if (Dimension == D3D10_SB_OPERAND_INDEX_2D && First.Vertex != HC_NONE)
     {
-        Instruction.push_back(First.Vertex);
+        if (First.PointIndex == HC_NONE || First.Vertex != 0)
+            Instruction.push_back(First.Vertex);
+        if (First.PointIndex != HC_NONE)
+            RelativeIndex(First.PointIndex);
         Instruction.push_back(First.Index);
     }
     else if (Dimension == D3D10_SB_OPERAND_INDEX_2D)
     {
         Instruction.push_back(First.Index);
-        Instruction.push_back(First.Register);
+        if (First.PointIndex == HC_NONE || First.Register != 0)
+            Instruction.push_back(First.Register);
+        if (First.PointIndex != HC_NONE)
+            RelativeIndex(First.PointIndex);
     }
     else if (Dimension == D3D10_SB_OPERAND_INDEX_3D)
     {
         Instruction.push_back(First.Range);
         Instruction.push_back(First.Index);
-        Instruction.push_back(First.Register);
+        if (First.PointIndex == HC_NONE || First.Register != 0)
+            Instruction.push_back(First.Register);
+        if (First.PointIndex != HC_NONE)
+            RelativeIndex(First.PointIndex);
     }
 }
 
@@ -2878,10 +3170,11 @@ HcCodegen::EmitMove(
                 continue;
             Other = Where(Dest[Lane]);
             OtherSource = Where(Src[Lane]);
-            if (Other.File != DestLoc.File || Other.Index != DestLoc.Index)
+            if (Other.File != DestLoc.File || Other.Index != DestLoc.Index || Other.PointIndex != DestLoc.PointIndex)
                 continue;
             if (OtherSource.File != SourceLoc.File || OtherSource.Index != SourceLoc.Index ||
-                OtherSource.Register != SourceLoc.Register)
+                OtherSource.Register != SourceLoc.Register || OtherSource.PointIndex != SourceLoc.PointIndex ||
+                OtherSource.Vertex != SourceLoc.Vertex)
             {
                 continue;
             }
@@ -3970,6 +4263,25 @@ HcCodegen::EmitDeclarations(VOID)
         Instruction.push_back(Register);
     };
 
+    if (Phase != nullptr && Phase->Instances > 1)
+    {
+        Begin(Phase->Join ? D3D11_SB_OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT : D3D11_SB_OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT);
+        Instruction.push_back(Phase->Instances);
+        End();
+    }
+
+    /* The instance ID of a phase, declared without components */
+    auto InstanceDeclaration = [&](BOOL Join) {
+        if (Phase == nullptr || Phase->Instances < 2 || Phase->Join != Join)
+            return;
+        Begin(D3D10_SB_OPCODE_DCL_INPUT);
+        Instruction.push_back(HcOperandToken(Join ? D3D11_SB_OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID
+                                                  : D3D11_SB_OPERAND_TYPE_INPUT_FORK_INSTANCE_ID,
+                                             D3D10_SB_OPERAND_INDEX_0D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
+        End();
+    };
+
     /* Inputs by register and component */
     std::vector<HC_IR_ELEMENT*> Inputs;
     for (UINT Index = 0; Index < Ir.Inputs.size(); Index++)
@@ -3997,6 +4309,11 @@ HcCodegen::EmitDeclarations(VOID)
 
             if (!PhaseSpecials.count(Element->Name))
                 continue;
+            if (Element->Name == "vForkInstanceID" || Element->Name == "vJoinInstanceID")
+            {
+                InstanceDeclaration(FALSE);
+                continue;
+            }
 
             Begin(D3D10_SB_OPCODE_DCL_INPUT);
             {
@@ -4090,6 +4407,9 @@ HcCodegen::EmitDeclarations(VOID)
         End();
     }
 
+    if (PhaseSpecials.count("vJoinInstanceID"))
+        InstanceDeclaration(TRUE);
+
     /* Control point outputs a fork phase reads back */
     for (UINT Index = 0; Index < PhaseControl.size(); Index++)
     {
@@ -4111,9 +4431,11 @@ HcCodegen::EmitDeclarations(VOID)
         /* Outputs */
         std::vector<HC_IR_ELEMENT*> Outputs;
         /* Outputs nothing writes are not declared */
-        for (HC_IR_ELEMENT& Element : *OutList)
+        for (UINT Index = 0; Index < OutList->size(); Index++)
         {
-            if (Element.UsedMask != 0)
+            HC_IR_ELEMENT& Element = (*OutList)[Index];
+
+            if (Phase != nullptr ? PhaseOutputs[Index] != 0 : Element.UsedMask != 0)
                 Outputs.push_back(&Element);
         }
         std::stable_sort(Outputs.begin(), Outputs.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
@@ -4142,7 +4464,9 @@ HcCodegen::EmitDeclarations(VOID)
                 continue;
             }
 
-            if (Element->SystemValue != D3D_NAME_UNDEFINED && Element->SystemValue != D3D_NAME_TARGET)
+            /* Control point outputs are plain values to the tessellator, whatever their semantic */
+            if (Element->SystemValue != D3D_NAME_UNDEFINED && Element->SystemValue != D3D_NAME_TARGET &&
+                !(Target.Stage == 'h' && OutList == &Ir.Outputs))
             {
                 UINT Name = HcSbName(Element->SystemValue);
 
@@ -4229,6 +4553,19 @@ HcCodegen::EmitDeclarations(VOID)
     {
         Begin(D3D10_SB_OPCODE_DCL_TEMPS);
         Instruction.push_back(Temps);
+        End();
+    }
+
+    /* The outputs an instanced phase writes through its instance index */
+    for (const HC_IR_OUTPUT& Write : *WriteList)
+    {
+        const HC_IR_ELEMENT& Element = (*OutList)[Write.Element];
+
+        if (Write.Count < 2)
+            continue;
+        Begin(D3D10_SB_OPCODE_DCL_INDEX_RANGE);
+        DestRegister(HC_LOC{ D3D10_SB_OPERAND_TYPE_OUTPUT, Element.Register }, 1u << (Element.FirstComponent + Write.Component));
+        Instruction.push_back(Write.Count);
         End();
     }
 
@@ -4370,9 +4707,14 @@ HcCodegen::Emit(
                         To.Index = Element.Register;
                     }
                     To.Component = Element.FirstComponent + Write.Component;
+                    if (Entry.Dest[Index] < WriteIndex.size())
+                        To.PointIndex = WriteIndex[Entry.Dest[Index]];
 
-                    if (From.File == To.File && From.Index == To.Index && From.Component == To.Component)
+                    if (From.File == To.File && From.Index == To.Index && From.Component == To.Component &&
+                        To.PointIndex == HC_NONE)
+                    {
                         continue;
+                    }
 
                     UINT Pseudo = Ir.NewValue(HcValueUndef);
                     Placed.resize(Ir.Values.size(), FALSE);
@@ -4529,6 +4871,44 @@ HcCodegen::BuildGroups(VOID)
     }
 }
 
+/* A control point phase that hands every input control point on as it is needs no code */
+BOOL
+HcCodegen::PassThrough(VOID)
+{
+    std::vector<UINT> Passed(Ir.Inputs.size(), 0);
+
+    if (Ir.InputControlPoints != Ir.OutputControlPoints || Ir.EmptyJoins != 0 || Ir.Writes.empty())
+        return FALSE;
+
+    for (const HC_IR_OUTPUT& Write : Ir.Writes)
+    {
+        const HC_IR_VALUE& Info = Ir.Values[Ir.Resolve(Write.Value)];
+        const HC_IR_ELEMENT& Output = Ir.Outputs[Write.Element];
+
+        if (Info.Kind != HcValueInput || Info.Space != HC_SPACE_INPUT || Info.Index == HC_NONE || Info.Vertex != 0)
+            return FALSE;
+
+        const HC_IR_VALUE& Point = Ir.Values[Ir.Resolve(Info.Index)];
+        const HC_IR_ELEMENT& Input = Ir.Inputs[Info.Element];
+
+        if (Point.Kind != HcValueInput || !Ir.Inputs[Point.Element].Special ||
+            _stricmp(Ir.Inputs[Point.Element].Name.c_str(), "SV_OutputControlPointID") != 0)
+        {
+            return FALSE;
+        }
+        if (Input.Special || Input.Register != Output.Register || Input.FirstComponent + Info.Offset != Output.FirstComponent + Write.Component)
+            return FALSE;
+        Passed[Info.Element] |= 1u << Info.Offset;
+    }
+
+    for (UINT Index = 0; Index < Ir.Inputs.size(); Index++)
+    {
+        if (!Ir.Inputs[Index].Special && Passed[Index] != (1u << Ir.Inputs[Index].Components) - 1)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /* One program body: linear code, registers, declarations and tokens */
 VOID
 HcCodegen::BuildPhase(
@@ -4568,8 +4948,11 @@ HcCodegen::BuildPhase(
             UINT Value = (*WriteList)[Index].Value;
             HC_VALUE_KIND Kind = Ir.Values[Value].Kind;
 
-            if (!(Kind == HcValueInput || Kind == HcValueConst || Kind == HcValueBuffer))
+            if (!(Kind == HcValueInput || Kind == HcValueConst || Kind == HcValueBuffer) || Ir.Values[Value].Index != HC_NONE ||
+                (*WriteList)[Index].Index != HC_NONE)
+            {
                 Leading = FALSE;
+            }
             if (Leading)
             {
                 Early.Dest.push_back(Index);
@@ -4588,7 +4971,17 @@ HcCodegen::BuildPhase(
     if (!Early.Src.empty())
         Code.push_back(Early);
 
-    Linearize(EntryBlock);
+    GatherScopes.emplace_back();
+    LinearizeNodes(EntryBlock);
+    for (UINT& Value : Final.Src)
+        Value = LocalPoint(Value);
+    WriteIndex.assign(WriteList->size(), HC_NONE);
+    for (UINT Write : Final.Dest)
+    {
+        if ((*WriteList)[Write].Index != HC_NONE)
+            WriteIndex[Write] = LocalIndex((*WriteList)[Write].Index);
+    }
+    GatherScopes.pop_back();
     Code.push_back(Final);
 
     Allocate();
@@ -4602,7 +4995,7 @@ HcCodegen::BuildPhase(
         auto Note = [&](UINT Value) {
             const HC_IR_VALUE& Info = Ir.Values[Value];
 
-            if (Info.Kind != HcValueInput)
+            if (Info.Kind != HcValueInput || Info.Space == HC_SPACE_ICB)
                 return;
             if (Info.Space == HC_SPACE_PATCH)
             {
@@ -4631,8 +5024,15 @@ HcCodegen::BuildPhase(
         for (UINT Value : Entry.Src)
             Note(Value);
     }
+    PhaseOutputs.assign(OutList->size(), 0);
     for (const HC_IR_OUTPUT& Write : *WriteList)
-        (*OutList)[Write.Element].UsedMask |= 1u << Write.Component;
+    {
+        for (UINT Instance = 0; Instance < Write.Count && Write.Element + Instance < OutList->size(); Instance++)
+        {
+            (*OutList)[Write.Element + Instance].UsedMask |= 1u << Write.Component;
+            PhaseOutputs[Write.Element + Instance] |= 1u << Write.Component;
+        }
+    }
     for (const HC_IR_INST& Inst : Ir.Insts)
     {
         if (Inst.Dead || Inst.Op != HcIrEmit)
@@ -4711,7 +5111,11 @@ HcCodegen::Run(VOID)
         if (Inst.Dead)
             continue;
         for (UINT Arg : Inst.Args)
+        {
             IrUses[Arg]++;
+            if (Ir.Values[Arg].Index != HC_NONE)
+                IrUses[Ir.Values[Arg].Index]++;
+        }
     }
     for (const HC_IR_NODE& Node : Ir.Nodes)
     {
@@ -4739,11 +5143,45 @@ HcCodegen::Run(VOID)
 
     if (Target.Stage == 'h')
     {
-        Begin(D3D11_SB_OPCODE_HS_CONTROL_POINT_PHASE);
-        End();
-        BuildPhase(Ir.Entry);
+        if (!PassThrough())
+        {
+            Begin(D3D11_SB_OPCODE_HS_CONTROL_POINT_PHASE);
+            End();
+            BuildPhase(Ir.Entry);
+        }
+        else
+        {
+            /* The signatures still read and write every control point component */
+            for (const HC_IR_OUTPUT& Write : Ir.Writes)
+            {
+                const HC_IR_VALUE& Info = Ir.Values[Ir.Resolve(Write.Value)];
 
-        if (Ir.PatchEntry != HC_NONE)
+                Ir.Outputs[Write.Element].UsedMask |= 1u << Write.Component;
+                Ir.Inputs[Info.Element].UsedMask |= 1u << Info.Offset;
+            }
+        }
+
+        if (!Ir.Phases.empty())
+        {
+            OutList = &Ir.Patch;
+            for (const HC_IR_PHASE& Each : Ir.Phases)
+            {
+                PhaseSpecials.clear();
+                PhaseSpecials.insert("$fork");
+                Phase = &Each;
+                PhaseWrites.clear();
+                for (UINT Write : Each.Writes)
+                    PhaseWrites.push_back(Ir.PatchWrites[Write]);
+                WriteList = &PhaseWrites;
+                Begin(Each.Join ? D3D11_SB_OPCODE_HS_JOIN_PHASE : D3D11_SB_OPCODE_HS_FORK_PHASE);
+                End();
+                BuildPhase(Each.Block);
+            }
+            Phase = nullptr;
+            OutList = &Ir.Outputs;
+            WriteList = &Ir.Writes;
+        }
+        else if (Ir.PatchEntry != HC_NONE)
         {
             PhaseSpecials.clear();
             PhaseSpecials.insert("$fork");
@@ -4754,6 +5192,19 @@ HcCodegen::Run(VOID)
             BuildPhase(Ir.PatchEntry);
             OutList = &Ir.Outputs;
             WriteList = &Ir.Writes;
+        }
+
+        /* Each UAV the program declares leaves an empty join phase behind, unless real joins took them in */
+        BOOL Joins = FALSE;
+
+        for (const HC_IR_PHASE& Each : Ir.Phases)
+            Joins = Joins || Each.Join;
+        for (UINT Index = 0; Index < (Joins ? 0 : Ir.EmptyJoins); Index++)
+        {
+            Begin(D3D11_SB_OPCODE_HS_JOIN_PHASE);
+            End();
+            Begin(D3D10_SB_OPCODE_RET);
+            End();
         }
     }
     else

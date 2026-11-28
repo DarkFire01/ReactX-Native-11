@@ -190,6 +190,7 @@ private:
                      _In_ const HC_LOCATION& Location, _Inout_ HC_VALUES& Values, _Inout_ UINT& NextIndex,
                      _In_ BOOL Inherit);
     UINT PerVertex(_In_ UINT Value, _In_ UINT Vertex);
+    UINT RelativePoint(_In_ UINT Value, _In_ UINT Index);
     UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset, _In_ BOOL Wide);
     BOOL SharedPath(_In_ HC_EXPR* Access, _Out_ HC_PLACE& Out);
     BOOL IndexableCandidate(_In_opt_ const void* Root);
@@ -216,12 +217,16 @@ private:
     std::vector<HC_LOOP*> Loops;
     std::deque<UINT> Keys;
     std::vector<std::unordered_map<std::string, UINT>> Cse;
+    /* The patch function keeps every computation it spells out, and float x + 0 and x * 1, as phases are
+       split before those merge or fold */
+    BOOL NoCse = FALSE;
     std::unordered_map<HC_VARIABLE*, UINT> ResourceMap;
     BOOL Failed = FALSE;
     std::vector<std::pair<UINT, UINT>> OutputSlots;
     std::vector<HC_FUNCTION*> CallStack;
     std::set<std::pair<UINT, UINT>> PowWarnings;
     std::map<std::pair<UINT, UINT>, UINT> BufferValues;
+    std::map<std::pair<UINT, UINT>, UINT> RelativePoints;
     std::map<std::pair<UINT, UINT>, UINT> ElementResources;
     std::map<HC_VARIABLE*, UINT> IndexableIds;
     std::map<const void*, UINT> IcbRows;
@@ -643,7 +648,7 @@ HcLowerer::Emit(
     for (UINT& Arg : Inst.Args)
         Arg = Ir.Resolve(Arg);
 
-    if (HcIsPure(Inst.Op) && !(Inst.Flags & (HC_INST_SIDE_EFFECT | HC_INST_VOLATILE)))
+    if (!NoCse && HcIsPure(Inst.Op) && !(Inst.Flags & (HC_INST_SIDE_EFFECT | HC_INST_VOLATILE)))
     {
         HcAppendKey(Key, Inst.Op);
         HcAppendKey(Key, Inst.Width);
@@ -717,15 +722,17 @@ HcLowerer::Simplify(
             *Result = Args[0];
             return TRUE;
         case HcIrAdd:
+            if (NoCse)
+                break;
             if (Is(1, 0) || Is(1, 0x80000000u))
                 *Result = Args[0];
             else if (Is(0, 0) || Is(0, 0x80000000u))
                 *Result = Args[1];
             break;
         case HcIrMul:
-            if (Is(1, HC_FLOAT_ONE))
+            if (Is(1, HC_FLOAT_ONE) && !NoCse)
                 *Result = Args[0];
-            else if (Is(0, HC_FLOAT_ONE))
+            else if (Is(0, HC_FLOAT_ONE) && !NoCse)
                 *Result = Args[1];
             else if (Is(0, 0) || Is(1, 0))
                 *Result = Ir.Constant(0);
@@ -870,6 +877,12 @@ HcLowerer::LaneOp(
             switch (Value.Kind)
             {
                 case HcValueInput:
+                    /* Control points picked at run time come after buffers, computed indices first */
+                    if (Value.Index != HC_NONE)
+                    {
+                        return (3ull << 60) | ((UINT64)(Ir.Values[Value.Index].Kind == HcValueInput) << 56) |
+                               ((UINT64)Value.Space << 48) | ((UINT64)Value.Element << 16) | Value.Offset;
+                    }
                     return (1ull << 60) | ((UINT64)Value.Space << 48) | ((UINT64)Value.Element << 16) | Value.Offset;
                 case HcValueBuffer:
                     return (2ull << 60) | ((UINT64)Value.Element << 32) | Value.Offset;
@@ -4366,13 +4379,9 @@ HcLowerer::Method(
             return HC_VALUES(Points.begin() + Point * Each, Points.begin() + (Point + 1) * Each);
         }
 
-        Picked.assign(Points.begin(), Points.begin() + Each);
-        for (UINT Point = 1; Point < Total; Point++)
-        {
-            HC_VALUES Candidate(Points.begin() + Point * Each, Points.begin() + (Point + 1) * Each);
-
-            Picked = Select(HC_VALUES{ Op2(HcIrIEq, Index[0], Ir.Constant(Point)) }, Candidate, Picked);
-        }
+        /* A point picked at run time is read through a relative index */
+        for (UINT Lane = 0; Lane < Each; Lane++)
+            Picked.push_back(RelativePoint(Points[Lane], Index[0]));
         return Picked;
     }
 
@@ -6044,7 +6053,7 @@ HcLowerer::MakeElement(
         if (Upper == "SV_TESSFACTOR")
         {
             if (Ir.Domain == 1)
-                Element.SystemValue = Index == 0 ? D3D_NAME_FINAL_LINE_DETAIL_TESSFACTOR : D3D_NAME_FINAL_LINE_DENSITY_TESSFACTOR;
+                Element.SystemValue = Index == 0 ? D3D_NAME_FINAL_LINE_DENSITY_TESSFACTOR : D3D_NAME_FINAL_LINE_DETAIL_TESSFACTOR;
             else
                 Element.SystemValue = Ir.Domain == 3 ? D3D_NAME_FINAL_QUAD_EDGE_TESSFACTOR : D3D_NAME_FINAL_TRI_EDGE_TESSFACTOR;
         }
@@ -6637,6 +6646,32 @@ HcLowerer::PerVertex(
     return Copy;
 }
 
+/* The same control point input read from the point Index names */
+UINT
+HcLowerer::RelativePoint(
+    _In_ UINT Value,
+    _In_ UINT Index)
+{
+    const HC_IR_VALUE& Info = Ir.Values[Value];
+    UINT Copy;
+
+    if (Info.Kind == HcValueInst)
+        return Op2(HcIrINe, RelativePoint(Ir.Insts[Info.Inst].Args[0], Index), Ir.Constant(0));
+    if (Info.Kind != HcValueInput)
+        return Value;
+
+    auto Found = RelativePoints.find(std::make_pair(Value, Index));
+    if (Found != RelativePoints.end() && Found->second < Ir.Values.size() && Ir.Values[Found->second].Index == Index)
+        return Found->second;
+
+    Copy = Ir.NewValue(HcValueInput);
+    Ir.Values[Copy] = Ir.Values[Value];
+    Ir.Values[Copy].Vertex = 0;
+    Ir.Values[Copy].Index = Index;
+    RelativePoints[std::make_pair(Value, Index)] = Copy;
+    return Copy;
+}
+
 /* Flattens a parameter into signature elements, structs by member semantics */
 BOOL
 HcLowerer::AddElements(
@@ -7176,6 +7211,23 @@ HcLowerer::LowerPatchFunction(
 
     FindForkOnly(Entry, Function);
 
+    /* Every UAV element the program declares becomes an empty join phase */
+    for (HC_VARIABLE* Variable : Program.Globals)
+    {
+        const HC_TYPE* Leaf = Variable->Type;
+        UINT Count = 1;
+
+        if (Variable->Storage & HC_STORE_STATIC)
+            continue;
+        while (Leaf->Shape == HcShapeArray)
+        {
+            Count *= Leaf->Count;
+            Leaf = Leaf->Element;
+        }
+        if (Leaf->Shape == HcShapeObject && Leaf->Object >= HcObjectRWTexture1D && Leaf->Object <= HcObjectConsumeStructuredBuffer)
+            Ir.EmptyJoins += Count;
+    }
+
     /* Control point outputs in the order the entry point returned them */
     for (const HC_IR_OUTPUT& Write : Ir.Writes)
         ControlSlots.emplace_back(Write.Element, Write.Component);
@@ -7185,6 +7237,7 @@ HcLowerer::LowerPatchFunction(
     State = HC_STATE();
     Cse.clear();
     PushCse();
+    NoCse = !(Model.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION);
 
     Keys.push_back(0);
     Frame.Function = Function;
