@@ -384,7 +384,12 @@ HcParser::BuiltinType(
         return nullptr;
 
     if (Length == Name.size())
+    {
+        /* dword keeps its own name in reflection */
+        if (Name == "dword")
+            return Program.WithAlias(Program.Scalar(Base), Name);
         return Program.Scalar(Base);
+    }
 
     if (Name.size() == Length + 1 && Name[Length] >= '1' && Name[Length] <= '4')
         return Program.Vector(Base, Name[Length] - '0');

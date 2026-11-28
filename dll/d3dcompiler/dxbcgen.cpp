@@ -145,6 +145,10 @@ HcRdefWriter::TypeName(
 {
     while (Type->Shape == HcShapeArray)
         Type = Type->Element;
+
+    /* Scalar uint is named after its internal spelling */
+    if (Type->Shape == HcShapeScalar && Type->Base == HcBaseUint)
+        return SharedString("dword");
     return SharedString(HcTypeName(Type));
 }
 
@@ -316,6 +320,8 @@ HcRdefWriter::Build(VOID)
             }
         }
 
+        if (Resource.Variable != nullptr && Resource.Variable->Binding.HasRegister)
+            Entry.Flags |= D3D_SIF_USERPACKED;
         Bindings.push_back(Entry);
     }
 
@@ -332,11 +338,8 @@ HcRdefWriter::Build(VOID)
         Entry.Slot = Shader.BufferSlot[Index];
         Entry.Count = 1;
         Entry.Type = Program.Buffers[Index]->Texture ? D3D_SIT_TBUFFER : D3D_SIT_CBUFFER;
-        for (HC_VARIABLE* Variable : Program.Buffers[Index]->Variables)
-        {
-            if (Variable->Binding.HasPackOffset)
-                Entry.Flags = D3D_SIF_USERPACKED;
-        }
+        if (Program.Buffers[Index]->Binding.HasRegister)
+            Entry.Flags = D3D_SIF_USERPACKED;
         Bindings.push_back(Entry);
     }
 
@@ -362,16 +365,68 @@ HcRdefWriter::Build(VOID)
         Chunk.Put(Record + 28, Bindings[Index].Flags);
     }
 
-    if (!Buffers.empty())
-        Chunk.Align();
-    BufferOffset = Chunk.Reserve((UINT)Buffers.size() * 24);
-    for (size_t Index = 0; Index < Buffers.size(); Index++)
+    /* Structured resources describe their element as a one variable buffer after the real ones */
+    std::vector<const HC_IR_RESOURCE*> Structured;
+    for (const HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        HC_BUFFER* Buffer = Program.Buffers[Buffers[Index]];
-        UINT Record = BufferOffset + (UINT)Index * 24;
+        if (Resource.Used && Resource.Stride != 0 && Resource.Inner != nullptr)
+            Structured.push_back(&Resource);
+    }
+    std::stable_sort(Structured.begin(), Structured.end(), [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) {
+        BOOL LeftUav = Left->Type >= D3D_SIT_UAV_RWTYPED;
+        BOOL RightUav = Right->Type >= D3D_SIT_UAV_RWTYPED;
+
+        if (LeftUav != RightUav)
+            return !LeftUav;
+        return Left->Slot < Right->Slot;
+    });
+
+    UINT BufferCount = (UINT)(Buffers.size() + Structured.size());
+
+    if (BufferCount != 0)
+        Chunk.Align();
+    BufferOffset = Chunk.Reserve(BufferCount * 24);
+    for (UINT Index = 0; Index < BufferCount; Index++)
+    {
+        UINT Record = BufferOffset + Index * 24;
         UINT VariableSize = Sm5 ? 40 : 24;
         UINT List;
         UINT Flags = 0;
+
+        if (Index >= Buffers.size())
+        {
+            const HC_IR_RESOURCE* Resource = Structured[Index - Buffers.size()];
+            UINT Name;
+            UINT Type;
+
+            Chunk.Put(Record, SharedString(Resource->Name));
+            Chunk.Put(Record + 4, 1);
+            Chunk.Put(Record + 12, Resource->Stride);
+            Chunk.Put(Record + 16, 0);
+            Chunk.Put(Record + 20, D3D_CT_RESOURCE_BIND_INFO);
+
+            Chunk.Align();
+            List = Chunk.Reserve(VariableSize);
+            Chunk.Put(Record + 8, List);
+            Name = Chunk.String("$Element");
+            Type = EmitType(Resource->Inner, FALSE);
+            Chunk.Put(List, Name);
+            Chunk.Put(List + 4, 0);
+            Chunk.Put(List + 8, Resource->Stride);
+            Chunk.Put(List + 12, D3D_SVF_USED);
+            Chunk.Put(List + 16, Type);
+            Chunk.Put(List + 20, 0);
+            if (Sm5)
+            {
+                Chunk.Put(List + 24, 0xFFFFFFFFu);
+                Chunk.Put(List + 28, 0);
+                Chunk.Put(List + 32, 0xFFFFFFFFu);
+                Chunk.Put(List + 36, 0);
+            }
+            continue;
+        }
+
+        HC_BUFFER* Buffer = Program.Buffers[Buffers[Index]];
 
         for (HC_VARIABLE* Variable : Buffer->Variables)
         {
@@ -431,8 +486,8 @@ HcRdefWriter::Build(VOID)
         UINT Creator = Chunk.String(HC_CREATOR);
 
         Chunk.Align();
-        Chunk.Put(0, (UINT)Buffers.size());
-        Chunk.Put(4, Buffers.empty() ? 0 : BufferOffset);
+        Chunk.Put(0, BufferCount);
+        Chunk.Put(4, BufferCount == 0 ? 0 : BufferOffset);
         Chunk.Put(8, (UINT)Bindings.size());
         Chunk.Put(12, BindingOffset);
         Chunk.Put(16, Target.Minor | (Target.Major << 8) | (HcProgramType(Target.Stage) << 16));

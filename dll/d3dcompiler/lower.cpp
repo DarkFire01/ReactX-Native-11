@@ -1053,6 +1053,10 @@ HcLowerer::Convert(
     for (UINT Index = 0; Index < Count; Index++)
     {
         UINT Source = Values.size() == 1 ? 0 : Index;
+
+        /* A smaller matrix takes the top left corner of a bigger one */
+        if (From->Shape == HcShapeMatrix && To->Shape == HcShapeMatrix && Values.size() != 1)
+            Source = (Index / To->Columns) * From->Columns + (Index % To->Columns);
         HC_BASE FromBase = HcComponentBase(From, Source);
         HC_BASE ToBase = HcComponentBase(To, Index);
 
@@ -3576,7 +3580,12 @@ HcLowerer::Statements(
             }
 
             Conditional(
-                Returned, !Heavy, [&]() {}, [&]() { Statements(List, Index); });
+                Returned, !Heavy, [&]() {},
+                [&]() {
+                    /* On this path nothing has returned yet */
+                    State.Env[Frames.back().ReturnedKey] = HC_VALUES{ Ir.Constant(0) };
+                    Statements(List, Index);
+                });
         }
         return;
     }

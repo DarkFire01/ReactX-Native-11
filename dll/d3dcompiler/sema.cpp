@@ -1313,6 +1313,9 @@ HcParser::Evaluate(
             {
                 UINT Source = FromCount == 1 ? 0 : Index;
 
+                if (From->Shape == HcShapeMatrix && Expr->Type->Shape == HcShapeMatrix && FromCount != 1)
+                    Source = (Index / Expr->Type->Columns) * From->Columns + (Index % Expr->Type->Columns);
+
                 if (Source >= FromCount)
                     return FALSE;
                 Value.push_back(HcConvertScalar(Left[Source], HcComponentBase(From, Source),
