@@ -44,6 +44,7 @@ enum HC_SIG
     HcSigInterlocked,
     HcSigInterlockedCompare,
     HcSigTexture,
+    HcSigRasterizer,
 };
 
 struct HC_INTRINSIC_ENTRY
@@ -159,6 +160,8 @@ static const HC_INTRINSIC_ENTRY HcIntrinsics[] = {
     { "tex2Dbias", HcIntrinsicTex2DBias, HcSigTexture, 2, 2 },
     { "tex2Dgrad", HcIntrinsicTex2DGrad, HcSigTexture, 4, 4 },
     { "tex2Dproj", HcIntrinsicTex2DProj, HcSigTexture, 2, 2 },
+    { "GetRenderTargetSampleCount", HcIntrinsicGetRenderTargetSampleCount, HcSigRasterizer, 0, 0 },
+    { "GetRenderTargetSamplePosition", HcIntrinsicGetRenderTargetSamplePosition, HcSigRasterizer, 1, 1 },
 };
 
 static VOID
@@ -341,6 +344,8 @@ static const struct
     { "tex2Dbias", "=sampler2D,F.4" },
     { "tex2Dgrad", "=sampler2D,F.2,F.2,F.2" },
     { "tex2Dproj", "=sampler2D,F.4" },
+    { "GetRenderTargetSampleCount", "" },
+    { "GetRenderTargetSamplePosition", "=int" },
 };
 
 /* The type lists the candidate forms use */
@@ -803,6 +808,18 @@ HcParser::MakeIntrinsic(
 
     switch (Entry->Sig)
     {
+        case HcSigRasterizer:
+            if (Entry->Id == HcIntrinsicGetRenderTargetSampleCount)
+                return HcNewIntrinsic(*this, Entry->Id, Program.Scalar(HcBaseUint), Location);
+            if (!HcIsNumeric(Args[0]->Type) || HcComponentCount(Args[0]->Type) != 1)
+            {
+                HcNoMatch(*this, Location, Text, Count);
+                return MakeError(Location);
+            }
+            Expr = HcNewIntrinsic(*this, Entry->Id, Program.Vector(HcBaseFloat, 2), Location);
+            Expr->Args.push_back(Convert(Args[0], Program.Scalar(HcBaseInt), HcConvertExplicit, Location, Text));
+            return Expr;
+
         case HcSigFloatUnary:
         case HcSigFloatBinary:
         case HcSigFloatTernary:

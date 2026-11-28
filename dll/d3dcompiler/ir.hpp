@@ -9,6 +9,8 @@
 
 #include "hlsl.hpp"
 
+#include <set>
+
 #define HC_NONE 0xFFFFFFFFu
 
 /* Operations; lane ops work on each component independently */
@@ -427,6 +429,10 @@ public:
 
     std::unordered_map<UINT, UINT> ConstantMap;
     std::unordered_map<UINT64, UINT> WideConstantMap;
+    /* Hull shaders: constant buffer variables read only by loops over the tess factors, which the reference
+       turns into instanced fork phases and leaves unmarked in reflection */
+    std::set<const HC_VARIABLE*> ForkOnly;
+
     /* Dynamic linkage: classes by type id, interface variables in slot order, function bodies made */
     std::vector<HC_STRUCT*> ClassTypes;
     std::vector<HC_IR_INTERFACE> Interfaces;

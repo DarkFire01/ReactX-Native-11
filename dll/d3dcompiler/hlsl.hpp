@@ -653,6 +653,8 @@ enum HC_INTRINSIC
     HcIntrinsicTex2DBias,
     HcIntrinsicTex2DGrad,
     HcIntrinsicTex2DProj,
+    HcIntrinsicGetRenderTargetSampleCount,
+    HcIntrinsicGetRenderTargetSamplePosition,
     HcIntrinsicCount,
 };
 

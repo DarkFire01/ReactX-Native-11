@@ -983,6 +983,10 @@ HcCodegen::AssignSlots(VOID)
     for (HC_IR_OUTPUT& Write : Ir.PatchWrites)
         NoteBuffer(Write.Value);
 
+    /* Variables only instanced fork phases read stay unmarked, as the reference leaves them */
+    for (const HC_VARIABLE* Variable : Ir.ForkOnly)
+        Out.UsedVariables.erase(const_cast<HC_VARIABLE*>(Variable));
+
     /* Class instances can be reached through any interface slot */
     for (HC_VARIABLE* Variable : Program.Globals)
     {
@@ -2849,6 +2853,14 @@ HcCodegen::EmitOp(
             Swizzle[Components[Lane]] = (UCHAR)Inst.Swizzle[Lanes[Lane]];
     }
 
+    /* The rasterizer stands in for a resource when the render target's samples are asked for */
+    auto RasterizerOperand = [&](const UCHAR* Selected) {
+        Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_RASTERIZER, D3D10_SB_OPERAND_INDEX_0D) |
+                              ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Selected[0], Selected[1], Selected[2], Selected[3]));
+    };
+
     /* Operand values for the n-th argument, laid out from x */
     auto Operand = [&](UINT Which) -> std::vector<UINT> {
         UINT Start = Ir.ArgStart(Inst, Which);
@@ -3034,7 +3046,10 @@ HcCodegen::EmitOp(
                 return;
             Begin(D3D10_1_SB_OPCODE_SAMPLE_POS);
             DestRegister(DestLoc, Mask);
-            ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+            if (Resource == nullptr)
+                RasterizerOperand(Swizzle);
+            else
+                ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
             SourceScalar(Operand(0)[0]);
             End();
             return;
@@ -3043,9 +3058,13 @@ HcCodegen::EmitOp(
             if (Lanes.empty())
                 return;
             Begin(D3D10_1_SB_OPCODE_SAMPLE_INFO);
-            Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_RETURN_TYPE(D3D10_SB_INSTRUCTION_RETURN_UINT);
+            if (Inst.Aux2 == 0)
+                Instruction.back() |= ENCODE_D3D10_SB_INSTRUCTION_RETURN_TYPE(D3D10_SB_INSTRUCTION_RETURN_UINT);
             DestRegister(DestLoc, Mask);
-            ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
+            if (Resource == nullptr)
+                RasterizerOperand(Swizzle);
+            else
+                ResourceOperand(D3D10_SB_OPERAND_TYPE_RESOURCE, ResourceSlot(Resource), Swizzle);
             End();
             return;
 

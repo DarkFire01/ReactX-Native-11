@@ -175,6 +175,7 @@ private:
     HC_VALUES ThisValues(_In_ HC_STRUCT* Class, _In_ UINT Slot, _In_ UINT Index);
     BOOL IsUniform(_In_ UINT Value, _In_ UINT Depth);
     VOID AssignClassTypes(VOID);
+    VOID FindForkOnly(_In_ HC_FUNCTION* Entry, _In_ HC_FUNCTION* Patch);
 
     /* Analysis of syntax trees */
     BOOL HasHeavyWork(_In_opt_ HC_STMT* Stmt);
@@ -1621,7 +1622,19 @@ HcLowerer::ConvertScalar(
         return Op1(HcIsSignedBase(To) ? HcIrFtoI : HcIrFtoU, Value);
 
     if (ToFloat)
+    {
+        const HC_IR_VALUE& Info = Ir.Values[Ir.Resolve(Value)];
+
+        if (!HcIsSignedBase(From) && Info.Kind == HcValueInst && Ir.Insts[Info.Inst].Op == HcIrSampleInfo &&
+            Ir.Insts[Info.Inst].Aux2 == 0)
+        {
+            HC_IR_INST Inst = Ir.Insts[Info.Inst];
+
+            Inst.Aux2 = 1;
+            return Ir.Insts[Emit(Inst)].Result[0];
+        }
         return Op1(HcIsSignedBase(From) ? HcIrItoF : HcIrUtoF, Value);
+    }
 
     return Value;
 }
@@ -1674,6 +1687,8 @@ HcLowerer::Convert(
             return Lanes(HcIrAnd, Result, HC_VALUES{ Ir.Constant(ToFloat ? HC_FLOAT_ONE : 1) });
         if (FromFloat && !ToFloat)
             return Lanes(HcIsSignedBase(ToBase) ? HcIrFtoI : HcIrFtoU, Result);
+        if (!FromFloat && ToFloat && Result.size() == 1)
+            return HC_VALUES{ ConvertScalar(Result[0], FromBase, ToBase) };
         if (!FromFloat && ToFloat)
             return Lanes(HcIsSignedBase(FromBase) ? HcIrItoF : HcIrUtoF, Result);
         return Result;
@@ -2901,6 +2916,100 @@ HcLowerer::Call(
     if (Node->ThisCall)
         return MethodCall(Node);
     return Inline(Node->Function, Node->Args);
+}
+
+/* Constant buffer variables that only loops writing tess factors element by element read */
+VOID
+HcLowerer::FindForkOnly(
+    _In_ HC_FUNCTION* Entry,
+    _In_ HC_FUNCTION* Patch)
+{
+    std::set<const HC_VARIABLE*> Inside;
+    std::set<const HC_VARIABLE*> Outside;
+    std::set<const HC_FUNCTION*> Seen;
+    std::function<VOID(HC_STMT*, BOOL)> Walk;
+    std::function<VOID(HC_EXPR*, BOOL)> Look;
+
+    /* A loop whose body stores to an output array element picked by its counter */
+    auto ForkLoop = [&](HC_STMT* Loop) -> BOOL {
+        HC_VARIABLE* Counter;
+        BOOL Found = FALSE;
+        std::function<VOID(HC_STMT*)> Scan;
+        std::function<VOID(HC_EXPR*)> ScanExpr;
+
+        if (Loop->Kind != HcStmtFor || Loop->Init == nullptr || Loop->Init->Kind != HcStmtDecl || Loop->Init->Variables.size() != 1)
+            return FALSE;
+        Counter = Loop->Init->Variables[0];
+        ScanExpr = [&](HC_EXPR* Expr) {
+            if (Expr == nullptr)
+                return;
+            if (Expr->Kind == HcExprAssign && Expr->Args[0]->Kind == HcExprIndex &&
+                Expr->Args[0]->Args[1]->Kind == HcExprVariable && Expr->Args[0]->Args[1]->Variable == Counter &&
+                Expr->Args[0]->Args[0]->Kind == HcExprMember)
+            {
+                const HC_EXPR* Base = Expr->Args[0]->Args[0];
+                const HC_FIELD& Field = Base->Args[0]->Type->Struct->Fields[Base->Member];
+                std::string Name = Field.Semantic.Name;
+
+                for (CHAR& Letter : Name)
+                    Letter = (CHAR)toupper((UCHAR)Letter);
+                if (Name == "SV_TESSFACTOR" || Name == "SV_INSIDETESSFACTOR")
+                    Found = TRUE;
+            }
+            for (HC_EXPR* Arg : Expr->Args)
+                ScanExpr(Arg);
+        };
+        Scan = [&](HC_STMT* Stmt) {
+            if (Stmt == nullptr)
+                return;
+            ScanExpr(Stmt->Expr);
+            ScanExpr(Stmt->Condition);
+            ScanExpr(Stmt->Step);
+            Scan(Stmt->Init);
+            Scan(Stmt->Body);
+            Scan(Stmt->Else);
+            for (HC_STMT* Child : Stmt->List)
+                Scan(Child);
+        };
+        Scan(Loop->Body);
+        return Found;
+    };
+
+    Look = [&](HC_EXPR* Expr, BOOL InFork) {
+        if (Expr == nullptr)
+            return;
+        if (Expr->Kind == HcExprVariable && Expr->Variable->Buffer != nullptr)
+            (InFork ? Inside : Outside).insert(Expr->Variable);
+        if (Expr->Kind == HcExprCall && Expr->Function != nullptr && Seen.insert(Expr->Function).second)
+            Walk(Expr->Function->Body, InFork);
+        for (HC_EXPR* Arg : Expr->Args)
+            Look(Arg, InFork);
+    };
+    Walk = [&](HC_STMT* Stmt, BOOL InFork) {
+        if (Stmt == nullptr)
+            return;
+        if (!InFork && ForkLoop(Stmt))
+            InFork = TRUE;
+        Look(Stmt->Expr, InFork);
+        Look(Stmt->Condition, InFork);
+        Look(Stmt->Step, InFork);
+        for (HC_VARIABLE* Variable : Stmt->Variables)
+            Look(Variable->Init, InFork);
+        Walk(Stmt->Init, InFork);
+        Walk(Stmt->Body, InFork);
+        Walk(Stmt->Else, InFork);
+        for (HC_STMT* Child : Stmt->List)
+            Walk(Child, InFork);
+    };
+
+    Walk(Entry->Body, FALSE);
+    Seen.clear();
+    Walk(Patch->Body, FALSE);
+    for (const HC_VARIABLE* Variable : Inside)
+    {
+        if (!Outside.count(Variable))
+            Ir.ForkOnly.insert(Variable);
+    }
 }
 
 /* Type ids: the classes behind each interface variable in slot order, later declarations first */
@@ -4137,6 +4246,32 @@ HcLowerer::Intrinsic(
             if (Want && !Old.empty())
                 Store(Node->Args.back(), Old);
             return HC_VALUES();
+        }
+        case HcIntrinsicGetRenderTargetSampleCount:
+        case HcIntrinsicGetRenderTargetSamplePosition:
+        {
+            HC_IR_INST Inst;
+            UINT Id;
+
+            /* The rasterizer's sample pattern needs shader model 4.1 */
+            if (Model.Major == 4 && Model.Minor == 0)
+            {
+                Diag.Error(&Node->Location, 4532, "cannot map expression to %s instruction set", HcProfileName(Model).c_str());
+                Failed = TRUE;
+                return Zeroes(Node->Type);
+            }
+            Inst.Op = Node->Intrinsic == HcIntrinsicGetRenderTargetSampleCount ? HcIrSampleInfo : HcIrSamplePos;
+            Inst.Width = Inst.Op == HcIrSampleInfo ? 1 : 2;
+            if (Inst.Op == HcIrSamplePos)
+            {
+                Inst.ArgCount = 1;
+                Inst.ArgWidth[0] = 1;
+                Inst.Args.push_back(Args[0][0]);
+            }
+            Id = Emit(Inst);
+            for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+                Result.push_back(Ir.Insts[Id].Result[Lane]);
+            return Result;
         }
         case HcIntrinsicAllMemoryBarrier:
         case HcIntrinsicAllMemoryBarrierWithGroupSync:
@@ -6992,6 +7127,8 @@ HcLowerer::LowerPatchFunction(
         Failed = TRUE;
         return;
     }
+
+    FindForkOnly(Entry, Function);
 
     /* Control point outputs in the order the entry point returned them */
     for (const HC_IR_OUTPUT& Write : Ir.Writes)
