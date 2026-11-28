@@ -48,12 +48,16 @@ struct HC_L9_DCL
     UINT Mask = 0xF;
 };
 
-/* A uniform and the float registers it got */
+/* A uniform and the registers it got */
 struct HC_L9_CONSTANT
 {
     const HC_VARIABLE* Variable = nullptr;
     UINT Register = 0;
     UINT Count = 0;
+    /* D3DXREGISTER_SET numbering: 0 bool, 1 int, 2 float, 3 sampler */
+    UINT Set = 2;
+    /* Sampler entries: the D3D_SVT sampler type */
+    UINT SamplerType = 0;
 };
 
 /* What a temp lane holds after a comparison was turned into arithmetic */
@@ -95,6 +99,9 @@ private:
     BOOL Translate(_In_ const HC_SM4_INSTRUCTION& Inst);
     BOOL Compare(_In_ const HC_SM4_INSTRUCTION& Inst, _In_ HC_L9_CONDITION Kind, _In_ BOOL Swap);
     BOOL Select(_In_ const HC_SM4_INSTRUCTION& Inst);
+    BOOL Sample(_In_ const HC_SM4_INSTRUCTION& Inst);
+    UINT Unit(_In_ UINT Texture, _In_ UINT Sampler);
+    VOID MapSamplers(VOID);
     BOOL Condition(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _Out_ HC_L9_CONDITION* Kind);
     BOOL Source(_In_ const HC_SM4_OPERAND& Operand, _In_ UINT Mask, _In_ BOOL Replicate, _Out_ HC_L9_REG* Reg);
     BOOL Dest(_In_ const HC_SM4_OPERAND& Operand, _Out_ HC_L9_REG* Reg, _Out_ UINT* Mask);
@@ -146,6 +153,10 @@ private:
     /* Texture and sampler pairs in order of first use */
     std::vector<std::pair<UINT, UINT>> Samplers;
     std::map<UINT, UINT> SamplerDimension;
+    /* Shader model 2 and 3: sampler register of each shader model 4 sampler slot, and the kind of each register */
+    std::map<UINT, UINT> SamplerUnits;
+    std::map<UINT, UINT> UnitKinds;
+    UINT SampleIndex = 0;
     /* Pixel shader inputs as texture coordinate registers, outputs kept in temps until the end */
     std::map<UINT, UINT> InputMap;
     std::map<UINT, UINT> InputMask;
@@ -829,6 +840,185 @@ HcLegacyTranslator::Select(
     return TRUE;
 }
 
+/* sample, sample_l, sample_b and sample_d become texld, texldp, texldl, texldb or texldd */
+BOOL
+HcLegacyTranslator::Sample(
+    _In_ const HC_SM4_INSTRUCTION& Inst)
+{
+    UINT Texture = (UINT)Inst.Operand[2].Index[0].Value;
+    UINT Sampler = (UINT)Inst.Operand[3].Index[0].Value;
+    UINT Register = Unit(Texture, Sampler);
+    UINT Form = SampleIndex < Code.SampleForms.size() ? Code.SampleForms[SampleIndex] : 0;
+    UINT Dimension = SamplerDimension[Texture];
+    UINT Lanes = Dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURE1D   ? 0x1
+                 : Dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D ? 0x3
+                                                                      : 0x7;
+    UINT Need = Lanes;
+    BOOL Model3 = Native && Target.LegacyMajor >= 3;
+    BOOL Direct;
+    UINT Opcode = D3DSIO_TEX;
+    UINT Mask;
+    UINT Count = 2;
+    HC_L9_REG Dst;
+    HC_L9_REG Read[4];
+
+    SampleIndex++;
+    if (Register == HC_NONE || !Dest(Inst.Operand[0], &Dst, &Mask))
+        return FALSE;
+
+    switch (Inst.Opcode)
+    {
+        case D3D10_SB_OPCODE_SAMPLE_L:
+            Opcode = D3DSIO_TEXLDL;
+            Need = 0xF;
+            break;
+        case D3D10_SB_OPCODE_SAMPLE_B:
+            Opcode = D3DSIO_TEX | D3DSI_TEXLD_BIAS;
+            Need = 0xF;
+            break;
+        case D3D10_SB_OPCODE_SAMPLE_D:
+            Opcode = D3DSIO_TEXLDD;
+            Count = 4;
+            break;
+        default:
+            if (Form == 1)
+            {
+                Opcode = D3DSIO_TEX | D3DSI_TEXLD_PROJECT;
+                Need = 0xF;
+            }
+            break;
+    }
+    if (!Pixel && Opcode != D3DSIO_TEXLDL)
+        return Unsupported("sampling in a vertex shader");
+
+    if (!Source(Inst.Operand[1], Need, FALSE, &Read[0]))
+        return FALSE;
+
+    /* Coordinates read in place keep the register's other lanes, they feed the derivatives */
+    Direct = TRUE;
+    for (UINT Lane = 0; Lane < 4; Lane++)
+    {
+        if ((Need & (1u << Lane)) && Inst.Operand[1].Swizzle[Lane] != Lane)
+            Direct = FALSE;
+    }
+    for (UINT Lane = 0; Lane < 4 && Direct; Lane++)
+        Read[0].Swizzle[Lane] = (UCHAR)Lane;
+
+    /* texldl and texldb take the level from .w of the coordinate register */
+    if (Inst.Opcode == D3D10_SB_OPCODE_SAMPLE_L || Inst.Opcode == D3D10_SB_OPCODE_SAMPLE_B)
+    {
+        HC_L9_REG Level;
+
+        if (!Source(Inst.Operand[4], 0x1, FALSE, &Level))
+            return FALSE;
+        if (Level.File != Read[0].File || Level.Index != Read[0].Index || Level.Swizzle[0] != Read[0].Swizzle[3] ||
+            Level.Negate != Read[0].Negate || Level.Absolute != Read[0].Absolute)
+        {
+            HC_L9_REG Into;
+            UINT Last = 0x8;
+
+            Into.Index = Scratch();
+            EmitLegal(D3DSIO_MOV, Into, Lanes, FALSE, &Read[0], &Lanes, 1);
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Level.Swizzle[Lane] = Level.Swizzle[0];
+            EmitLegal(D3DSIO_MOV, Into, Last, FALSE, &Level, &Last, 1);
+            Read[0] = Into;
+        }
+    }
+
+    /* Shader model 3 reads coordinates with any swizzle; earlier models want a plain t# or r# */
+    Direct = !Read[0].Negate && !Read[0].Absolute && Read[0].File != HC_L9_CONST;
+    for (UINT Lane = 0; Lane < 4 && Direct && !Model3; Lane++)
+    {
+        if ((Need & (1u << Lane)) && Read[0].Swizzle[Lane] != Lane)
+            Direct = FALSE;
+    }
+    if (!Direct)
+    {
+        HC_L9_REG Into;
+
+        Into.Index = Scratch();
+        EmitLegal(D3DSIO_MOV, Into, Need, FALSE, &Read[0], &Need, 1);
+        Read[0] = Into;
+    }
+    if (!Model3)
+    {
+        for (UINT Lane = 0; Lane < 4; Lane++)
+            Read[0].Swizzle[Lane] = (UCHAR)Lane;
+    }
+    Read[1] = HC_L9_REG();
+    Read[1].File = HC_L9_SAMPLER;
+    Read[1].Index = Register;
+
+    if (Count == 4)
+    {
+        if (!Source(Inst.Operand[4], Need, FALSE, &Read[2]) || !Source(Inst.Operand[5], Need, FALSE, &Read[3]))
+            return FALSE;
+
+        /* Gradients come from temps; one move serves both when they share a register */
+        for (UINT Index = 2; Index < 4; Index++)
+        {
+            HC_L9_REG Whole = Read[Index];
+            HC_L9_REG Into;
+            UINT Full = 0xF;
+
+            if (Read[Index].File == HC_L9_TEMP)
+                continue;
+            Whole.Negate = FALSE;
+            Whole.Absolute = FALSE;
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Whole.Swizzle[Lane] = (UCHAR)Lane;
+            Full = 0;
+            for (UINT Other = Index; Other < 4; Other++)
+            {
+                for (UINT Lane = 0; Lane < 4; Lane++)
+                {
+                    if ((Need & (1u << Lane)) && Read[Other].File == Read[Index].File && Read[Other].Index == Read[Index].Index)
+                        Full |= 1u << Read[Other].Swizzle[Lane];
+                }
+            }
+            Into.Index = Scratch();
+            Emit(D3DSIO_MOV, Into, Full, FALSE, &Whole, 1);
+            for (UINT Other = Index + 1; Other < 4; Other++)
+            {
+                if (Read[Other].File == Read[Index].File && Read[Other].Index == Read[Index].Index)
+                {
+                    Read[Other].File = HC_L9_TEMP;
+                    Read[Other].Index = Into.Index;
+                }
+            }
+            Read[Index].File = HC_L9_TEMP;
+            Read[Index].Index = Into.Index;
+        }
+    }
+
+    /* The texture swizzle and partial writes go through a temp */
+    Direct = Mask == 0xF && (Dst.File == HC_L9_TEMP || (Model3 && Pixel && Dst.File == HC_L9_COLOROUT));
+    for (UINT Lane = 0; Lane < 4; Lane++)
+    {
+        if (Inst.Operand[2].Swizzle[Lane] != Lane && (Mask & (1u << Lane)))
+            Direct = FALSE;
+    }
+    if (Direct)
+    {
+        Emit(Opcode, Dst, 0xF, FALSE, Read, Count);
+        return TRUE;
+    }
+
+    {
+        HC_L9_REG Into;
+        HC_L9_REG Value;
+
+        Into.Index = Scratch();
+        Emit(Opcode, Into, 0xF, FALSE, Read, Count);
+        Value = Into;
+        for (UINT Lane = 0; Lane < 4; Lane++)
+            Value.Swizzle[Lane] = Inst.Operand[2].Swizzle[Lane];
+        EmitLegal(D3DSIO_MOV, Dst, Mask, FALSE, &Value, &Mask, 1);
+    }
+    return TRUE;
+}
+
 BOOL
 HcLegacyTranslator::Translate(
     _In_ const HC_SM4_INSTRUCTION& Inst)
@@ -944,42 +1134,10 @@ HcLegacyTranslator::Translate(
             Count = Inst.Opcode == D3D10_SB_OPCODE_DIV ? 2 : 1;
             break;
         case D3D10_SB_OPCODE_SAMPLE:
-        {
-            UINT Texture = (UINT)Inst.Operand[2].Index[0].Value;
-            UINT Sampler = (UINT)Inst.Operand[3].Index[0].Value;
-            UINT Unit = HC_NONE;
-            HC_L9_REG Read[2];
-
-            if (!Pixel)
-                return Unsupported("sampling in a vertex shader");
-            for (UINT Index = 0; Index < Samplers.size(); Index++)
-            {
-                if (Samplers[Index].first == Texture && Samplers[Index].second == Sampler)
-                    Unit = Index;
-            }
-            if (Unit == HC_NONE || !Dest(Inst.Operand[0], &Dst, &Mask) || !Source(Inst.Operand[1], 0x3, FALSE, &Read[0]))
-                return FALSE;
-            if (Mask != 0xF)
-                return Unsupported("this sample form");
-
-            /* Coordinates come from a register read without a swizzle */
-            if (Read[0].Swizzle[0] != 0 || Read[0].Swizzle[1] != 1 || Read[0].File == HC_L9_CONST || Read[0].Negate ||
-                Read[0].Absolute)
-            {
-                HC_L9_REG Into;
-                UINT Two = 0x3;
-
-                Into.Index = Scratch();
-                EmitLegal(D3DSIO_MOV, Into, 0x3, FALSE, &Read[0], &Two, 1);
-                Read[0] = Into;
-            }
-            for (UINT Lane = 0; Lane < 4; Lane++)
-                Read[0].Swizzle[Lane] = (UCHAR)Lane;
-            Read[1].File = HC_L9_SAMPLER;
-            Read[1].Index = Unit;
-            Emit(D3DSIO_TEX, Dst, Mask, FALSE, Read, 2);
-            return TRUE;
-        }
+        case D3D10_SB_OPCODE_SAMPLE_L:
+        case D3D10_SB_OPCODE_SAMPLE_B:
+        case D3D10_SB_OPCODE_SAMPLE_D:
+            return Sample(Inst);
         default:
             return Unsupported("this instruction");
     }
@@ -1349,6 +1507,117 @@ HcLegacyTranslator::MapUniforms(VOID)
     }
 }
 
+/* Sampler registers: explicit ones first, then whole variables in declaration order */
+VOID
+HcLegacyTranslator::MapSamplers(VOID)
+{
+    std::map<const HC_VARIABLE*, std::vector<std::pair<UINT, UINT>>> Variables;
+    std::vector<const HC_VARIABLE*> Order;
+    std::set<UINT> Taken;
+
+    for (const auto& Pair : Samplers)
+    {
+        for (const HC_IR_RESOURCE& Resource : Ir.Resources)
+        {
+            if (Resource.Type != D3D_SIT_SAMPLER || !Resource.Used || Resource.Slot != Pair.second || Resource.Variable == nullptr)
+                continue;
+            if (!Variables.count(Resource.Variable))
+                Order.push_back(Resource.Variable);
+            Variables[Resource.Variable].emplace_back(Pair.second, Resource.ArrayElement != HC_NONE ? Resource.ArrayElement : 0);
+            break;
+        }
+    }
+
+    std::stable_sort(Order.begin(), Order.end(), [](const HC_VARIABLE* Left, const HC_VARIABLE* Right) {
+        BOOL LeftFixed = Left->Binding.HasRegister;
+        BOOL RightFixed = Right->Binding.HasRegister;
+
+        if (LeftFixed != RightFixed)
+            return LeftFixed > RightFixed;
+        return Left->Order < Right->Order;
+    });
+
+    for (const HC_VARIABLE* Variable : Order)
+    {
+        const HC_TYPE* Type = Variable->Type;
+        HC_L9_CONSTANT Constant;
+        UINT Count = 1;
+        UINT Base = 0;
+        UINT Kind = D3D_SVT_SAMPLER2D;
+
+        while (Type->Shape == HcShapeArray)
+        {
+            Count *= Type->Count;
+            Type = Type->Element;
+        }
+        if (Variable->Binding.HasRegister)
+        {
+            Base = Variable->Binding.Index;
+        }
+        else
+        {
+            for (;; Base++)
+            {
+                BOOL Free = TRUE;
+
+                for (UINT Index = 0; Index < Count; Index++)
+                {
+                    if (Taken.count(Base + Index))
+                        Free = FALSE;
+                }
+                if (Free)
+                    break;
+            }
+        }
+        for (UINT Index = 0; Index < Count; Index++)
+            Taken.insert(Base + Index);
+
+        for (const auto& Use : Variables[Variable])
+        {
+            UINT Dimension = D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D;
+
+            for (const auto& Pair : Samplers)
+            {
+                if (Pair.second == Use.first)
+                    Dimension = SamplerDimension[Pair.first];
+            }
+            Kind = Dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURE1D     ? D3D_SVT_SAMPLER1D
+                   : Dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D   ? D3D_SVT_SAMPLER3D
+                   : Dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE ? D3D_SVT_SAMPLERCUBE
+                                                                          : D3D_SVT_SAMPLER2D;
+            SamplerUnits[Use.first] = Base + Use.second;
+            UnitKinds[Base + Use.second] = Dimension;
+        }
+
+        Constant.Variable = Variable;
+        Constant.Register = Base;
+        Constant.Count = Count;
+        Constant.Set = 3;
+        Constant.SamplerType = Kind;
+        Uniforms.push_back(Constant);
+    }
+}
+
+/* The register a sample instruction reads its texture through */
+UINT
+HcLegacyTranslator::Unit(
+    _In_ UINT Texture,
+    _In_ UINT Sampler)
+{
+    if (Native)
+    {
+        auto Found = SamplerUnits.find(Sampler);
+
+        return Found == SamplerUnits.end() ? HC_NONE : Found->second;
+    }
+    for (UINT Index = 0; Index < Samplers.size(); Index++)
+    {
+        if (Samplers[Index].first == Texture && Samplers[Index].second == Sampler)
+            return Index;
+    }
+    return HC_NONE;
+}
+
 /* The constant table comment that describes the uniforms */
 VOID
 HcLegacyTranslator::ConstantTable(
@@ -1358,7 +1627,7 @@ HcLegacyTranslator::ConstantTable(
     std::vector<BYTE> Table(28, 0);
     std::vector<const HC_L9_CONSTANT*> Sorted;
     static const char Creator[] = "Microsoft (R) HLSL Shader Compiler 10.1";
-    char Profile[16];
+    std::string Profile = HcLegacyProfileName(Target);
     UINT Header[7];
 
     for (const HC_L9_CONSTANT& Constant : Uniforms)
@@ -1379,7 +1648,7 @@ HcLegacyTranslator::ConstantTable(
         const HC_L9_CONSTANT* Constant = Sorted[Index];
         const HC_TYPE* Type = Constant->Variable->Type;
         UINT Elements = 1;
-        USHORT Info[4] = { 2, (USHORT)Constant->Register, (USHORT)Constant->Count, 0 };
+        USHORT Info[4] = { (USHORT)Constant->Set, (USHORT)Constant->Register, (USHORT)Constant->Count, 0 };
         UINT NameAt;
         UINT TypeAt;
         USHORT TypeInfo[6];
@@ -1406,6 +1675,13 @@ HcLegacyTranslator::ConstantTable(
         TypeInfo[3] = (USHORT)Type->Columns;
         TypeInfo[4] = (USHORT)Elements;
         TypeInfo[5] = 0;
+        if (Constant->Set == 3)
+        {
+            TypeInfo[0] = D3D_SVC_OBJECT;
+            TypeInfo[1] = (USHORT)Constant->SamplerType;
+            TypeInfo[2] = 1;
+            TypeInfo[3] = 1;
+        }
         Table.resize(Table.size() + 16, 0);
         Put(TypeAt, TypeInfo, sizeof(TypeInfo));
         Put(TypeAt + 12, &Members, sizeof(Members));
@@ -1417,9 +1693,8 @@ HcLegacyTranslator::ConstantTable(
         Put(28 + 20 * Index + 16, &Zero, 4);
     }
 
-    sprintf_s(Profile, "%cs_%u_0", Target.Stage, Target.LegacyMajor);
     Header[6] = (UINT)Table.size();
-    Table.insert(Table.end(), Profile, Profile + strlen(Profile) + 1);
+    Table.insert(Table.end(), Profile.c_str(), Profile.c_str() + Profile.size() + 1);
     Header[1] = (UINT)Table.size();
     Table.insert(Table.end(), Creator, Creator + sizeof(Creator));
     Align();
@@ -1467,7 +1742,8 @@ HcLegacyTranslator::Scan(VOID)
 
     for (const HC_SM4_INSTRUCTION& Inst : Program)
     {
-        if (Inst.Opcode == D3D10_SB_OPCODE_SAMPLE)
+        if (Inst.Opcode == D3D10_SB_OPCODE_SAMPLE || Inst.Opcode == D3D10_SB_OPCODE_SAMPLE_L ||
+            Inst.Opcode == D3D10_SB_OPCODE_SAMPLE_B || Inst.Opcode == D3D10_SB_OPCODE_SAMPLE_D)
         {
             std::pair<UINT, UINT> Pair((UINT)Inst.Operand[2].Index[0].Value, (UINT)Inst.Operand[3].Index[0].Value);
 
@@ -1522,6 +1798,7 @@ HcLegacyTranslator::MapRegisters(VOID)
     if (Native)
     {
         MapUniforms();
+        MapSamplers();
     }
     else if (Pixel)
     {
@@ -1638,7 +1915,10 @@ HcLegacyTranslator::Run(
         return FALSE;
     MapRegisters();
 
-    AnySwizzle = !Pixel || Target.LegacyMinor >= 3;
+    if (Native)
+        AnySwizzle = !Pixel || Target.LegacyMajor >= 3 || Target.LegacyVariant == 'a' || Target.LegacyVariant == 'w';
+    else
+        AnySwizzle = !Pixel || Target.LegacyMinor >= 3;
     for (Current = 0; Current < Program.size(); Current++)
     {
         if (!Translate(Program[Current]))
@@ -1660,9 +1940,17 @@ HcLegacyTranslator::Run(
     }
 
     if (Native)
+    {
         Version = (Pixel ? 0xFFFF0000u : 0xFFFE0000u) | (Target.LegacyMajor << 8);
+        if (Target.LegacyVariant == 'w')
+            Version |= 0xFF;
+        else if (Target.LegacyVariant != '0' || Target.LegacyMajor == 1)
+            Version |= 1;
+    }
     else
+    {
         Version = (Pixel ? 0xFFFF0000u : 0xFFFE0000u) | 0x200 | (Target.LegacyMinor >= 3 ? 1 : 0);
+    }
     Code2.push_back(Version);
     if (Native)
         ConstantTable(Version, Code2);
@@ -1693,6 +1981,21 @@ HcLegacyTranslator::Run(
                 Code2.push_back(0x80000000u | (Usage ? Dcl.Usage | (Dcl.UsageIndex << D3DSP_DCL_USAGEINDEX_SHIFT) : 0));
                 Code2.push_back(DestToken(Dcl.Reg, Dcl.Mask, FALSE));
             }
+        }
+        for (auto& Entry : UnitKinds)
+        {
+            HC_L9_REG Reg;
+            UINT Kind = D3DSTT_2D;
+
+            if (Entry.second == D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE)
+                Kind = D3DSTT_CUBE;
+            else if (Entry.second == D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D)
+                Kind = D3DSTT_VOLUME;
+            Reg.File = HC_L9_SAMPLER;
+            Reg.Index = Entry.first;
+            Code2.push_back(D3DSIO_DCL | (2 << D3DSI_INSTLENGTH_SHIFT));
+            Code2.push_back(0x80000000u | Kind);
+            Code2.push_back(DestToken(Reg, 0xF, FALSE));
         }
     }
     else if (Pixel)

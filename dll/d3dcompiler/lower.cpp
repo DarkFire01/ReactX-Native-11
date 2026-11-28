@@ -136,6 +136,7 @@ private:
     HC_VALUES Call(_In_ HC_EXPR* Expr);
     HC_VALUES Intrinsic(_In_ HC_EXPR* Expr);
     HC_VALUES Method(_In_ HC_EXPR* Expr);
+    HC_VALUES TextureIntrinsic(_In_ HC_EXPR* Expr);
     HC_VALUES Select(_In_ const HC_VALUES& Condition, _In_ const HC_VALUES& Left, _In_ const HC_VALUES& Right);
     BOOL UniformAccess(_In_ HC_EXPR* Expr, _Out_ HC_VALUES& Values);
     BOOL Place(_In_ HC_EXPR* Expr, _Out_ HC_PLACE& Out);
@@ -247,6 +248,9 @@ private:
     HC_LOCATION ExprLocation;
     UINT ExprDepth = 0;
     BOOL DoublesReported = FALSE;
+    BOOL Dx9Reported = FALSE;
+    /* Texture halves of samplers that tex* intrinsics read, by sampler and dimension */
+    std::map<std::pair<UINT, UINT>, UINT> SamplerTextures;
     BOOL Uninitialized = FALSE;
     /* Elements go to the patch constant signature and inputs come from this space */
     BOOL ToPatch = FALSE;
@@ -1286,7 +1290,7 @@ HcProfileName(
     if (Model.Level9)
         return HcFormat("%cs_4_0_level_9_%u", Model.Stage, Model.LegacyMinor);
     if (Model.LegacyMajor != 0)
-        return HcFormat("%cs_%u_0", Model.Stage, Model.LegacyMajor);
+        return HcLegacyProfileName(Model);
     return HcFormat("%cs_%u_%u", Model.Stage, Model.Major, Model.Minor);
 }
 
@@ -4120,6 +4124,8 @@ HcLowerer::Intrinsic(
 
     if (Node->Intrinsic == HcIntrinsicMul)
         return MulIntrinsic(Node);
+    if (Node->Intrinsic >= HcIntrinsicTex1D && Node->Intrinsic <= HcIntrinsicTexCubeProj)
+        return TextureIntrinsic(Node);
 
     for (size_t Index = 0; Index < Node->Args.size(); Index++)
     {
@@ -4639,6 +4645,139 @@ HcLowerer::Intrinsic(
             Failed = TRUE;
             return Zeroes(Node->Type);
     }
+}
+
+/* tex1D..texCUBEproj sample through a texture made for the sampler; shader model 4 needs the compatibility flag */
+HC_VALUES
+HcLowerer::TextureIntrinsic(
+    _In_ HC_EXPR* Node)
+{
+    static const struct
+    {
+        HC_OBJECT Sampler;
+        HC_OBJECT Texture;
+        D3D_SRV_DIMENSION Dimension;
+        UINT Width;
+    } Kinds[] = {
+        { HcObjectSampler1D, HcObjectTexture1D, D3D_SRV_DIMENSION_TEXTURE1D, 1 },
+        { HcObjectSampler2D, HcObjectTexture2D, D3D_SRV_DIMENSION_TEXTURE2D, 2 },
+        { HcObjectSampler3D, HcObjectTexture3D, D3D_SRV_DIMENSION_TEXTURE3D, 3 },
+        { HcObjectSamplerCube, HcObjectTextureCube, D3D_SRV_DIMENSION_TEXTURECUBE, 3 },
+    };
+    HC_OBJECT Kind;
+    HC_TEXTURE_FORM Form;
+    UINT Sampler;
+    UINT Texture;
+    UINT Width = 2;
+    UINT Pick = 1;
+    BOOL Legacy = Model.LegacyMajor != 0;
+    std::vector<HC_VALUES> Args;
+    HC_IR_INST Inst;
+    UINT Id;
+    HC_VALUES Result;
+
+    HcTextureForm((HC_INTRINSIC)Node->Intrinsic, &Kind, &Form);
+    if (!Legacy && !(Model.Flags1 & D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY))
+    {
+        if (!Dx9Reported)
+            Diag.Error(&Node->Location, 3523, "DX9-style intrinsics are disabled when not in dx9 compatibility mode.");
+        Dx9Reported = TRUE;
+        Failed = TRUE;
+        return Zeroes(Node->Type);
+    }
+
+    Sampler = ResourceIndex(Node->Args[0], nullptr);
+    if (Sampler == HC_NONE)
+    {
+        Diag.Error(&Node->Location, 4500, "resource objects must be global variables");
+        Failed = TRUE;
+        return Zeroes(Node->Type);
+    }
+    for (UINT Index = 0; Index < ARRAYSIZE(Kinds); Index++)
+    {
+        if (Kinds[Index].Sampler == Kind)
+            Pick = Index;
+    }
+    Width = Kinds[Pick].Width;
+    for (size_t Index = 1; Index < Node->Args.size(); Index++)
+        Args.push_back(Expr(Node->Args[Index]));
+
+    /* One texture binding per sampler and dimension, named like the sampler */
+    auto Found = SamplerTextures.find(std::make_pair(Sampler, Pick));
+    if (Found == SamplerTextures.end())
+    {
+        HC_IR_RESOURCE Made = Ir.Resources[Sampler];
+
+        Made.Type = D3D_SIT_TEXTURE;
+        Made.Object = Kinds[Pick].Texture;
+        Made.Dimension = Kinds[Pick].Dimension;
+        Made.ReturnType = D3D_RETURN_TYPE_FLOAT;
+        Made.Components = 4;
+        Made.Comparison = FALSE;
+        Ir.Resources.push_back(Made);
+        Texture = (UINT)Ir.Resources.size() - 1;
+        SamplerTextures[std::make_pair(Sampler, Pick)] = Texture;
+    }
+    else
+    {
+        Texture = Found->second;
+    }
+    Ir.Resources[Texture].Used = TRUE;
+    Ir.Resources[Sampler].Used = TRUE;
+
+    auto Coordinates = [&](const HC_VALUES& Values, UINT Count) -> HC_VALUES {
+        HC_VALUES Out;
+
+        for (UINT Lane = 0; Lane < Count; Lane++)
+            Out.push_back(Values[std::min<size_t>(Lane, Values.size() - 1)]);
+        return Out;
+    };
+
+    Inst.Width = 4;
+    Inst.Resource = Texture;
+    Inst.Sampler = Sampler;
+    switch (Form)
+    {
+        case HcTextureBias:
+        case HcTextureLod:
+            /* Shader model 3 reads the level from .w of the coordinate register itself */
+            Inst.Op = Form == HcTextureBias ? HcIrSampleB : HcIrSampleL;
+            Args.push_back(HC_VALUES{ Args[0][3] });
+            Args[0] = Coordinates(Args[0], Legacy ? 4 : Width);
+            break;
+        case HcTextureProj:
+            Inst.Op = HcIrSample;
+            if (Legacy)
+            {
+                /* Marks the sample as projected for the shader model 2 and 3 translation */
+                Inst.Aux = 1;
+                break;
+            }
+            {
+                HC_VALUES Divided;
+
+                for (UINT Lane = 0; Lane < Width; Lane++)
+                    Divided.push_back(Op2(HcIrDiv, Args[0][Lane], Args[0][3]));
+                Args[0] = Divided;
+            }
+            break;
+        default:
+            Inst.Op = Args.size() == 3 ? HcIrSampleD : HcIrSample;
+            for (HC_VALUES& Values : Args)
+                Values = Coordinates(Values, Width);
+            break;
+    }
+
+    Inst.ArgCount = (UCHAR)Args.size();
+    for (size_t Index = 0; Index < Args.size(); Index++)
+    {
+        Inst.ArgWidth[Index] = (UCHAR)Args[Index].size();
+        Inst.Args.insert(Inst.Args.end(), Args[Index].begin(), Args[Index].end());
+    }
+    Id = Emit(Inst);
+    for (UINT Lane = 0; Lane < 4; Lane++)
+        Result.push_back(Ir.Insts[Id].Result[Lane]);
+    return Result;
 }
 
 HC_VALUES
@@ -6339,8 +6478,7 @@ HcLowerer::MakeElement(
 
         if (Output && Model.Stage == 'p' && Element.SystemValue == D3D_NAME_UNDEFINED)
         {
-            std::string Profile = Model.Level9 ? HcFormat("ps_4_0_level_9_%u", Model.LegacyMinor)
-                                               : HcFormat("ps_%u_%u", Model.Major, Model.Minor);
+            std::string Profile = HcProfileName(Model);
 
             if (!Mismatched)
                 Diag.Error(&SemanticWhere, 4502, "invalid %s output semantic '%s'", Profile.c_str(), SemanticText.c_str());

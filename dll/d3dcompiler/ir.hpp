@@ -547,13 +547,35 @@ struct HC_TARGET
     BOOL Level9 = FALSE;
     /* Feature level 9 targets: the minor level, 1 or 3 */
     UINT LegacyMinor = 0;
-    /* Shader model 2 and 3 targets: the major model, compiled through the same legacy translation */
+    /* Shader model 1 to 3 targets: the major model, compiled through the same legacy translation */
     UINT LegacyMajor = 0;
+    /* Their variant: '0' for x_0 and x_1, 'a', 'b', or 'w' for the software models */
+    CHAR LegacyVariant = '0';
+    /* ps_1_x compiled as ps_2_0 under the backwards compatibility flag */
+    BOOL Upgraded = FALSE;
     UINT Flags1 = 0;
     UINT Flags2 = 0;
     /* Values effects give uniform entry point parameters, one scalar per component */
     const std::map<const HC_VARIABLE*, std::vector<HC_SCALAR>>* Uniforms = nullptr;
 };
+
+/* The profile name of a shader model 1 to 3 target as messages and constant tables spell it */
+static inline std::string
+HcLegacyProfileName(
+    _In_ const HC_TARGET& Target)
+{
+    std::string Name = Target.Stage == 'v' ? "vs_" : "ps_";
+
+    Name += (CHAR)('0' + Target.LegacyMajor);
+    Name += '_';
+    if (Target.LegacyVariant == 'w')
+        Name += "sw";
+    else if (Target.LegacyVariant == 'a' || Target.LegacyVariant == 'b')
+        Name += Target.LegacyVariant;
+    else
+        Name += Target.LegacyMajor == 1 ? '1' : '0';
+    return Name;
+}
 
 /* Makes the statement the source of what lowering emits until the scope ends */
 class HcSiteScope

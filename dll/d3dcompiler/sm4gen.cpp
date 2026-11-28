@@ -3733,6 +3733,8 @@ HcCodegen::EmitOp(
             else
                 Code2 = Opcodes[Inst.Op - HcIrSample];
 
+            if (Inst.Op <= HcIrSampleCLz)
+                Out.SampleForms.push_back(Inst.Aux);
             Begin(Code2);
             TextureOffsets();
             DestRegister(DestLoc, Mask);
@@ -5471,9 +5473,9 @@ HcCodegen::Run(VOID)
     if (!AssignSlots())
         return FALSE;
 
-    /* Signatures */
-    PackSignature(Ir.Inputs, Target.Stage == 'v', FALSE);
-    PackSignature(Ir.Outputs, FALSE, Target.Stage == 'p');
+    /* Signatures; shader models 2 and 3 give every semantic its own register */
+    PackSignature(Ir.Inputs, Target.Stage == 'v' || Target.LegacyMajor != 0, FALSE);
+    PackSignature(Ir.Outputs, Target.LegacyMajor != 0 && Target.Stage == 'v', Target.Stage == 'p');
     PackSignature(Ir.Patch, FALSE, FALSE);
     if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
         SwapSameRegister();

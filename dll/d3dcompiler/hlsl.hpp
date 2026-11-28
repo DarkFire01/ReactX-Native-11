@@ -658,18 +658,61 @@ enum HC_INTRINSIC
     HcIntrinsicInterlockedMin,
     HcIntrinsicInterlockedOr,
     HcIntrinsicInterlockedXor,
+    /* Shader model 1 to 3 sampling, five forms per sampler kind in the order HcTextureForm expects */
     HcIntrinsicTex1D,
+    HcIntrinsicTex1DBias,
+    HcIntrinsicTex1DGrad,
+    HcIntrinsicTex1DLod,
+    HcIntrinsicTex1DProj,
     HcIntrinsicTex2D,
-    HcIntrinsicTex3D,
-    HcIntrinsicTexCube,
-    HcIntrinsicTex2DLod,
     HcIntrinsicTex2DBias,
     HcIntrinsicTex2DGrad,
+    HcIntrinsicTex2DLod,
     HcIntrinsicTex2DProj,
+    HcIntrinsicTex3D,
+    HcIntrinsicTex3DBias,
+    HcIntrinsicTex3DGrad,
+    HcIntrinsicTex3DLod,
+    HcIntrinsicTex3DProj,
+    HcIntrinsicTexCube,
+    HcIntrinsicTexCubeBias,
+    HcIntrinsicTexCubeGrad,
+    HcIntrinsicTexCubeLod,
+    HcIntrinsicTexCubeProj,
     HcIntrinsicGetRenderTargetSampleCount,
     HcIntrinsicGetRenderTargetSamplePosition,
     HcIntrinsicCount,
 };
+
+/* Forms of the shader model 1 to 3 sampling intrinsics */
+enum HC_TEXTURE_FORM
+{
+    HcTexturePlain,
+    HcTextureBias,
+    HcTextureGrad,
+    HcTextureLod,
+    HcTextureProj,
+};
+
+/* The sampler kind a tex* intrinsic takes and its form */
+static inline BOOL
+HcTextureForm(
+    _In_ HC_INTRINSIC Intrinsic,
+    _Out_ HC_OBJECT* Sampler,
+    _Out_ HC_TEXTURE_FORM* Form)
+{
+    static const HC_OBJECT Kinds[] = { HcObjectSampler1D, HcObjectSampler2D, HcObjectSampler3D, HcObjectSamplerCube };
+    UINT Index;
+
+    *Sampler = HcObjectNone;
+    *Form = HcTexturePlain;
+    if (Intrinsic < HcIntrinsicTex1D || Intrinsic > HcIntrinsicTexCubeProj)
+        return FALSE;
+    Index = (UINT)(Intrinsic - HcIntrinsicTex1D);
+    *Sampler = Kinds[Index / 5];
+    *Form = (HC_TEXTURE_FORM)(Index % 5);
+    return TRUE;
+}
 
 enum HC_METHOD
 {

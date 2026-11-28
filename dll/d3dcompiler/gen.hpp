@@ -39,6 +39,8 @@ struct HC_SHADER_CODE
     /* Code of each debug site in emission order, and temp registers of the values it touches */
     std::vector<HC_CODE_MARK> Sites;
     std::vector<std::pair<UINT, UINT>> TempOf;
+    /* Aux of every sample instruction in token order; 1 marks a projected shader model 2 and 3 sample */
+    std::vector<UINT> SampleForms;
 };
 
 /* Packs signatures, assigns resource slots and emits the token stream */

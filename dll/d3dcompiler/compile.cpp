@@ -30,10 +30,10 @@ static const PCSTR HcProfiles[] = {
     "cs_4_0", "cs_4_1", "cs_5_0", "cs_5_1", "ds_5_0", "ds_5_1", "gs_4_0", "gs_4_1", "gs_5_0", "gs_5_1", "hs_5_0",
     "hs_5_1", "lib_4_0", "lib_4_1", "lib_4_0_level_9_1", "lib_4_0_level_9_1_vs_only", "lib_4_0_level_9_1_ps_only",
     "lib_4_0_level_9_3", "lib_4_0_level_9_3_vs_only", "lib_4_0_level_9_3_ps_only", "lib_5_0", "ps.1.0", "ps.1.1",
-    "ps.1.2", "ps.1.3", "ps.1.4", "ps.2.0", "ps.2.a", "ps.2.b", "ps.2.sw", "ps.2.x", "ps.3.0", "ps.3.sw", "ps_1_0",
+    "ps.1.2", "ps.1.3", "ps.1.4", "ps.2.0", "ps.2.a", "ps.2.b", "ps.2.sw", "ps.3.0", "ps_1_0",
     "ps_1_1", "ps_1_2", "ps_1_3", "ps_1_4", "ps_2_0", "ps_2_a", "ps_2_b", "ps_2_sw", "ps_3_0", "ps_3_sw", "ps_4_0",
     "ps_4_0_level_9_1", "ps_4_0_level_9_3", "ps_4_0_level_9_0", "ps_4_1", "ps_5_0", "ps_5_1", "rootsig_1_0",
-    "rootsig_1_1", "tx_1_0", "vs.1.0", "vs.1.1", "vs.2.0", "vs.2.a", "vs.2.sw", "vs.2.x", "vs.3.0", "vs.3.sw", "vs_1_0",
+    "rootsig_1_1", "tx_1_0", "vs.1.0", "vs.1.1", "vs.2.0", "vs.2.a", "vs.2.sw", "vs.3.0", "vs.3.sw", "vs_1_0",
     "vs_1_1", "vs_2_0", "vs_2_a", "vs_2_sw", "vs_3_0", "vs_3_sw", "vs_4_0", "vs_4_0_level_9_1", "vs_4_0_level_9_3",
     "vs_4_0_level_9_0", "vs_4_1", "vs_5_0", "vs_5_1",
 };
@@ -77,19 +77,26 @@ HcClassifyTarget(
         return HcTargetShader;
     }
 
-    /* What this compiler generates so far: every SM4 and SM5 stage */
-    if (Text.size() != 6 || Text[1] != 's' || Text[2] != '_' || Text[4] != '_')
-        return HcTargetOther;
-
-    /* vs_2_0, ps_2_0, vs_3_0 and ps_3_0 go through the feature level 9 translation */
-    if ((Text[0] == 'v' || Text[0] == 'p') && (Text[3] == '2' || Text[3] == '3') && Text[5] == '0')
+    /* Shader models 1 to 3, also spelled with dots, go through the legacy translation */
+    if ((Text[0] == 'v' || Text[0] == 'p') && Text.size() >= 6 && Text[1] == 's' && (Text[2] == '_' || Text[2] == '.') &&
+        Text[4] == Text[2] && Text[3] >= '1' && Text[3] <= '3')
     {
+        std::string Rest = Text.substr(5);
+
         Target->Stage = Text[0];
         Target->Major = 4;
         Target->Minor = 0;
         Target->LegacyMajor = Text[3] - '0';
+        if (Rest == "a" || Rest == "b")
+            Target->LegacyVariant = Rest[0];
+        else if (Rest == "sw")
+            Target->LegacyVariant = 'w';
         return HcTargetShader;
     }
+
+    /* What this compiler generates so far: every SM4 and SM5 stage */
+    if (Text.size() != 6 || Text[1] != 's' || Text[2] != '_' || Text[4] != '_')
+        return HcTargetOther;
 
     Target->Stage = Text[0];
     Target->Major = Text[3] - '0';
@@ -227,6 +234,8 @@ HcCompileShader(
     HRESULT hr;
 
     Diag.SetWarningsAreErrors((Target.Flags1 & D3DCOMPILE_WARNINGS_ARE_ERRORS) != 0);
+    if (Target.Upgraded)
+        Diag.Warning(nullptr, 3561, "ps_1_x is no longer supported; using ps_2_0");
 
     Input.Source = pSrcData;
     Input.SourceSize = SrcDataSize;
@@ -370,6 +379,23 @@ D3DCompile2(
 
     Target.Flags1 = Flags1;
     Target.Flags2 = Flags2;
+
+    /* ps_1_x only compiles as ps_2_0, and only when asked to */
+    if (Target.LegacyMajor == 1 && Target.Stage == 'p')
+    {
+        if (!(Flags1 & D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY))
+        {
+            HcDiagnostics Diag;
+
+            Diag.Error(nullptr, 3539, "ps_1_x is no longer supported; use /Gec in fxc to automatically upgrade to ps_2_0");
+            Diag.Error(nullptr, 3539, "Alternately, fxc's /LD option allows use of the old compiler DLL");
+            if (ppErrorMsgs != nullptr)
+                Diag.ToBlob(ppErrorMsgs);
+            return E_NOTIMPL;
+        }
+        Target.LegacyMajor = 2;
+        Target.Upgraded = TRUE;
+    }
     SourceName = HcCompileSourceName(pSrcData, pSourceName);
 
     return HcCompileShader(pSrcData, SrcDataSize, SourceName.c_str(), pDefines, pInclude, pEntrypoint, Target, ppCode,

@@ -154,14 +154,26 @@ static const HC_INTRINSIC_ENTRY HcIntrinsics[] = {
     { "InterlockedMin", HcIntrinsicInterlockedMin, HcSigInterlocked, 2, 3 },
     { "InterlockedOr", HcIntrinsicInterlockedOr, HcSigInterlocked, 2, 3 },
     { "InterlockedXor", HcIntrinsicInterlockedXor, HcSigInterlocked, 2, 3 },
-    { "tex1D", HcIntrinsicTex1D, HcSigTexture, 2, 2 },
-    { "tex2D", HcIntrinsicTex2D, HcSigTexture, 2, 2 },
-    { "tex3D", HcIntrinsicTex3D, HcSigTexture, 2, 2 },
-    { "texCUBE", HcIntrinsicTexCube, HcSigTexture, 2, 2 },
-    { "tex2Dlod", HcIntrinsicTex2DLod, HcSigTexture, 2, 2 },
+    { "tex1D", HcIntrinsicTex1D, HcSigTexture, 2, 4 },
+    { "tex1Dbias", HcIntrinsicTex1DBias, HcSigTexture, 2, 2 },
+    { "tex1Dgrad", HcIntrinsicTex1DGrad, HcSigTexture, 4, 4 },
+    { "tex1Dlod", HcIntrinsicTex1DLod, HcSigTexture, 2, 2 },
+    { "tex1Dproj", HcIntrinsicTex1DProj, HcSigTexture, 2, 2 },
+    { "tex2D", HcIntrinsicTex2D, HcSigTexture, 2, 4 },
     { "tex2Dbias", HcIntrinsicTex2DBias, HcSigTexture, 2, 2 },
     { "tex2Dgrad", HcIntrinsicTex2DGrad, HcSigTexture, 4, 4 },
+    { "tex2Dlod", HcIntrinsicTex2DLod, HcSigTexture, 2, 2 },
     { "tex2Dproj", HcIntrinsicTex2DProj, HcSigTexture, 2, 2 },
+    { "tex3D", HcIntrinsicTex3D, HcSigTexture, 2, 4 },
+    { "tex3Dbias", HcIntrinsicTex3DBias, HcSigTexture, 2, 2 },
+    { "tex3Dgrad", HcIntrinsicTex3DGrad, HcSigTexture, 4, 4 },
+    { "tex3Dlod", HcIntrinsicTex3DLod, HcSigTexture, 2, 2 },
+    { "tex3Dproj", HcIntrinsicTex3DProj, HcSigTexture, 2, 2 },
+    { "texCUBE", HcIntrinsicTexCube, HcSigTexture, 2, 4 },
+    { "texCUBEbias", HcIntrinsicTexCubeBias, HcSigTexture, 2, 2 },
+    { "texCUBEgrad", HcIntrinsicTexCubeGrad, HcSigTexture, 4, 4 },
+    { "texCUBElod", HcIntrinsicTexCubeLod, HcSigTexture, 2, 2 },
+    { "texCUBEproj", HcIntrinsicTexCubeProj, HcSigTexture, 2, 2 },
     { "GetRenderTargetSampleCount", HcIntrinsicGetRenderTargetSampleCount, HcSigRasterizer, 0, 0 },
     { "GetRenderTargetSamplePosition", HcIntrinsicGetRenderTargetSamplePosition, HcSigRasterizer, 1, 1 },
 };
@@ -340,13 +352,25 @@ static const struct
     { "InterlockedOr", "I,=uint;I,=uint,out I original" },
     { "InterlockedXor", "I,=uint;I,=uint,out I original" },
     { "tex1D", "=sampler1D,F;=sampler1D,F.1,F.1,F.1" },
+    { "tex1Dbias", "=sampler1D,F.4" },
+    { "tex1Dgrad", "=sampler1D,F.1,F.1,F.1" },
+    { "tex1Dlod", "=sampler1D,F.4" },
+    { "tex1Dproj", "=sampler1D,F.4" },
     { "tex2D", "=sampler2D,F.2;=sampler2D,F.2,F.2,F.2" },
-    { "tex3D", "=sampler3D,F.3;=sampler3D,F.3,F.3,F.3" },
-    { "texCUBE", "=samplerCUBE,F.3;=samplerCUBE,F.3,F.3,F.3" },
-    { "tex2Dlod", "=sampler2D,F.4" },
     { "tex2Dbias", "=sampler2D,F.4" },
     { "tex2Dgrad", "=sampler2D,F.2,F.2,F.2" },
+    { "tex2Dlod", "=sampler2D,F.4" },
     { "tex2Dproj", "=sampler2D,F.4" },
+    { "tex3D", "=sampler3D,F.3;=sampler3D,F.3,F.3,F.3" },
+    { "tex3Dbias", "=sampler3D,F.4" },
+    { "tex3Dgrad", "=sampler3D,F.3,F.3,F.3" },
+    { "tex3Dlod", "=sampler3D,F.4" },
+    { "tex3Dproj", "=sampler3D,F.4" },
+    { "texCUBE", "=samplerCUBE,F.3;=samplerCUBE,F.3,F.3,F.3" },
+    { "texCUBEbias", "=samplerCUBE,F.4" },
+    { "texCUBEgrad", "=samplerCUBE,F.3,F.3,F.3" },
+    { "texCUBElod", "=samplerCUBE,F.4" },
+    { "texCUBEproj", "=samplerCUBE,F.4" },
     { "GetRenderTargetSampleCount", "" },
     { "GetRenderTargetSamplePosition", "=int" },
 };
@@ -1219,9 +1243,45 @@ HcParser::MakeIntrinsic(
         }
 
         case HcSigTexture:
+        {
+            HC_OBJECT Kind;
+            HC_TEXTURE_FORM Form;
+            UINT Width;
+            const HC_TYPE* Sampler = Args[0]->Type;
+
+            HcTextureForm(Entry->Id, &Kind, &Form);
+            Width = Kind == HcObjectSampler1D ? 1 : Kind == HcObjectSampler2D ? 2 : 3;
+            if (Form == HcTextureBias || Form == HcTextureLod || Form == HcTextureProj)
+                Width = 4;
+
+            /* The sampler kind must match or be the plain sampler, coordinates widen only from scalars */
+            if (Count == 3 || Sampler->Shape != HcShapeObject || (Sampler->Object != Kind && Sampler->Object != HcObjectSampler))
+            {
+                HcNoMatch(*this, Location, Text, Count);
+                return MakeError(Location);
+            }
+            for (UINT Index = 1; Index < Count; Index++)
+            {
+                const HC_TYPE* Type = Args[Index]->Type;
+
+                if (!HcIsNumeric(Type) || Type->Shape == HcShapeMatrix ||
+                    (HcComponentCount(Type) != 1 && HcComponentCount(Type) < Width))
+                {
+                    HcNoMatch(*this, Location, Text, Count);
+                    return MakeError(Location);
+                }
+            }
+
             Expr = HcNewIntrinsic(*this, Entry->Id, Program.Vector(HcBaseFloat, 4), Location);
-            Expr->Args = Args;
+            Expr->Args.push_back(Args[0]);
+            for (UINT Index = 1; Index < Count; Index++)
+            {
+                const HC_TYPE* Want = Width == 1 ? Program.Scalar(HcBaseFloat) : Program.Vector(HcBaseFloat, Width);
+
+                Expr->Args.push_back(Convert(Args[Index], Want, HcConvertImplicit, Location, Text));
+            }
             return Expr;
+        }
     }
 
     return MakeError(Location);
