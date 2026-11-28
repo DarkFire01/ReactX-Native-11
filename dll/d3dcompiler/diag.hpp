@@ -31,6 +31,18 @@ enum HC_WARNING_STATE
     HcWarningError,
 };
 
+/* Per number warning flags: a level in the low bits, then once and already reported */
+#define HC_WARNING_LEVEL_MASK 0x0F
+#define HC_WARNING_LEVEL_ERROR 0x0F
+#define HC_WARNING_ONCE 0x10
+#define HC_WARNING_REPORTED 0x20
+
+/* What #pragma warning can ask for besides a level from 1 to 4 */
+#define HC_WARNING_SPEC_DISABLE 0
+#define HC_WARNING_SPEC_ERROR 15
+#define HC_WARNING_SPEC_ONCE 16
+#define HC_WARNING_SPEC_DEFAULT 255
+
 class HcDiagnostics
 {
 public:
@@ -45,11 +57,17 @@ public:
     VOID WarningV(_In_opt_ const HC_LOCATION* Where, _In_ UINT Number, _In_z_ PCSTR Format, _In_ va_list Arguments);
 
     /* Appends text that is already formatted, newline included */
-    VOID AddRaw(_In_ const std::string& Text) { Messages.push_back(Text); }
+    VOID AddRaw(_In_ const std::string& Text);
 
     VOID SetWarningState(_In_ UINT Number, _In_ HC_WARNING_STATE State);
     VOID PushWarningStates(VOID);
     VOID PopWarningStates(VOID);
+
+    /* Applies one number of a #pragma warning, Spec is a level or one of HC_WARNING_SPEC_* */
+    VOID ApplyWarningSpec(_In_ UINT Number, _In_ UINT Spec);
+
+    /* Flags for every number a pragma or a warning touched, ordered by number */
+    const std::map<UINT, UINT>& GetWarningTable(VOID) const { return WarningStates; }
 
     UINT GetErrorCount(VOID) const { return ErrorCount; }
     UINT GetWarningCount(VOID) const { return WarningCount; }
@@ -62,16 +80,15 @@ public:
 private:
     VOID Emit(_In_opt_ const HC_LOCATION* Where, _In_ UINT Number, _In_z_ PCSTR Kind, _In_z_ PCSTR Format,
               _In_ va_list Arguments);
+    UINT& WarningFlags(_In_ UINT Number);
 
     std::vector<std::string> Messages;
     std::vector<std::unique_ptr<std::string>> Files;
-    std::map<UINT, HC_WARNING_STATE> WarningStates;
-    std::vector<std::map<UINT, HC_WARNING_STATE>> SavedStates;
-    std::map<UINT, BOOL> WarnedOnce;
+    std::map<UINT, UINT> WarningStates;
+    std::vector<std::map<UINT, UINT>> SavedStates;
     UINT ErrorCount = 0;
     UINT WarningCount = 0;
     BOOL WarningsAreErrors = FALSE;
-    BOOL ReportedPromotion = FALSE;
 };
 
 std::string

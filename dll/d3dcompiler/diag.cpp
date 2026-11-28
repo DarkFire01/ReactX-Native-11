@@ -158,42 +158,34 @@ HcDiagnostics::WarningV(
     _In_z_ PCSTR Format,
     _In_ va_list Arguments)
 {
-    HC_WARNING_STATE State = HcWarningDefault;
-    auto Found = WarningStates.find(Number);
+    UINT& Flags = WarningFlags(Number);
+    UINT Level = Flags & HC_WARNING_LEVEL_MASK;
 
-    if (Found != WarningStates.end())
-        State = Found->second;
-
-    if (WarningsAreErrors && State != HcWarningDisabled)
+    /* Any number with flags left, even a disabled one that already fired, turns into an error */
+    if (WarningsAreErrors && Flags != 0)
     {
-        if (ErrorCount == 0 && !ReportedPromotion)
-        {
-            ReportedPromotion = TRUE;
+        if (ErrorCount == 0)
             Error(Where, HC_ERROR_WARNING_PROMOTED, "warning treated as error");
-        }
 
         ErrorCount++;
         Emit(Where, Number, "error", Format, Arguments);
         return;
     }
 
-    if (State == HcWarningDisabled)
-        return;
-
-    if (State == HcWarningError)
+    if (Level == HC_WARNING_LEVEL_ERROR)
     {
         ErrorCount++;
         Emit(Where, Number, "error", Format, Arguments);
         return;
     }
 
-    if (State == HcWarningOnce)
-    {
-        if (WarnedOnce[Number])
-            return;
-        WarnedOnce[Number] = TRUE;
-    }
+    /* Only level 1 warnings are shown */
+    if (Level == 0 || Level > 1)
+        return;
+    if ((Flags & (HC_WARNING_ONCE | HC_WARNING_REPORTED)) == (HC_WARNING_ONCE | HC_WARNING_REPORTED))
+        return;
 
+    Flags |= HC_WARNING_REPORTED;
     WarningCount++;
     Emit(Where, Number, "warning", Format, Arguments);
 }
@@ -217,9 +209,53 @@ HcDiagnostics::SetWarningState(
     _In_ UINT Number,
     _In_ HC_WARNING_STATE State)
 {
-    WarningStates[Number] = State;
-    if (State == HcWarningOnce)
-        WarnedOnce[Number] = FALSE;
+    switch (State)
+    {
+        case HcWarningDisabled:
+            ApplyWarningSpec(Number, HC_WARNING_SPEC_DISABLE);
+            break;
+        case HcWarningOnce:
+            ApplyWarningSpec(Number, HC_WARNING_SPEC_ONCE);
+            break;
+        case HcWarningError:
+            ApplyWarningSpec(Number, HC_WARNING_SPEC_ERROR);
+            break;
+        default:
+            ApplyWarningSpec(Number, HC_WARNING_SPEC_DEFAULT);
+            break;
+    }
+}
+
+UINT&
+HcDiagnostics::WarningFlags(
+    _In_ UINT Number)
+{
+    /* Numbers start out at level 1 the first time anything looks at them */
+    return WarningStates.try_emplace(Number, 1u).first->second;
+}
+
+VOID
+HcDiagnostics::ApplyWarningSpec(
+    _In_ UINT Number,
+    _In_ UINT Spec)
+{
+    UINT& Flags = WarningFlags(Number);
+
+    if (Spec == HC_WARNING_SPEC_DEFAULT)
+        Flags = (Flags & HC_WARNING_REPORTED) | 1;
+    else if (Spec == HC_WARNING_SPEC_ONCE)
+        Flags |= HC_WARNING_ONCE;
+    else
+        Flags = (Flags & ~HC_WARNING_LEVEL_MASK) | (Spec & HC_WARNING_LEVEL_MASK);
+}
+
+VOID
+HcDiagnostics::AddRaw(
+    _In_ const std::string& Text)
+{
+    /* Empty text adds nothing, so a blob is only made when there is something in it */
+    if (!Text.empty())
+        Messages.push_back(Text);
 }
 
 VOID
