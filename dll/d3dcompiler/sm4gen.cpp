@@ -99,6 +99,8 @@ private:
     VOID Begin(_In_ UINT Opcode);
     VOID End(VOID);
     VOID DestRegister(_In_ const HC_LOC& Location, _In_ UINT Mask);
+    /* The register part of a relative index, as one selected component */
+    VOID RelativeIndex(_In_ UINT Value);
     VOID DestNull(VOID);
     VOID Source(_In_ const std::vector<UINT>& Values, _In_ const std::vector<UINT>& DestComponents, _In_ UCHAR Modifier,
                 _In_ BOOL ScalarSelect);
@@ -1170,7 +1172,9 @@ HcCodegen::GatherOperands(
         }
 
         /* Relative indices have to come from a temp register */
-        if (Ir.Insts[Index].Op == HcIrLoadCb && Operand == 0)
+        if ((Ir.Insts[Index].Op == HcIrLoadCb || Ir.Insts[Index].Op == HcIrLoadIcb || Ir.Insts[Index].Op == HcIrLoadIndexable ||
+             Ir.Insts[Index].Op == HcIrStoreIndexable) &&
+            Operand == 0 && !Ir.IsConst(Ir.Insts[Index].Args[Start]))
         {
             HC_VALUE_KIND Kind = Ir.Values[Ir.Insts[Index].Args[Start]].Kind;
 
@@ -1739,7 +1743,7 @@ HcCodegen::Allocate(VOID)
         if (Inst->Op == HcIrSin || Inst->Op == HcIrCos || Inst->Op == HcIrUDiv || Inst->Op == HcIrURem || Inst->Op == HcIrIMul)
             return FALSE;
         if (!HcIsLaneOp(Inst->Op))
-            return Inst->Op >= HcIrDp2 && Inst->Op <= HcIrLoadCb;
+            return Inst->Op >= HcIrDp2 && Inst->Op <= HcIrLoadIndexable;
         for (UINT Operand = 0; Operand < Inst->ArgCount; Operand++)
         {
             UINT First = SourceKey(Inst->Args[Operand * Inst->Width]);
@@ -1999,6 +2003,27 @@ HcCodegen::ImmediateScalar(
 }
 
 /* A source operand reading Values into the destination components listed */
+VOID
+HcCodegen::RelativeIndex(
+    _In_ UINT Value)
+{
+    HC_LOC Index = Where(Value);
+
+    if (Index.File == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+        Index.File = D3D10_SB_OPERAND_TYPE_TEMP;
+    Instruction.push_back(HcOperandToken(Index.File, HcIndexDimension(Index.File)) |
+                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Index.Component));
+    if (HcIndexDimension(Index.File) == D3D10_SB_OPERAND_INDEX_1D)
+        Instruction.push_back(Index.Index);
+    else if (HcIndexDimension(Index.File) == D3D10_SB_OPERAND_INDEX_2D)
+    {
+        Instruction.push_back(Index.Index);
+        Instruction.push_back(Index.Register);
+    }
+}
+
 VOID
 HcCodegen::Source(
     _In_ const std::vector<UINT>& Values,
@@ -2589,6 +2614,88 @@ HcCodegen::EmitOp(
             return;
         }
 
+        case HcIrLoadIcb:
+        case HcIrLoadIndexable:
+        {
+            BOOL Icb = Inst.Op == HcIrLoadIcb;
+            UINT IndexValue = Inst.Args[0];
+            BOOL Fixed = Ir.IsConst(IndexValue);
+            UINT Operand0;
+
+            if (Lanes.empty())
+                return;
+            Begin(D3D10_SB_OPCODE_MOV);
+            DestRegister(DestLoc, Mask);
+            Operand0 = HcOperandToken(Icb ? D3D10_SB_OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER : D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP,
+                                      Icb ? D3D10_SB_OPERAND_INDEX_1D : D3D10_SB_OPERAND_INDEX_2D) |
+                       ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                       ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                       ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]);
+            if (Icb)
+            {
+                Operand0 |= ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+                    0, Fixed ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32
+                             : Inst.Aux != 0 ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE : D3D10_SB_OPERAND_INDEX_RELATIVE);
+                Instruction.push_back(Operand0);
+                if (Fixed || Inst.Aux != 0)
+                    Instruction.push_back(Inst.Aux + (Fixed ? Ir.ConstBits(IndexValue) : 0));
+            }
+            else
+            {
+                Operand0 |= ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, D3D10_SB_OPERAND_INDEX_IMMEDIATE32) |
+                            ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+                                1, Fixed ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32 : D3D10_SB_OPERAND_INDEX_RELATIVE);
+                Instruction.push_back(Operand0);
+                Instruction.push_back(Inst.Aux);
+                if (Fixed)
+                    Instruction.push_back(Ir.ConstBits(IndexValue));
+            }
+            if (!Fixed)
+                RelativeIndex(IndexValue);
+            End();
+            if (!Icb)
+            {
+                /* Indexable temp moves count as array instructions instead of moves */
+                Out.Stat[HcStatMovs]--;
+                Out.Stat[HcStatArrayOps]++;
+            }
+            return;
+        }
+
+        case HcIrStoreIndexable:
+        {
+            UINT IndexValue = Inst.Args[0];
+            BOOL Fixed = Ir.IsConst(IndexValue);
+            std::vector<UINT> Data = Operand(1);
+            std::vector<UINT> Targets;
+            UINT StoreMask = 0;
+
+            for (UINT Lane = 0; Lane < Data.size(); Lane++)
+            {
+                Targets.push_back(Inst.Swizzle[Lane]);
+                StoreMask |= 1u << Inst.Swizzle[Lane];
+            }
+
+            Begin(D3D10_SB_OPCODE_MOV);
+            Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP, D3D10_SB_OPERAND_INDEX_2D) |
+                                  ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
+                                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+                                  (StoreMask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT) |
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, D3D10_SB_OPERAND_INDEX_IMMEDIATE32) |
+                                  ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
+                                      1, Fixed ? D3D10_SB_OPERAND_INDEX_IMMEDIATE32 : D3D10_SB_OPERAND_INDEX_RELATIVE));
+            Instruction.push_back(Inst.Aux);
+            if (Fixed)
+                Instruction.push_back(Ir.ConstBits(IndexValue));
+            if (!Fixed)
+                RelativeIndex(IndexValue);
+            Source(Data, Targets, ModOf(1), FALSE);
+            End();
+            Out.Stat[HcStatMovs]--;
+            Out.Stat[HcStatArrayOps]++;
+            return;
+        }
+
         case HcIrStoreUavTyped:
         {
             Begin(D3D11_SB_OPCODE_STORE_UAV_TYPED);
@@ -2873,14 +2980,17 @@ HcCodegen::CountStat(
         case D3D10_SB_OPCODE_BREAK:
         case D3D10_SB_OPCODE_CONTINUE:
             return;
+        /* Logic ops count as unsigned and signed shifts as integer, like the reference */
         case D3D10_SB_OPCODE_AND:
         case D3D10_SB_OPCODE_OR:
         case D3D10_SB_OPCODE_XOR:
         case D3D10_SB_OPCODE_NOT:
+        case D3D10_SB_OPCODE_USHR:
+            Out.Stat[HcStatUintOps]++;
+            return;
         case D3D10_SB_OPCODE_ISHL:
         case D3D10_SB_OPCODE_ISHR:
-        case D3D10_SB_OPCODE_USHR:
-            Out.Stat[HcStatBitwise]++;
+            Out.Stat[HcStatIntOps]++;
             return;
         default:
             break;
@@ -2955,6 +3065,17 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         Begin(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS);
         Instruction.back() |= ENCODE_D3D10_SB_GLOBAL_FLAGS(Flags);
         End();
+    }
+
+    /* Constant arrays read with computed indices */
+    if (!Ir.ImmediateConstants.empty())
+    {
+        Begin(D3D10_SB_OPCODE_CUSTOMDATA);
+        Instruction.back() |= ENCODE_D3D10_SB_CUSTOMDATA_CLASS(D3D10_SB_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER);
+        Instruction.push_back((UINT)Ir.ImmediateConstants.size() + 2);
+        Instruction.insert(Instruction.end(), Ir.ImmediateConstants.begin(), Ir.ImmediateConstants.end());
+        /* Custom data carries its length in the second token, not in the opcode */
+        Stack.pop_back();
     }
 
     for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
@@ -3374,6 +3495,16 @@ HcCodegen::EmitDeclarations(VOID)
         Begin(D3D10_SB_OPCODE_DCL_TEMPS);
         Instruction.push_back(Temps);
         End();
+    }
+
+    for (UINT Index = 0; Index < Ir.Indexables.size(); Index++)
+    {
+        Begin(D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP);
+        Instruction.push_back(Index);
+        Instruction.push_back(Ir.Indexables[Index].second);
+        Instruction.push_back(Ir.Indexables[Index].first);
+        End();
+        Out.Stat[HcStatTempArrays] += Ir.Indexables[Index].second;
     }
 
     for (HC_IR_RESOURCE& Resource : Ir.Resources)

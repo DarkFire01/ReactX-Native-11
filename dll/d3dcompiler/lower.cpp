@@ -45,6 +45,8 @@ struct HC_PLACE
     UINT Shared = HC_NONE;
     UINT Index = HC_NONE;
     std::vector<UINT> Dwords;
+    /* Local arrays kept in an indexable temp: the x# number; Index and Dwords pick the lanes */
+    UINT Indexable = HC_NONE;
 };
 
 struct HC_FRAME
@@ -77,6 +79,10 @@ public:
     }
 
     BOOL Run(_In_ HC_FUNCTION* Entry);
+
+    /* Arrays the lowering keeps in x# registers, and the ones it saw indexed with a computed value */
+    std::set<HC_VARIABLE*> Indexable;
+    std::set<HC_VARIABLE*> WantIndexable;
 
 private:
     /* Emission */
@@ -166,6 +172,12 @@ private:
     UINT PerVertex(_In_ UINT Value, _In_ UINT Vertex);
     UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset);
     BOOL SharedPath(_In_ HC_EXPR* Access, _Out_ HC_PLACE& Out);
+    BOOL IndexableCandidate(_In_opt_ const void* Root);
+    UINT IndexableId(_In_ HC_VARIABLE* Variable);
+    BOOL IndexablePath(_In_ HC_EXPR* Access, _Out_ HC_PLACE& Out);
+    HC_VALUES IndexRead(_In_ const HC_PLACE& Where);
+    VOID IndexWrite(_In_ const HC_PLACE& Where, _In_ const HC_VALUES& Values);
+    HC_VALUES IcbRead(_In_ const void* Root, _In_ const HC_VALUES& Whole, _In_ UINT Index, _In_ UINT Count, _In_ UINT Limit);
     HC_VALUES SharedRead(_In_ const HC_PLACE& Where);
     VOID SharedWrite(_In_ const HC_PLACE& Where, _In_ const HC_VALUES& Values);
     HC_VALUES Atomic(_In_ UINT Op, _In_ HC_EXPR* Destination, _In_ const HC_VALUES& Address, _In_ const std::vector<HC_VALUES>& Operands,
@@ -191,6 +203,8 @@ private:
     std::set<std::pair<UINT, UINT>> PowWarnings;
     std::map<std::pair<UINT, UINT>, UINT> BufferValues;
     std::map<std::pair<UINT, UINT>, UINT> ElementResources;
+    std::map<HC_VARIABLE*, UINT> IndexableIds;
+    std::map<const void*, UINT> IcbRows;
     HC_LOCATION CallLocation;
     UINT UndefinedValue = HC_NONE;
     BOOL Uninitialized = FALSE;
@@ -654,6 +668,8 @@ HcLowerer::Simplify(
                 *Result = Args[0];
             else if (Is(0, HC_FLOAT_ONE))
                 *Result = Args[1];
+            else if (Is(0, 0) || Is(1, 0))
+                *Result = Ir.Constant(0);
             break;
         case HcIrDiv:
             if (Is(1, HC_FLOAT_ONE))
@@ -1652,6 +1668,8 @@ HcLowerer::Place(
 
     if (SharedPath(Target, Out))
         return TRUE;
+    if (IndexablePath(Target, Out))
+        return TRUE;
     Out = HC_PLACE();
     Out.Type = Target->Type;
 
@@ -1765,6 +1783,12 @@ HcLowerer::Place(
                 return TRUE;
             }
 
+            if (Container->Shape == HcShapeArray && Target->Args[0]->Kind == HcExprVariable &&
+                IndexableCandidate(Target->Args[0]->Variable))
+            {
+                WantIndexable.insert(Target->Args[0]->Variable);
+            }
+
             for (auto& Choice : Base.Choices)
             {
                 for (UINT Element = 0; Element < Limit; Element++)
@@ -1797,6 +1821,9 @@ HC_VALUES
 HcLowerer::ReadPlace(
     _In_ const HC_PLACE& Where)
 {
+    if (Where.Indexable != HC_NONE)
+        return IndexRead(Where);
+
     HC_VALUES& Values = State.Env[Where.Root];
     HC_VALUES Result;
 
@@ -1827,6 +1854,12 @@ HcLowerer::WritePlace(
     _In_ const HC_PLACE& Where,
     _In_ const HC_VALUES& Values)
 {
+    if (Where.Indexable != HC_NONE)
+    {
+        IndexWrite(Where, Values);
+        return;
+    }
+
     if (Where.Memory)
     {
         SharedWrite(Where, Values);
@@ -1944,6 +1977,8 @@ HcLowerer::Expr(
 
             if (SharedPath(Node, Shared))
                 return SharedRead(Shared);
+            if (IndexablePath(Node, Shared))
+                return IndexRead(Shared);
 
             if (Leaf->Shape == HcShapeObject && Variable->Kind == HcVarGlobal)
             {
@@ -1985,6 +2020,8 @@ HcLowerer::Expr(
 
             if (SharedPath(Node, Shared))
                 return SharedRead(Shared);
+            if (IndexablePath(Node, Shared))
+                return IndexRead(Shared);
 
             if (Root != nullptr && ((HC_VARIABLE*)Root)->Buffer != nullptr && !((HC_VARIABLE*)Root)->HasConstant)
             {
@@ -2039,6 +2076,22 @@ HcLowerer::Expr(
                 /* Constant arrays read out of range give zero, like the immediate constant buffer */
                 BOOL Constant = Root != nullptr && ((HC_VARIABLE*)Root)->HasConstant;
                 UINT First = Constant ? 0 : 1;
+                BOOL Direct = Container->Shape == HcShapeArray && Node->Args[0]->Kind == HcExprVariable && Count <= 4;
+
+                if (Constant && Direct)
+                {
+                    BOOL Folded = TRUE;
+
+                    for (UINT Value : Base)
+                    {
+                        if (!Ir.IsConst(Value))
+                            Folded = FALSE;
+                    }
+                    if (Folded)
+                        return IcbRead(Root, Base, Index[0], Count, Limit);
+                }
+                if (!Constant && Direct && IndexableCandidate(Root))
+                    WantIndexable.insert((HC_VARIABLE*)Root);
 
                 if (Constant)
                     Values.assign(Count, Ir.Constant(0));
@@ -3927,6 +3980,21 @@ HcLowerer::Statement(
                     continue;
                 }
 
+                if (Indexable.count(Variable))
+                {
+                    HC_PLACE Whole;
+                    HC_EXPR Access;
+
+                    if (Variable->Init == nullptr)
+                        continue;
+                    Access.Kind = HcExprVariable;
+                    Access.Variable = Variable;
+                    Access.Type = Variable->Type;
+                    if (IndexablePath(&Access, Whole))
+                        IndexWrite(Whole, Expr(Variable->Init));
+                    continue;
+                }
+
                 if (Variable->Init != nullptr)
                     State.Env[Variable] = Expr(Variable->Init);
                 else
@@ -4890,6 +4958,269 @@ HcLowerer::SharedPath(
     return TRUE;
 }
 
+/* Local arrays of scalars or vectors are what may live in an indexable temp */
+BOOL
+HcLowerer::IndexableCandidate(
+    _In_opt_ const void* Root)
+{
+    const HC_VARIABLE* Variable = (const HC_VARIABLE*)Root;
+    const HC_TYPE* Element;
+
+    if (Variable == nullptr || Variable->Kind != HcVarLocal || Variable->Buffer != nullptr ||
+        (Variable->Storage & (HC_STORE_STATIC | HC_STORE_GROUPSHARED | HC_STORE_UNIFORM)))
+    {
+        return FALSE;
+    }
+    if (Variable->Type->Shape != HcShapeArray)
+        return FALSE;
+
+    Element = Variable->Type->Element;
+    return (Element->Shape == HcShapeScalar || Element->Shape == HcShapeVector) && HcComponentCount(Element) <= 4;
+}
+
+/* The x# register of a variable, declared on first use */
+UINT
+HcLowerer::IndexableId(
+    _In_ HC_VARIABLE* Variable)
+{
+    auto Found = IndexableIds.find(Variable);
+    UINT Id;
+
+    if (Found != IndexableIds.end())
+        return Found->second;
+
+    Id = (UINT)Ir.Indexables.size();
+    Ir.Indexables.emplace_back(HcComponentCount(Variable->Type->Element), Variable->Type->Count);
+    IndexableIds[Variable] = Id;
+    return Id;
+}
+
+BOOL
+HcLowerer::IndexablePath(
+    _In_ HC_EXPR* Access,
+    _Out_ HC_PLACE& Out)
+{
+    std::vector<HC_EXPR*> Path;
+    HC_EXPR* Walk = Access;
+    HC_VARIABLE* Variable;
+    UINT Each;
+    std::vector<UINT> Dwords;
+
+    Out = HC_PLACE();
+    while (Walk->Kind == HcExprMember || Walk->Kind == HcExprSwizzle || Walk->Kind == HcExprIndex)
+    {
+        Path.push_back(Walk);
+        Walk = Walk->Args[0];
+    }
+
+    if (Walk->Kind != HcExprVariable || !Indexable.count(Walk->Variable))
+        return FALSE;
+
+    Variable = Walk->Variable;
+    Each = HcComponentCount(Variable->Type->Element);
+    Out.Indexable = IndexableId(Variable);
+    Out.Type = Access->Type;
+
+    /* The whole array, element by element */
+    if (Path.empty())
+    {
+        for (UINT Dword = 0; Dword < Each * Variable->Type->Count; Dword++)
+            Out.Dwords.push_back(Dword);
+        return TRUE;
+    }
+
+    if (Path.back()->Kind != HcExprIndex)
+        return FALSE;
+    Out.Index = Expr(Path.back()->Args[1])[0];
+    for (UINT Dword = 0; Dword < Each; Dword++)
+        Dwords.push_back(Dword);
+
+    /* Swizzles and constant component indices pick lanes of the element */
+    for (size_t Step = Path.size() - 1; Step-- > 0;)
+    {
+        HC_EXPR* Node = Path[Step];
+        std::vector<UINT> Picked;
+
+        if (Node->Kind == HcExprSwizzle)
+        {
+            for (UINT Lane = 0; Lane < Node->ComponentCount; Lane++)
+                Picked.push_back(Dwords[Node->Components[Lane]]);
+        }
+        else if (Node->Kind == HcExprIndex)
+        {
+            HC_VALUES Position = Expr(Node->Args[1]);
+
+            if (!Ir.IsConst(Position[0]) || Ir.ConstBits(Position[0]) >= Dwords.size())
+                return FALSE;
+            Picked.push_back(Dwords[Ir.ConstBits(Position[0])]);
+        }
+        else
+        {
+            return FALSE;
+        }
+        Dwords = Picked;
+    }
+
+    Out.Dwords = Dwords;
+    return TRUE;
+}
+
+HC_VALUES
+HcLowerer::IndexRead(
+    _In_ const HC_PLACE& Where)
+{
+    UINT Each = Ir.Indexables[Where.Indexable].first;
+    HC_VALUES Values;
+
+    auto Load = [&](UINT Index, const std::vector<UINT>& Lanes) {
+        HC_IR_INST Inst;
+        UINT Id;
+
+        Inst.Op = HcIrLoadIndexable;
+        Inst.Width = (UINT)Lanes.size();
+        Inst.ArgCount = 1;
+        Inst.ArgWidth[0] = 1;
+        Inst.Args.push_back(Index);
+        Inst.Aux = Where.Indexable;
+        Inst.Flags = HC_INST_VOLATILE;
+        for (UINT Lane = 0; Lane < Lanes.size(); Lane++)
+            Inst.Swizzle[Lane] = (UCHAR)Lanes[Lane];
+        Id = Emit(Inst);
+        for (UINT Lane = 0; Lane < Lanes.size(); Lane++)
+            Values.push_back(Ir.Insts[Id].Result[Lane]);
+    };
+
+    if (Where.Index != HC_NONE)
+    {
+        Load(Where.Index, Where.Dwords);
+        return Values;
+    }
+
+    for (UINT Element = 0; Element * Each < Where.Dwords.size(); Element++)
+    {
+        std::vector<UINT> Lanes;
+
+        for (UINT Lane = 0; Lane < Each; Lane++)
+            Lanes.push_back(Lane);
+        Load(Ir.Constant(Element), Lanes);
+    }
+    return Values;
+}
+
+VOID
+HcLowerer::IndexWrite(
+    _In_ const HC_PLACE& Where,
+    _In_ const HC_VALUES& Values)
+{
+    UINT Each = Ir.Indexables[Where.Indexable].first;
+
+    auto Store2 = [&](UINT Index, const std::vector<UINT>& Lanes, size_t First) {
+        HC_IR_INST Inst;
+
+        Inst.Op = HcIrStoreIndexable;
+        Inst.Width = 0;
+        Inst.ArgCount = 2;
+        Inst.ArgWidth[0] = 1;
+        Inst.ArgWidth[1] = (UCHAR)Lanes.size();
+        Inst.Args.push_back(Index);
+        for (size_t Lane = 0; Lane < Lanes.size(); Lane++)
+            Inst.Args.push_back(First + Lane < Values.size() ? Values[First + Lane] : Ir.Constant(0));
+        Inst.Aux = Where.Indexable;
+        Inst.Flags = HC_INST_SIDE_EFFECT;
+        for (UINT Lane = 0; Lane < Lanes.size(); Lane++)
+            Inst.Swizzle[Lane] = (UCHAR)Lanes[Lane];
+        Emit(Inst);
+    };
+
+    if (Where.Index != HC_NONE)
+    {
+        Store2(Where.Index, Where.Dwords, 0);
+        return;
+    }
+
+    for (UINT Element = 0; Element * Each < Where.Dwords.size(); Element++)
+    {
+        std::vector<UINT> Lanes;
+
+        for (UINT Lane = 0; Lane < Each; Lane++)
+            Lanes.push_back(Lane);
+        Store2(Ir.Constant(Element), Lanes, Element * Each);
+    }
+}
+
+/* A constant array read with a computed index comes from the immediate constant buffer */
+HC_VALUES
+HcLowerer::IcbRead(
+    _In_ const void* Root,
+    _In_ const HC_VALUES& Whole,
+    _In_ UINT Index,
+    _In_ UINT Count,
+    _In_ UINT Limit)
+{
+    HC_VALUES Values;
+    std::vector<UINT> Lanes;
+    std::vector<size_t> Slots;
+    UINT Row;
+    auto Found = IcbRows.find(Root);
+
+    if (Found == IcbRows.end())
+    {
+        Row = (UINT)Ir.ImmediateConstants.size() / 4;
+        for (UINT Element = 0; Element < Limit; Element++)
+        {
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Ir.ImmediateConstants.push_back(Lane < Count ? Ir.ConstBits(Whole[Element * Count + Lane]) : 0);
+        }
+        IcbRows[Root] = Row;
+    }
+    else
+    {
+        Row = Found->second;
+    }
+
+    /* Lanes that hold the same value in every element need no load */
+    for (UINT Lane = 0; Lane < Count; Lane++)
+    {
+        BOOL Same = TRUE;
+
+        for (UINT Element = 1; Element < Limit && Same; Element++)
+        {
+            if (Ir.ConstBits(Whole[Element * Count + Lane]) != Ir.ConstBits(Whole[Lane]))
+                Same = FALSE;
+        }
+        if (Same && Limit > 1)
+        {
+            Values.push_back(Whole[Lane]);
+        }
+        else
+        {
+            Values.push_back(HC_NONE);
+            Lanes.push_back(Lane);
+            Slots.push_back(Values.size() - 1);
+        }
+    }
+
+    if (!Lanes.empty())
+    {
+        HC_IR_INST Inst;
+        UINT Id;
+
+        Inst.Op = HcIrLoadIcb;
+        Inst.Width = (UINT)Lanes.size();
+        Inst.ArgCount = 1;
+        Inst.ArgWidth[0] = 1;
+        Inst.Args.push_back(Index);
+        Inst.Aux = Row;
+        for (UINT Lane = 0; Lane < Lanes.size(); Lane++)
+            Inst.Swizzle[Lane] = (UCHAR)Lanes[Lane];
+        Id = Emit(Inst);
+        for (UINT Lane = 0; Lane < Lanes.size(); Lane++)
+            Values[Slots[Lane]] = Ir.Insts[Id].Result[Lane];
+    }
+
+    return Values;
+}
+
 HC_VALUES
 HcLowerer::SharedRead(
     _In_ const HC_PLACE& Where)
@@ -5643,6 +5974,21 @@ HcLowerProgram(
     _Out_ HcIr& Ir)
 {
     HcLowerer Lowerer(Program, Target, Diag, Ir);
+    std::set<HC_VARIABLE*> Arrays;
+    HcDiagnostics Quiet;
 
-    return Lowerer.Run(Entry);
+    if (!Lowerer.Run(Entry))
+        return FALSE;
+    if (Lowerer.WantIndexable.empty())
+        return TRUE;
+
+    /* Arrays indexed with computed values go to x# registers, which takes a second pass */
+    Arrays = Lowerer.WantIndexable;
+    Ir = HcIr();
+    {
+        HcLowerer Again(Program, Target, Quiet, Ir);
+
+        Again.Indexable = Arrays;
+        return Again.Run(Entry);
+    }
 }

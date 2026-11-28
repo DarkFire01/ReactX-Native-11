@@ -703,6 +703,37 @@ HcFormMad(
     return Changed;
 }
 
+/* x * 2 is computed as x + x, which mad forming may still pick up as a doubled factor */
+static VOID
+HcDoublesToAdds(
+    _Inout_ HcIr& Ir)
+{
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        UINT Width = Inst.Width;
+        std::vector<UINT> Args(Width * 2);
+        BOOL Fits = Inst.Op == HcIrMul && !Inst.Dead && !(Inst.Flags & HC_INST_PRECISE);
+
+        for (UINT Lane = 0; Lane < Width && Fits; Lane++)
+        {
+            UINT Left = Ir.Resolve(Inst.Args[Lane]);
+            UINT Right = Ir.Resolve(Inst.Args[Width + Lane]);
+
+            if (Ir.IsConst(Right) && Ir.ConstBits(Right) == 0x40000000u && !Ir.IsConst(Left))
+                Args[Lane] = Args[Width + Lane] = Left;
+            else if (Ir.IsConst(Left) && Ir.ConstBits(Left) == 0x40000000u && !Ir.IsConst(Right))
+                Args[Lane] = Args[Width + Lane] = Right;
+            else
+                Fits = FALSE;
+        }
+
+        if (!Fits)
+            continue;
+        Inst.Op = HcIrAdd;
+        Inst.Args = Args;
+    }
+}
+
 VOID
 HcOptimize(
     _Inout_ HcIr& Ir,
@@ -721,6 +752,7 @@ HcOptimize(
         Rounds = 0;
         while (HcReassociate(Ir) && Rounds++ < 64)
             HcRemoveDeadCode(Ir);
+        HcDoublesToAdds(Ir);
         if (HcFormMad(Ir, FALSE))
             HcRemoveDeadCode(Ir);
         if (HcFormMad(Ir, TRUE))
