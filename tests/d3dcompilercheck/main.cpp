@@ -362,6 +362,8 @@ DcCaseCompile(
         { "noentry", "float4 main() : SV_Target { return 0; }", "other", "ps_5_0", 0 },
         { "lib", "export float f(float x) { return x * 2; }", "", "lib_5_0", 0 },
         { "fx50", "float4 c; technique11 T { pass P { } }", nullptr, "fx_5_0", 0 },
+        { "fx40", "float4 c; BlendState B { BlendEnable[0] = TRUE; }; technique10 T { pass P { SetBlendState(B, float4(0, 0, 0, 0), 0xFFFFFFFF); } }", nullptr, "fx_4_0", 0 },
+        { "fx40error", "BlendState B { Bogus = 1; };", nullptr, "fx_4_0", 0 },
         { "errordirective", "#error stop here\nfloat4 main() : SV_Target { return 0; }", "main", "ps_5_0", 0 },
     };
 
