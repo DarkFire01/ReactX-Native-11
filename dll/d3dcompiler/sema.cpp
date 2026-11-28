@@ -1029,6 +1029,8 @@ HcParser::MakeIndex(
             /* Shader model 5.1 takes resource array indices past the end as they are */
             if (Leaf->Shape == HcShapeObject && Program.Options.Major == 5 && Program.Options.Minor >= 1 && Constant >= 0)
                 Limit = UINT_MAX;
+            if (Type->Shape == HcShapeArray && Type->Count == 0 && Constant >= 0)
+                Limit = UINT_MAX;
 
             if (Constant < 0 || (UINT)Constant >= Limit)
             {

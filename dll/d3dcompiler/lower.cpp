@@ -143,6 +143,7 @@ private:
     VOID WritePlace(_In_ const HC_PLACE& Where, _In_ const HC_VALUES& Values);
     VOID Store(_In_ HC_EXPR* Target, _In_ const HC_VALUES& Values);
     UINT ResourceIndex(_In_ HC_EXPR* Object, _Out_opt_ UINT* Element);
+    BOOL IsNonUniform(_In_ UINT Value);
     UINT ResourceOf(_In_ HC_VARIABLE* Variable);
     HC_VALUES Pow(_In_ const HC_VALUES& Base, _In_ const HC_VALUES& Exponent, _In_ const HC_LOCATION& Location);
     BOOL NonNegative(_In_ UINT Value, _In_ UINT Depth);
@@ -191,7 +192,7 @@ private:
                      _In_ BOOL Inherit);
     UINT PerVertex(_In_ UINT Value, _In_ UINT Vertex);
     UINT RelativePoint(_In_ UINT Value, _In_ UINT Index);
-    UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset, _In_ BOOL Wide);
+    UINT BufferValue(_In_ UINT Buffer, _In_ UINT Offset, _In_ BOOL Wide, _In_ UINT Item = 0);
     BOOL SharedPath(_In_ HC_EXPR* Access, _Out_ HC_PLACE& Out);
     BOOL IndexableCandidate(_In_opt_ const void* Root);
     UINT IndexableId(_In_ HC_VARIABLE* Variable);
@@ -227,7 +228,7 @@ private:
     std::vector<std::pair<UINT, UINT>> OutputSlots;
     std::vector<HC_FUNCTION*> CallStack;
     std::set<std::pair<UINT, UINT>> PowWarnings;
-    std::map<std::pair<UINT, UINT>, UINT> BufferValues;
+    std::map<std::tuple<UINT, UINT, UINT>, UINT> BufferValues;
     std::map<std::pair<UINT, UINT>, UINT> RelativePoints;
     std::map<std::pair<UINT, UINT>, UINT> ElementResources;
     /* Expressions and loops already reported, so unroll attempts that are rolled back do not report twice */
@@ -649,6 +650,23 @@ HcLowerer::Emit(
 {
     std::string Key;
     UINT Id;
+
+    /* Run time array indices become the last operands, the resource's before the sampler's */
+    for (UINT Bit : { HC_INDEX_RESOURCE, HC_INDEX_SAMPLER })
+    {
+        UINT Binding = Bit == HC_INDEX_RESOURCE ? Inst.Resource : Inst.Sampler;
+
+        if (Binding == HC_NONE || Binding >= Ir.Resources.size() || Ir.Resources[Binding].DynamicIndex == HC_NONE ||
+            (Inst.Indexed & Bit))
+        {
+            continue;
+        }
+        Inst.Args.push_back(Ir.Resources[Binding].DynamicIndex);
+        Inst.ArgWidth[Inst.ArgCount++] = 1;
+        Inst.Indexed |= Bit;
+        if (Ir.Resources[Binding].NonUniform)
+            Inst.NonUniform |= Bit;
+    }
 
     for (UINT& Arg : Inst.Args)
         Arg = Ir.Resolve(Arg);
@@ -1776,6 +1794,7 @@ HcLowerer::ResourceOf(
 
     Resource.Variable = Variable;
     Resource.Name = Variable->Name;
+    Resource.Unbounded = Count == 0;
     Resource.Object = Type->Object;
     if (Variable->Storage & HC_STORE_GROUPSHARED)
     {
@@ -1869,6 +1888,30 @@ HcLowerer::ResourceOf(
     return (UINT)Ir.Resources.size() - 1;
 }
 
+/* Does a value come from NonUniformResourceIndex, directly or through arithmetic */
+BOOL
+HcLowerer::IsNonUniform(
+    _In_ UINT Value)
+{
+    std::vector<UINT> Pending{ Value };
+    std::set<UINT> Seen;
+
+    while (!Pending.empty())
+    {
+        UINT Next = Ir.Resolve(Pending.back());
+
+        Pending.pop_back();
+        if (!Seen.insert(Next).second || Ir.Values[Next].Kind != HcValueInst)
+            continue;
+
+        const HC_IR_INST& Inst = Ir.Insts[Ir.Values[Next].Inst];
+        if (Inst.Flags & HC_INST_NONUNIFORM)
+            return TRUE;
+        Pending.insert(Pending.end(), Inst.Args.begin(), Inst.Args.end());
+    }
+    return FALSE;
+}
+
 std::string
 HcArrayElementName(
     _In_ const HC_IR_RESOURCE& Resource,
@@ -1882,8 +1925,11 @@ HcArrayElementName(
         Sizes.push_back(Type->Count);
     for (size_t Level = Sizes.size(); Level-- > 0;)
     {
-        Name = HcFormat("[%u]", Rest % Sizes[Level]) + Name;
-        Rest /= Sizes[Level];
+        /* An unbounded dimension takes whatever is left */
+        UINT Size = Sizes[Level] != 0 ? Sizes[Level] : MAXUINT;
+
+        Name = HcFormat("[%u]", Rest % Size) + Name;
+        Rest /= Size;
     }
     return Resource.Name + Name;
 }
@@ -1908,9 +1954,30 @@ HcLowerer::ResourceIndex(
     if (Element != nullptr)
         *Element = Ir.Values[Value].Offset;
 
+    /* Elements picked at run time share one stand in per index, which instructions turn into an operand */
+    if (Ir.Values[Value].Element == 2 && Ir.Values[Value].ArrayIndex != HC_NONE)
+    {
+        UINT Whole = Ir.Values[Value].Bits;
+        UINT Key = 0x80000000u | (Ir.Values[Value].ArrayIndex << 1) | (Ir.Values[Value].NonUniform ? 1u : 0u);
+        auto Found = ElementResources.find(std::make_pair(Whole, Key));
+        HC_IR_RESOURCE View;
+
+        if (Found != ElementResources.end())
+            return Found->second;
+
+        View = Ir.Resources[Whole];
+        View.Parent = Whole;
+        View.DynamicIndex = Ir.Values[Value].ArrayIndex;
+        View.NonUniform = Ir.Values[Value].NonUniform;
+        View.Used = FALSE;
+        Ir.Resources.push_back(View);
+        ElementResources[std::make_pair(Whole, Key)] = (UINT)Ir.Resources.size() - 1;
+        return (UINT)Ir.Resources.size() - 1;
+    }
+
     /* Elements picked with a constant index are bindings of their own */
     if (Ir.Values[Value].Element != 0 && Ir.Values[Value].Bits < Ir.Resources.size() &&
-        Ir.Resources[Ir.Values[Value].Bits].Count > 1)
+        Ir.Resources[Ir.Values[Value].Bits].Count != 1)
     {
         UINT Whole = Ir.Values[Value].Bits;
         UINT Item = Ir.Values[Value].Offset;
@@ -2024,7 +2091,40 @@ HcLowerer::UniformAccess(
     for (UINT Index = 0; Index < HcComponentCount(Type); Index++)
         Components.push_back(Index);
 
-    for (size_t Step = Path.size(); Step-- > 0;)
+    /* ConstantBuffer<T> arrays: the leading indices pick the buffer, as a constant or at run time */
+    UINT Item = 0;
+    UINT ItemValue = HC_NONE;
+    size_t Steps = Path.size();
+    BOOL Arrayed = Variable->Buffer->Template && Type->Shape == HcShapeArray;
+
+    while (Arrayed && Type->Shape == HcShapeArray)
+    {
+        if (Steps == 0 || Path[Steps - 1]->Kind != HcExprIndex)
+            return FALSE;
+
+        HC_VALUES IndexValue = Expr(Path[--Steps]->Args[1]);
+        UINT Size = Type->Count;
+
+        if (ItemValue == HC_NONE && Ir.IsConst(IndexValue[0]))
+            Item = Item * Size + Ir.ConstBits(IndexValue[0]);
+        else if (ItemValue != HC_NONE)
+            ItemValue = Op2(HcIrIAdd, Op2(HcIrIMul, ItemValue, Ir.Constant(Size)), IndexValue[0]);
+        else if (Item * Size != 0)
+            ItemValue = Op2(HcIrIAdd, Ir.Constant(Item * Size), IndexValue[0]);
+        else
+            ItemValue = IndexValue[0];
+        Type = Type->Element;
+    }
+    if (Arrayed)
+    {
+        Components.clear();
+        for (UINT Index = 0; Index < HcComponentCount(Type); Index++)
+            Components.push_back(Index);
+        if (ItemValue != HC_NONE)
+            Dynamic = Ir.Constant(0);
+    }
+
+    for (size_t Step = Steps; Step-- > 0;)
     {
         HC_EXPR* Node = Path[Step];
 
@@ -2128,7 +2228,7 @@ HcLowerer::UniformAccess(
                     /* Materialize the row now since the matrix layout does not carry over */
                     for (UINT Pick : Offsets)
                     {
-                        Values.push_back(BufferValue(BufferIndex, Offset + Pick, Matrix->Base == HcBaseDouble));
+                        Values.push_back(BufferValue(BufferIndex, Offset + Pick, Matrix->Base == HcBaseDouble, Item));
                     }
 
                     if (Step == 0 && Dynamic == HC_NONE)
@@ -2207,7 +2307,7 @@ HcLowerer::UniformAccess(
                 for (UINT Component : Components)
                 {
                     Whole.push_back(BufferValue(BufferIndex, Offset + HcBufferComponentOffset(Type, Component),
-                                                HcComponentBase(Type, Component) == HcBaseDouble));
+                                                HcComponentBase(Type, Component) == HcBaseDouble, Item));
                 }
 
                 if (Dynamic != HC_NONE)
@@ -2228,7 +2328,7 @@ HcLowerer::UniformAccess(
 
         if (Dynamic == HC_NONE)
         {
-            Values.push_back(BufferValue(BufferIndex, ByteOffset, HcComponentBase(Type, Component) == HcBaseDouble));
+            Values.push_back(BufferValue(BufferIndex, ByteOffset, HcComponentBase(Type, Component) == HcBaseDouble, Item));
         }
         else
         {
@@ -2245,6 +2345,14 @@ HcLowerer::UniformAccess(
                 Inst.ArgCount = 1;
                 Inst.ArgWidth[0] = 1;
                 Inst.Args.push_back(Dynamic);
+                if (Arrayed)
+                {
+                    Inst.ArgCount = 2;
+                    Inst.ArgWidth[1] = 1;
+                    Inst.Args.push_back(ItemValue != HC_NONE ? ItemValue : Ir.Constant(Item));
+                    if (ItemValue != HC_NONE && IsNonUniform(ItemValue))
+                        Inst.NonUniform |= HC_INDEX_RESOURCE;
+                }
                 Inst.Aux = BufferIndex;
                 Inst.Aux2 = ByteOffset / 16;
                 Inst.Swizzle[0] = (UCHAR)(((ByteOffset + Half * 4) / 4) & 3);
@@ -2701,6 +2809,7 @@ HcLowerer::ExprNode(
                 std::vector<HC_EXPR*> Steps;
                 HC_EXPR* Walk = Node;
                 UINT Flat = 0;
+                UINT Dynamic = HC_NONE;
                 BOOL Constant = TRUE;
 
                 while (Walk->Kind == HcExprIndex && Walk->Args[0]->Type->Shape == HcShapeArray)
@@ -2715,11 +2824,21 @@ HcLowerer::ExprNode(
                 {
                     HC_VALUES Index = Expr(Steps[Step]->Args[1]);
 
+                    UINT Size = Steps[Step]->Args[0]->Type->Count;
+
                     Literal = Literal && HcIsLiteral(Steps[Step]->Args[1]);
-                    if (!Ir.IsConst(Index[0]))
-                        Constant = FALSE;
+                    if (Dynamic == HC_NONE && Ir.IsConst(Index[0]))
+                    {
+                        Flat = Flat * Size + Ir.ConstBits(Index[0]);
+                        continue;
+                    }
+                    Constant = FALSE;
+                    if (Dynamic != HC_NONE)
+                        Dynamic = Op2(HcIrIAdd, Op2(HcIrIMul, Dynamic, Ir.Constant(Size)), Index[0]);
+                    else if (Flat != 0)
+                        Dynamic = Op2(HcIrIAdd, Ir.Constant(Flat * Size), Index[0]);
                     else
-                        Flat = Flat * Steps[Step]->Args[0]->Type->Count + Ir.ConstBits(Index[0]);
+                        Dynamic = Index[0];
                 }
 
                 /* Before shader model 5.1 every element is a binding of its own, so loops indexing one unroll */
@@ -2747,6 +2866,12 @@ HcLowerer::ExprNode(
                 Ir.Values[Value].Bits = Ir.Values[Ir.Resolve(Handle[0])].Bits;
                 Ir.Values[Value].Offset = Constant ? Flat : 0;
                 Ir.Values[Value].Element = Constant ? 1 : 0;
+                if (!Constant && Model.Major == 5 && Model.Minor >= 1)
+                {
+                    Ir.Values[Value].Element = 2;
+                    Ir.Values[Value].ArrayIndex = Dynamic;
+                    Ir.Values[Value].NonUniform = IsNonUniform(Dynamic);
+                }
                 return HC_VALUES{ Value };
             }
 
@@ -4300,6 +4425,28 @@ HcLowerer::Intrinsic(
             return Args[0];
         case HcIntrinsicCountBits:
             return Lanes(HcIrCountBits, Args[0]);
+        case HcIntrinsicNonUniformResourceIndex:
+        {
+            HC_VALUES Marked;
+
+            for (UINT Value : Args[0])
+            {
+                HC_IR_INST Copy;
+
+                if (Ir.IsConst(Value))
+                {
+                    Marked.push_back(Value);
+                    continue;
+                }
+                Copy.Op = HcIrMov;
+                Copy.ArgCount = 1;
+                Copy.ArgWidth[0] = 1;
+                Copy.Args.push_back(Value);
+                Copy.Flags = HC_INST_NONUNIFORM;
+                Marked.push_back(Ir.Insts[Emit(Copy)].Result[0]);
+            }
+            return Marked;
+        }
         case HcIntrinsicMsad4:
         {
             /* Source bytes shifted by 0 to 3 places: (lo >> 8n) | (hi << (32 - 8n)) through bfi */
@@ -6744,14 +6891,16 @@ UINT
 HcLowerer::BufferValue(
     _In_ UINT Buffer,
     _In_ UINT Offset,
-    _In_ BOOL Wide)
+    _In_ BOOL Wide,
+    _In_ UINT Item)
 {
-    auto Found = BufferValues.find(std::make_pair(Buffer, Offset));
+    auto Found = BufferValues.find(std::make_tuple(Buffer, Item, Offset));
     UINT Value;
 
     /* Unroll attempts that were rolled back may have dropped the cached value */
     if (Found != BufferValues.end() && Found->second < Ir.Values.size() && Ir.Values[Found->second].Kind == HcValueBuffer &&
-        Ir.Values[Found->second].Element == Buffer && Ir.Values[Found->second].Offset == Offset)
+        Ir.Values[Found->second].Element == Buffer && Ir.Values[Found->second].Offset == Offset &&
+        Ir.Values[Found->second].ArrayIndex == Item)
     {
         return Found->second;
     }
@@ -6760,7 +6909,8 @@ HcLowerer::BufferValue(
     Ir.Values[Value].Element = Buffer;
     Ir.Values[Value].Offset = Offset;
     Ir.Values[Value].Wide = Wide;
-    BufferValues[std::make_pair(Buffer, Offset)] = Value;
+    Ir.Values[Value].ArrayIndex = Item;
+    BufferValues[std::make_tuple(Buffer, Item, Offset)] = Value;
     return Value;
 }
 
@@ -7512,6 +7662,20 @@ HcLowerer::LowerPatchFunction(
     }
 }
 
+/* The copies NonUniformResourceIndex made have done their job once the operands are marked */
+static VOID
+HcDropNonUniformMarks(
+    _Inout_ HcIr& Ir)
+{
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead || !(Inst.Flags & HC_INST_NONUNIFORM))
+            continue;
+        Ir.Replaced[Inst.Result[0]] = Ir.Resolve(Inst.Args[0]);
+        Inst.Dead = TRUE;
+    }
+}
+
 BOOL
 HcLowerProgram(
     _Inout_ HcProgram& Program,
@@ -7523,11 +7687,15 @@ HcLowerProgram(
     HcLowerer Lowerer(Program, Target, Diag, Ir);
     std::set<HC_VARIABLE*> Arrays;
     HcDiagnostics Quiet;
+    BOOL Ok;
 
     if (!Lowerer.Run(Entry))
         return FALSE;
     if (Lowerer.WantIndexable.empty())
+    {
+        HcDropNonUniformMarks(Ir);
         return TRUE;
+    }
 
     /* Arrays indexed with computed values go to x# registers, which takes a second pass */
     Arrays = Lowerer.WantIndexable;
@@ -7536,6 +7704,8 @@ HcLowerProgram(
         HcLowerer Again(Program, Target, Quiet, Ir);
 
         Again.Indexable = Arrays;
-        return Again.Run(Entry);
+        Ok = Again.Run(Entry);
     }
+    HcDropNonUniformMarks(Ir);
+    return Ok;
 }

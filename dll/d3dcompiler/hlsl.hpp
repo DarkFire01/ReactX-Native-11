@@ -237,6 +237,8 @@ struct HC_BUFFER
     BOOL Texture = FALSE;
     /* Declared as ConstantBuffer<T>, which reflection never shows as user packed */
     BOOL Template = FALSE;
+    /* ConstantBuffer<T> arrays: how many buffers the binding has, 0 when unbounded */
+    UINT Count = 1;
     HC_BINDING Binding;
     std::vector<HC_VARIABLE*> Variables;
     UINT Size = 0;
@@ -619,6 +621,7 @@ enum HC_INTRINSIC
     HcIntrinsicMin,
     HcIntrinsicModf,
     HcIntrinsicMul,
+    HcIntrinsicNonUniformResourceIndex,
     HcIntrinsicNormalize,
     HcIntrinsicPow,
     HcIntrinsicRadians,

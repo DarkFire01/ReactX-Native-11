@@ -476,7 +476,7 @@ HcRdefWriter::Build(VOID)
         Entry.Name = Program.Buffers[Index]->Name;
         Entry.Class = 3;
         Entry.Slot = Shader.BufferSlot[Index];
-        Entry.Count = 1;
+        Entry.Count = Program.Buffers[Index]->Count == 0 ? 0xFFFFFFFFu : Program.Buffers[Index]->Count;
         Entry.Type = Program.Buffers[Index]->Texture ? D3D_SIT_TBUFFER : D3D_SIT_CBUFFER;
         Entry.Space = Program.Buffers[Index]->Binding.Space;
         Entry.Range = Shader.BufferRange.size() > Index ? Shader.BufferRange[Index] : 0;
@@ -614,7 +614,19 @@ HcRdefWriter::Build(VOID)
             UINT Default = 0;
             UINT VariableFlags = 0;
 
-            Type = EmitType(Variable->Type, FALSE);
+            /* A ConstantBuffer<T> array describes its T as a one element array */
+            if (Buffer->Template && Variable->Type->Shape == HcShapeArray)
+            {
+                const HC_TYPE* Leaf = Variable->Type;
+
+                while (Leaf->Shape == HcShapeArray)
+                    Leaf = Leaf->Element;
+                Type = EmitType(Program.Array(Leaf, 1), FALSE);
+            }
+            else
+            {
+                Type = EmitType(Variable->Type, FALSE);
+            }
             if (Variable->HasDefault && !Variable->Default.empty())
             {
                 Chunk.Align();

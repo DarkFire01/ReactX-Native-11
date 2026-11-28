@@ -171,6 +171,12 @@ enum HC_IR_OP
 #define HC_INST_OUTPUT_READ 0x0010
 /* A select a flattened branch of the patch function merges with */
 #define HC_INST_BRANCH_MERGE 0x0020
+/* The value NonUniformResourceIndex marks; dropped once lowering has seen which indices it reaches */
+#define HC_INST_NONUNIFORM 0x0040
+
+/* HC_IR_INST::Indexed and NonUniform bits: the resource or the sampler is an array element picked at run time */
+#define HC_INDEX_RESOURCE 0x01
+#define HC_INDEX_SAMPLER 0x02
 
 enum HC_VALUE_KIND
 {
@@ -209,6 +215,10 @@ struct HC_IR_VALUE
     /* A double before HcSplitDoubles; constants keep their upper half in High */
     BOOL Wide = FALSE;
     UINT High = 0;
+    /* Resources picked from an array at run time: the flattened index and whether it varies per lane;
+       constant buffer values: which buffer of a ConstantBuffer<T> array */
+    UINT ArrayIndex = HC_NONE;
+    BOOL NonUniform = FALSE;
 };
 
 /* Input spaces: plain inputs, input control points, output control points and patch constants */
@@ -237,6 +247,9 @@ struct HC_IR_INST
     UINT Aux2 = 0;
     /* Swizzle of the result lanes for loads that read whole registers */
     UCHAR Swizzle[4] = { 0, 1, 2, 3 };
+    /* Run time array indices of the resource and the sampler, as the last operands in that order */
+    UCHAR Indexed = 0;
+    UCHAR NonUniform = 0;
     /* Source modifiers per argument lane, filled by code generation */
     std::vector<UCHAR> Mods;
     BOOL Saturate = FALSE;
@@ -373,6 +386,11 @@ struct HC_IR_RESOURCE
     /* One element of a resource array that was indexed with a constant, and the whole array's resource */
     UINT ArrayElement = HC_NONE;
     UINT Parent = HC_NONE;
+    /* An element picked at run time: the index value instructions take as their last operand */
+    UINT DynamicIndex = HC_NONE;
+    BOOL NonUniform = FALSE;
+    /* A shader model 5.1 array without a size, which takes every register from its first one on */
+    BOOL Unbounded = FALSE;
     /* Listed in reflection, with how many bind points and the name of its structure description */
     BOOL Listed = FALSE;
     UINT ListedCount = 0;

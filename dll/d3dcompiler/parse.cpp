@@ -1288,8 +1288,25 @@ HcParser::ParseDeclarators(
             HcFxParseStateBlocks(*this, Variable);
         }
 
+        /* Shader model 5.1 resource arrays may leave their size open; other unsized arrays need an initializer */
+        if (Variable->Type->Shape == HcShapeArray && Variable->Type->Count == 0 && Variable->Init == nullptr && Program.Options.Stage != 'e')
+        {
+            const HC_TYPE* Leaf = Variable->Type;
+
+            while (Leaf->Shape == HcShapeArray)
+                Leaf = Leaf->Element;
+            if (Kind != HcVarGlobal || Leaf->Shape != HcShapeObject || Program.Options.Major != 5 || Program.Options.Minor < 1)
+            {
+                HC_LOCATION Span = SpanFrom(NameLocation);
+
+                Diag.Error(&Span, 3074, "'%s': implicit array missing initial value", Variable->Name.c_str());
+                Variable->Type = Program.Array(Variable->Type->Element, 1);
+            }
+        }
+
         /* Unsized arrays take the initializer length */
-        if (Variable->Type->Shape == HcShapeArray && Variable->Type->Count == 0)
+        if (Variable->Type->Shape == HcShapeArray && Variable->Type->Count == 0 &&
+            (Variable->Init != nullptr || Program.Options.Stage == 'e' || Kind != HcVarGlobal))
         {
             UINT Elements = 1;
 
@@ -1713,9 +1730,17 @@ HcParser::ParseTopLevel(VOID)
             Buffer->Template = TRUE;
             Variable->Name = Peek().Text;
             Variable->Location = Peek().Location;
-            Variable->Type = Inner;
             Variable->Kind = HcVarGlobal;
+            if (Inner->Shape != HcShapeStruct)
+                Diag.Error(&Peek().Location, 3594, "D3D12 constant/texture buffer template element can only be a struct");
             Advance();
+
+            /* An array of them is one binding of several buffers, each holding one T */
+            Variable->Type = ParseArraySuffix(Inner);
+            if (Variable->Type == nullptr)
+                break;
+            for (const HC_TYPE* Level = Variable->Type; Level->Shape == HcShapeArray; Level = Level->Element)
+                Buffer->Count *= Level->Count;
             ParseSemanticsAndRegisters(&Ignored, &Buffer->Binding);
             ExpectPunct(";");
             Declare(Variable->Name).Variable = Variable;
@@ -2678,7 +2703,13 @@ HcLayoutBuffer(
 
     for (HC_VARIABLE* Variable : Buffer->Variables)
     {
-        UINT Size = HcBufferSize(Variable->Type);
+        const HC_TYPE* Laid = Variable->Type;
+
+        /* Each buffer of a ConstantBuffer<T> array holds one T */
+        while (Buffer->Template && Laid->Shape == HcShapeArray)
+            Laid = Laid->Element;
+
+        UINT Size = HcBufferSize(Laid);
 
         if (Variable->Binding.HasPackOffset)
             Variable->Offset = Variable->Binding.PackRegister * 16 + Variable->Binding.PackComponent * 4;

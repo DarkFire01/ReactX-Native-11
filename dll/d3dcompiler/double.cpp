@@ -103,6 +103,7 @@ HcSplitDoubles(
                 High[Value] = Ir.NewValue(HcValueBuffer);
                 Ir.Values[High[Value]].Element = Info.Element;
                 Ir.Values[High[Value]].Offset = Info.Offset + 4;
+                Ir.Values[High[Value]].ArrayIndex = Info.ArrayIndex;
                 break;
             case HcValuePhi:
                 Low[Value] = Value;

@@ -71,7 +71,8 @@ HcVectorizer::SourceKey(
         case HcValueBuffer:
             if (Info.Index != HC_NONE)
                 return (7ull << 60) | Mod | ((UINT64)(Info.Index & 0xFFFFFF) << 28) | (1ull << 27) | Info.Offset;
-            return (4ull << 60) | Mod | ((UINT64)Info.Element << 20) | (Info.Offset / 16);
+            return (4ull << 60) | Mod | ((UINT64)(Info.ArrayIndex != HC_NONE ? Info.ArrayIndex : 0) << 40) | ((UINT64)Info.Element << 20) |
+                   (Info.Offset / 16);
         case HcValuePhi:
             return (5ull << 60) | Mod | (Value < PhiKey.size() ? PhiKey[Value] : Value);
         default:

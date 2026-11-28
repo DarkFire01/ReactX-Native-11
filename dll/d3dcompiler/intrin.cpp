@@ -45,6 +45,7 @@ enum HC_SIG
     HcSigInterlockedCompare,
     HcSigTexture,
     HcSigRasterizer,
+    HcSigNonUniform,
 };
 
 struct HC_INTRINSIC_ENTRY
@@ -116,6 +117,7 @@ static const HC_INTRINSIC_ENTRY HcIntrinsics[] = {
     { "modf", HcIntrinsicModf, HcSigModf, 2, 2 },
     { "msad4", HcIntrinsicMsad4, HcSigMsad, 3, 3 },
     { "mul", HcIntrinsicMul, HcSigMul, 2, 2 },
+    { "NonUniformResourceIndex", HcIntrinsicNonUniformResourceIndex, HcSigNonUniform, 1, 1 },
     { "normalize", HcIntrinsicNormalize, HcSigNormalize, 1, 1 },
     { "pow", HcIntrinsicPow, HcSigFloatBinary, 2, 2 },
     { "radians", HcIntrinsicRadians, HcSigFloatUnary, 1, 1 },
@@ -300,6 +302,7 @@ static const struct
     { "modf", "F,out F ip" },
     { "msad4", "=uint,=uint2,=uint4" },
     { "mul", "N,N;N,N.K;N,N.LxK;N.M,N;N.M,N.M;N.M,N.MxK;N.NxM,N;N.NxM,N.M;N.NxM,N.MxK" },
+    { "NonUniformResourceIndex", "B" },
     { "normalize", "F.M" },
     { "pow", "F,F" },
     { "radians", "F" },
@@ -1155,6 +1158,21 @@ HcParser::MakeIntrinsic(
         case HcSigColor:
             Expr = HcNewIntrinsic(*this, Entry->Id, Program.Vector(HcBaseInt, 4), Location);
             Expr->Args.push_back(Convert(Args[0], Program.Vector(HcBaseFloat, 4), HcConvertImplicit, Location, Text));
+            return Expr;
+
+        case HcSigNonUniform:
+            if (Program.Options.Major != 5 || Program.Options.Minor < 1)
+            {
+                Diag.Error(&Location, 3535, "'%s' requires shader model 5 or higher", Text);
+                return MakeError(Location);
+            }
+            if (!HcIsNumeric(Args[0]->Type))
+            {
+                HcNoMatch(*this, Location, Text, Count);
+                return MakeError(Location);
+            }
+            Expr = HcNewIntrinsic(*this, Entry->Id, Args[0]->Type, Location);
+            Expr->Args.push_back(Args[0]);
             return Expr;
 
         case HcSigMsad:
