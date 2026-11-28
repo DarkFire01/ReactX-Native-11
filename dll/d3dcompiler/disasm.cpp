@@ -7,6 +7,7 @@
 
 #include "precomp.hpp"
 #include "disasm.hpp"
+#include "disasmpdb.hpp"
 
 /* Flags D3DDisassemble accepts; instruction cycle counts only come with a trace */
 #define HC_DISASM_ALLOWED_FLAGS 0xF7u
@@ -88,8 +89,23 @@ HcDisassembleShader(
         const BYTE* Code;
         UINT CodeSize;
 
+        const BYTE* Debug;
+        UINT DebugSize;
+
         Job->IsContainer = TRUE;
         Job->DebugHash = Job->Container.GetHashRoutine() == HcHashDebugData;
+
+        /* A database that does not parse simply contributes nothing */
+        if (Job->Container.Lookup(HC_TAG_SPDB, &Debug, &DebugSize))
+        {
+            Job->HasPdbChunk = TRUE;
+            Job->Pdb = new (std::nothrow) HcShaderPdb();
+            if (Job->Pdb != nullptr && FAILED(Job->Pdb->Open(Debug, DebugSize)))
+            {
+                delete Job->Pdb;
+                Job->Pdb = nullptr;
+            }
+        }
         if (Function != nullptr)
         {
             Job->Summary = *Function;

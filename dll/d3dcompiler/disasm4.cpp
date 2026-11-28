@@ -7,6 +7,7 @@
 
 #include "precomp.hpp"
 #include "disasm.hpp"
+#include "disasmpdb.hpp"
 
 /* Register types whose immediate indices print in brackets */
 #define HC_BRACKETED_REGISTERS 0x663801CEu
@@ -54,7 +55,7 @@ static const struct
     { HC_GLOBAL_FLAG_ALL_RESOURCES_BOUND, "allResourcesBound" },
 };
 
-static const char*
+const char*
 HcRegisterName(
     _In_ const HcDisasmText* Out,
     _In_ UINT Type)
@@ -1130,6 +1131,280 @@ HcPrintCustomData(
     Out->Printf("undecipherable custom data");
 }
 
+HC_DISASM_JOB::~HC_DISASM_JOB(VOID)
+{
+    delete Pdb;
+}
+
+/* Prints #line markers as the source position of the code changes */
+static VOID
+HcPrintLocation(
+    _Inout_ HcDisasmText* Out,
+    _Inout_ HC_DISASM_JOB* Job,
+    _In_ const HC_SM4_INSTRUCTION* Instruction)
+{
+    HC_PDB_LINE Line;
+    BOOL FunctionBody;
+
+    if (Job->Pdb == nullptr)
+        return;
+
+    if (Job->Pdb->FindLine(Job->StartPosition, Job->FinishPosition - Job->StartPosition, &Line) != S_OK)
+    {
+        HcErrorComment(Out, "// <internal error> unable to find instruction in PDB\n");
+        return;
+    }
+
+    /* Function bodies of class methods always restate the file */
+    FunctionBody = Instruction->Opcode == D3D10_SB_OPCODE_LABEL && Instruction->Operand[0].Type == D3D11_SB_OPERAND_TYPE_FUNCTION_BODY;
+    if (!FunctionBody && Line.File == Job->LastFile)
+    {
+        if (Line.Line != Job->LastLine)
+        {
+            Out->Printf("\n");
+            Out->SetColor(HcColorKeyword);
+            Out->Printf("#line ");
+            Out->UnsetColor();
+            Out->SetColor(HcColorLiteral);
+            Out->Printf("%u\n", Line.Line);
+            Out->UnsetColor();
+            Job->BlockLine = Line.Line;
+            Job->LastLine = Line.Line;
+        }
+        return;
+    }
+
+    if (Line.File != MAXUINT)
+    {
+        Out->Printf("\n");
+        Out->SetColor(HcColorKeyword);
+        Out->Printf("#line ");
+        Out->UnsetColor();
+        Out->SetColor(HcColorLiteral);
+        Out->Printf("%u \"%s\"\n", Line.Line, Line.FileName);
+        Out->UnsetColor();
+        Job->BlockLine = Line.Line;
+    }
+    Job->LastFile = Line.File;
+    Job->LastLine = Line.Line;
+}
+
+static HRESULT
+HcPrintRegisterLocation(
+    _Inout_ HcDisasmText* Out,
+    _In_ UINT Type,
+    _In_ UINT Count,
+    _In_reads_(3) const UINT* Index)
+{
+    const char* Name;
+    UINT Register = Count != 0 ? Index[0] >> 4 : 0;
+    char Component = Count != 0 ? "xyzw"[(Index[0] >> 2) & 3] : 'x';
+
+    Out->SetColor(HcColorCode);
+    Name = HcRegisterName(Out, Type);
+    switch (Type)
+    {
+        case D3D10_SB_OPERAND_TYPE_TEMP:
+        case D3D10_SB_OPERAND_TYPE_INPUT:
+        case D3D10_SB_OPERAND_TYPE_OUTPUT:
+        case D3D11_SB_OPERAND_TYPE_INPUT_CONTROL_POINT:
+        case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT:
+        case D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT:
+            if (Count == 2)
+                Out->Printf("%s[%u][%u].%c", Name, Index[1], Register, Component);
+            else if (Count == 1)
+                Out->Printf("%s%u.%c", Name, Register, Component);
+            else
+                return E_FAIL;
+            break;
+
+        case D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP:
+        case D3D10_SB_OPERAND_TYPE_SAMPLER:
+        case D3D10_SB_OPERAND_TYPE_RESOURCE:
+        case D3D11_SB_OPERAND_TYPE_STREAM:
+        case D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW:
+            if (Count != 1)
+                return E_FAIL;
+            Out->Printf("%s%u", Name, Index[0]);
+            break;
+
+        case D3D11_SB_OPERAND_TYPE_THIS_POINTER:
+            if (Count != 1)
+                return E_FAIL;
+            Out->Printf("%s[%u].%c", Name, Register, Component);
+            break;
+
+        case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
+        case D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH:
+        case D3D10_SB_OPERAND_TYPE_RASTERIZER:
+        case D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK:
+        case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_FORK_INSTANCE_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
+        case D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK:
+        case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
+        case D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
+        case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL:
+        case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL:
+        case D3D11_SB_OPERAND_TYPE_CYCLE_COUNTER:
+        case HC_OPERAND_TYPE_OUTPUT_STENCIL_REF:
+        case HC_OPERAND_TYPE_INNER_COVERAGE:
+            Out->Printf("%s", Name);
+            if (Count == 1)
+                Out->Printf(".%c", Component);
+            break;
+
+        default:
+            Out->UnsetColor();
+            HcErrorComment(Out, "// <internal error> unexpected register type in PDB\n");
+            return E_FAIL;
+    }
+
+    Out->UnsetColor();
+    return S_OK;
+}
+
+/* Location of one live range, "r0.x <- name.member.x"; Last tracks the register for line breaks */
+static HRESULT
+HcPrintVariableLocation(
+    _Inout_ HcDisasmText* Out,
+    _Inout_ HC_DISASM_JOB* Job,
+    _In_ const HC_PDB_PIECE* Piece,
+    _Inout_opt_ UINT* Last)
+{
+    HRESULT hr;
+
+    if (Piece->IndexCount > 2)
+    {
+        HcErrorComment(Out, "// <internal error> could not get register index count from PDB\n");
+        return E_FAIL;
+    }
+
+    if (Last != nullptr &&
+        (Last[0] != Piece->RegisterType || (Piece->IndexCount != 0 && ((Last[1] ^ Piece->Index[0]) & ~0xFu) != 0) ||
+         (Piece->IndexCount > 1 && Last[2] != Piece->Index[1])))
+    {
+        Out->Printf("\n//   ");
+        Last[0] = Piece->RegisterType;
+        Last[1] = Piece->Index[0];
+        Last[2] = Piece->Index[1];
+        Last[3] = Piece->Index[2];
+    }
+
+    hr = HcPrintRegisterLocation(Out, Piece->RegisterType, Piece->IndexCount, Piece->Index);
+    if (FAILED(hr))
+        return hr;
+
+    if (Piece->Name == nullptr)
+    {
+        HcErrorComment(Out, "<internal error> unable to get variable name from PDB\n");
+        return E_FAIL;
+    }
+
+    Out->Printf(" <- ");
+    Out->Printf("%s", Piece->Name);
+    if (!Piece->Spilled)
+        return S_OK;
+
+    return Job->Pdb->PrintTypeOffset(Out, Piece->Type, Piece->OffsetInParent);
+}
+
+/* Lists the variables whose live range starts at the address, with Instruction or before the first one */
+static VOID
+HcPrintOutputs(
+    _Inout_ HcDisasmText* Out,
+    _Inout_ HC_DISASM_JOB* Job,
+    _In_opt_ const HC_SM4_INSTRUCTION* Instruction)
+{
+    std::vector<UINT> Frames;
+    UINT Last[4] = { MAXUINT, MAXUINT, MAXUINT, MAXUINT };
+    UINT Address = Instruction != nullptr ? Job->FinishPosition : Job->StartPosition;
+    BOOL First = TRUE;
+
+    if (Job->Pdb == nullptr)
+        return;
+
+    if (!Job->Pdb->GetFrames(Job->StartPosition, &Frames))
+    {
+        HcErrorComment(Out, "// <internal error> could not find inner most frame in PDB\n");
+        return;
+    }
+
+    /* Scopes contribute their variables the first time code inside them is listed */
+    for (UINT Frame : Frames)
+    {
+        if (std::find(Job->VisitedFrames.begin(), Job->VisitedFrames.end(), Frame) != Job->VisitedFrames.end())
+            continue;
+
+        Job->VisitedFrames.push_back(Frame);
+        for (const HC_PDB_PIECE& Piece : Job->Pdb->GetScope(Frame).Pieces)
+        {
+            std::vector<const HC_PDB_PIECE*>& Slot = Job->Contributions[Piece.Start];
+            BOOL Known = FALSE;
+
+            for (const HC_PDB_PIECE* Other : Slot)
+                Known |= Other->Id == Piece.Id;
+            if (!Known)
+                Slot.push_back(&Piece);
+        }
+    }
+
+    auto Entry = Job->Contributions.find(Address);
+    if (Entry == Job->Contributions.end())
+        return;
+
+    for (const HC_PDB_PIECE* Piece : Entry->second)
+    {
+        HRESULT hr;
+
+        if (First)
+        {
+            Out->SetColor(HcColorComment);
+            if (Instruction == nullptr)
+            {
+                Out->Printf("//\n");
+                Out->Printf("// Initial variable locations:");
+            }
+            else
+            {
+                Out->Printf("  // ");
+                switch (Instruction->Opcode)
+                {
+                    case D3D10_SB_OPCODE_CALL:
+                    case D3D11_SB_OPCODE_INTERFACE_CALL:
+                        Out->Printf("Post-call locations: ");
+                        break;
+                    case D3D10_SB_OPCODE_CASE:
+                    case D3D10_SB_OPCODE_ELSE:
+                        Out->Printf("Prior locations: ");
+                        break;
+                    default:
+                        break;
+                }
+            }
+            First = FALSE;
+        }
+        else
+        {
+            Out->Printf("; ");
+        }
+
+        hr = HcPrintVariableLocation(Out, Job, Piece, Instruction == nullptr ? Last : nullptr);
+        if (FAILED(hr))
+            break;
+    }
+
+    if (First)
+        return;
+    if (Instruction == nullptr)
+        Out->Printf("\n//");
+    Out->UnsetColor();
+}
+
 static HRESULT
 HcPrintInstruction(
     _Inout_ HcDisasmText* Out,
@@ -1156,8 +1431,13 @@ HcPrintInstruction(
     }
 
     Executable = HcSm4IsExecutable(Instruction, &Phase);
-    if (Executable && Out->Html)
-        Out->Printf("<!-- id=%d -->", Number);
+    if (Executable)
+    {
+        if (Job->HasPdbChunk && !Out->NoDebugInfo && !Phase)
+            HcPrintLocation(Out, Job, Instruction);
+        if (Out->Html)
+            Out->Printf("<!-- id=%d -->", Number);
+    }
 
     if (Out->Cycles)
         Out->Printf("           ");
@@ -1313,6 +1593,9 @@ HcPrintInstruction(
         }
     }
 
+    if (Job->HasPdbChunk && Executable && !Phase && !Out->NoDebugInfo)
+        HcPrintOutputs(Out, Job, Instruction);
+
     Out->Printf("\n");
     return S_OK;
 }
@@ -1351,6 +1634,7 @@ HcPrintCode(
     HC_SM4_INSTRUCTION Instruction;
     UINT Printed = 0;
     UINT Executed = 0;
+    BOOL InitialListed = FALSE;
     HRESULT hr;
 
     hr = Reader.Open(Job->Code, Job->CodeSize);
@@ -1375,9 +1659,13 @@ HcPrintCode(
     }
 
     Job->Indent = 0;
+    Job->LastFile = MAXUINT;
+    Job->LastLine = MAXUINT;
+    Job->BlockLine = MAXUINT;
     while (!Reader.AtEnd() && Printed < Job->InstructionLimit)
     {
         BOOL Counts;
+        BOOL Phase;
 
         Job->StartPosition = Reader.GetOffset();
         hr = Reader.Next(&Instruction);
@@ -1385,9 +1673,15 @@ HcPrintCode(
             return hr;
         Job->FinishPosition = Reader.GetOffset();
 
-        Counts = HcSm4IsExecutable(&Instruction, nullptr);
+        Counts = HcSm4IsExecutable(&Instruction, &Phase);
         if (Job->StartPosition >= Job->StartOffset)
         {
+            if (Job->HasPdbChunk && Counts && !InitialListed && !Phase && !Out->NoDebugInfo)
+            {
+                HcPrintOutputs(Out, Job, nullptr);
+                InitialListed = TRUE;
+            }
+
             hr = HcPrintInstruction(Out, Job, &Instruction, Executed);
             if (FAILED(hr))
                 return hr;

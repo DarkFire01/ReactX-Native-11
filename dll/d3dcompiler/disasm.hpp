@@ -10,6 +10,7 @@
 #include "sm4code.hpp"
 
 #include <stdarg.h>
+#include <map>
 
 enum HC_TEXT_COLOR
 {
@@ -45,6 +46,18 @@ public:
 private:
     std::string Text;
 };
+
+/* Newline, then Message in the comment color; Message is used as a format string */
+VOID
+HcErrorComment(
+    _Inout_ HcDisasmText* Out,
+    _In_z_ const char* Message);
+
+/* Disassembler spelling of a register type, or nullptr when unknown */
+const char*
+HcRegisterName(
+    _In_ const HcDisasmText* Out,
+    _In_ UINT Type);
 
 /* A type from the resource definition chunk */
 struct HC_RDEF_TYPE
@@ -163,9 +176,23 @@ HcSummarizeFunction(
     _In_ const BYTE* End,
     _Out_ HC_SHADER_SUMMARY* Summary);
 
+class HcShaderPdb;
+struct HC_PDB_PIECE;
+
 /* Per call state of a disassembly */
 struct HC_DISASM_JOB
 {
+    ~HC_DISASM_JOB(VOID);
+
+    /* Debug information from the SPDB chunk */
+    BOOL HasPdbChunk;
+    HcShaderPdb* Pdb;
+    std::vector<UINT> VisitedFrames;
+    std::map<UINT, std::vector<const HC_PDB_PIECE*>> Contributions;
+    UINT LastFile;
+    UINT LastLine;
+    UINT BlockLine;
+
     HcContainer Container;
     BOOL IsContainer;
     BOOL DebugHash;

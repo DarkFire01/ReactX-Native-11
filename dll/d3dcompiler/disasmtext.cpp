@@ -124,3 +124,14 @@ HcDisasmText::UnsetColor(VOID)
     if (Html)
         Printf("</font>");
 }
+
+VOID
+HcErrorComment(
+    _Inout_ HcDisasmText* Out,
+    _In_z_ const char* Message)
+{
+    Out->Printf("\n");
+    Out->SetColor(HcColorComment);
+    Out->Printf(Message);
+    Out->UnsetColor();
+}
