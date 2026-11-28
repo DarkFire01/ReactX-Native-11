@@ -124,6 +124,8 @@ private:
     BOOL Sm5 = FALSE;
     std::map<const HC_TYPE*, UINT> TopTypes;
     std::map<const HC_TYPE*, UINT> MemberTypes;
+    /* A struct writes its member list once and every type of it points there */
+    std::map<const HC_STRUCT*, UINT> MemberLists;
     std::map<std::string, UINT> Strings;
     std::map<HC_STRUCT*, UINT> InterfaceTypes;
 };
@@ -277,7 +279,12 @@ HcRdefWriter::EmitType(
     if (Sm5)
         NameOffset = TypeName(Leaf);
 
-    if (Leaf->Shape == HcShapeStruct)
+    if (Leaf->Shape == HcShapeStruct && MemberLists.count(Leaf->Struct) != 0)
+    {
+        MemberOffset = MemberLists[Leaf->Struct];
+        Members = (UINT)Leaf->Struct->Fields.size();
+    }
+    else if (Leaf->Shape == HcShapeStruct)
     {
         std::vector<std::pair<UINT, UINT>> Fields;
         UINT Position = 0;
@@ -304,6 +311,7 @@ HcRdefWriter::EmitType(
             Position += HcComponentCount(Leaf->Struct->Fields[Index].Type);
         }
         Members = (UINT)Fields.size();
+        MemberLists[Leaf->Struct] = MemberOffset;
     }
 
     switch (Leaf->Shape)
