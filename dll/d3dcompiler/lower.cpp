@@ -1746,9 +1746,15 @@ HcLowerer::WritePlace(
         if (Info->Type == D3D_SIT_UAV_RWSTRUCTURED)
         {
             HC_VALUES Index{ Where.Address[0] };
-            HC_VALUES Offset{ Ir.Constant(Where.ByteOffset) };
 
-            ResourceInst(HcIrStoreStructured, 0, Resource, HC_NONE, { Index, Offset, Data }, Results);
+            /* Stores write at most four dwords */
+            for (UINT Start = 0; Start < Data.size(); Start += 4)
+            {
+                HC_VALUES Offset{ Ir.Constant(Where.ByteOffset + Start * 4) };
+                HC_VALUES Part(Data.begin() + Start, Data.begin() + std::min<size_t>(Data.size(), Start + 4));
+
+                ResourceInst(HcIrStoreStructured, 0, Resource, HC_NONE, { Index, Offset, Part }, Results);
+            }
             return;
         }
 
@@ -4507,7 +4513,7 @@ HcLowerer::MakeElement(
         Element.SystemValue = D3D_NAME_UNDEFINED;
     }
     Element.Interpolation = Storage & HC_STORE_INTERPOLATION;
-    Element.Special = HcIsComputeSystemValue(Name);
+    Element.Special = Element.Special || HcIsComputeSystemValue(Name);
     Element.ComponentType = HcIsSignedBase(Base)                 ? D3D_REGISTER_COMPONENT_SINT32
                             : HcIsIntBase(Base) || Base == HcBaseBool ? D3D_REGISTER_COMPONENT_UINT32
                                                                  : D3D_REGISTER_COMPONENT_FLOAT32;
@@ -4561,8 +4567,12 @@ HcLowerer::BufferValue(
     auto Found = BufferValues.find(std::make_pair(Buffer, Offset));
     UINT Value;
 
-    if (Found != BufferValues.end() && Found->second < Ir.Values.size())
+    /* Unroll attempts that were rolled back may have dropped the cached value */
+    if (Found != BufferValues.end() && Found->second < Ir.Values.size() && Ir.Values[Found->second].Kind == HcValueBuffer &&
+        Ir.Values[Found->second].Element == Buffer && Ir.Values[Found->second].Offset == Offset)
+    {
         return Found->second;
+    }
 
     Value = Ir.NewValue(HcValueBuffer);
     Ir.Values[Value].Element = Buffer;

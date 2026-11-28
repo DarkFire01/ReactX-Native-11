@@ -514,6 +514,7 @@ HcWriteSignature(
     _In_ BOOL Output,
     _In_ BOOL PixelOutput,
     _In_ BOOL Streams,
+    _In_ BOOL Primitive,
     _Out_ HcChunkBuilder& Chunk)
 {
     UINT Stride = Streams ? 28 : 24;
@@ -522,13 +523,17 @@ HcWriteSignature(
 
     for (const HC_IR_ELEMENT& Element : Elements)
     {
-        if (!Element.Special)
+        /* A geometry shader lists the primitive ID it reads, without a register */
+        if (!Element.Special || (Primitive && Element.SystemValue == D3D_NAME_PRIMITIVE_ID))
             Sorted.push_back(&Element);
     }
 
     std::stable_sort(Sorted.begin(), Sorted.end(), [](const HC_IR_ELEMENT* Left, const HC_IR_ELEMENT* Right) {
-        if (Left->Register != Right->Register)
-            return Left->Register < Right->Register;
+        UINT LeftRegister = Left->Special ? 0xFFFFFFFFu : Left->Register;
+        UINT RightRegister = Right->Special ? 0xFFFFFFFFu : Right->Register;
+
+        if (LeftRegister != RightRegister)
+            return LeftRegister < RightRegister;
         return Left->FirstComponent < Right->FirstComponent;
     });
 
@@ -572,7 +577,7 @@ HcWriteSignature(
         Chunk.Put(Record + 4, Element->Index);
         Chunk.Put(Record + 8, PixelOutput ? D3D_NAME_UNDEFINED : Element->SystemValue);
         Chunk.Put(Record + 12, Element->ComponentType);
-        Chunk.Put(Record + 16, Element->Register);
+        Chunk.Put(Record + 16, Element->Special ? 0xFFFFFFFFu : Element->Register);
         Chunk.Put(Record + 20, Mask | (Used << 8));
     }
 
@@ -618,10 +623,10 @@ HcBuildContainer(
     }
 
     Rdef.Build();
-    HcWriteSignature(Ir.Inputs, FALSE, FALSE, FALSE, Inputs);
-    HcWriteSignature(Ir.Outputs, TRUE, Target.Stage == 'p', Target.Stage == 'g' && Target.Major >= 5, Outputs);
+    HcWriteSignature(Ir.Inputs, FALSE, FALSE, FALSE, Target.Stage == 'g', Inputs);
+    HcWriteSignature(Ir.Outputs, TRUE, Target.Stage == 'p', Target.Stage == 'g' && Target.Major >= 5, FALSE, Outputs);
     if (Target.Stage == 'h' || Target.Stage == 'd')
-        HcWriteSignature(Ir.Patch, Target.Stage == 'h', FALSE, FALSE, Patch);
+        HcWriteSignature(Ir.Patch, Target.Stage == 'h', FALSE, FALSE, FALSE, Patch);
 
     Stat.assign(Target.Major >= 5 ? 37 : 29, 0);
     for (UINT Index = 0; Index < Stat.size() && Index < HcStatFieldCount; Index++)

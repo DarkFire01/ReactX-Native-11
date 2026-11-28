@@ -827,9 +827,10 @@ HcCodegen::PackSignature(
             continue;
         }
 
+        /* Integers are never interpolated, so they share rows with nointerpolation floats */
         Key = Element.Interpolation;
         if (Element.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32)
-            Key |= 0x80000000u;
+            Key = HC_STORE_NOINTERPOLATION;
         if (Element.SystemValue != D3D_NAME_UNDEFINED)
             Key |= 0x40000000u | (Element.SystemValue << 20);
 
@@ -1402,6 +1403,11 @@ HcCodegen::Allocate(VOID)
 
         if (Live.empty())
             continue;
+        if (Live.size() > 4)
+        {
+            Diag.Error(nullptr, 4500, "internal error: a value group wider than a register");
+            return;
+        }
 
         for (UINT Register = 0;; Register++)
         {
@@ -1497,6 +1503,7 @@ HcCodegen::Where(
                 Location2.Index = Point.Register;
                 Location2.Component = Point.FirstComponent + Info.Offset;
                 Location2.Vertex = Info.Vertex;
+                Location2.Register = Info.Vertex + 1;
                 return Location2;
             }
 
@@ -1505,6 +1512,7 @@ HcCodegen::Where(
             Location2.Index = Element.Register;
             Location2.Component = Element.FirstComponent + Info.Offset;
             Location2.Vertex = Info.Vertex;
+            Location2.Register = Info.Vertex + 1;
             return Location2;
         }
         case HcValueBuffer:
@@ -2847,6 +2855,12 @@ HcCodegen::EmitDeclarations(VOID)
         Begin(D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT);
         Instruction.push_back(Ir.MaxVertices);
         End();
+        if (EntryPoint->Attributes.Instance != 0)
+        {
+            Begin(D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT);
+            Instruction.push_back(EntryPoint->Attributes.Instance);
+            End();
+        }
         return;
     }
 
@@ -3168,6 +3182,7 @@ HcCodegen::Run(VOID)
         Out.Stat[HcStatInputPrimitive] = Ir.InputPrimitive;
         Out.Stat[HcStatOutputTopology] = Ir.OutputTopology;
         Out.Stat[HcStatMaxVertices] = Ir.MaxVertices;
+        Out.Stat[HcStatGsInstances] = EntryPoint->Attributes.Instance;
     }
     else if (Target.Stage == 'h')
     {
