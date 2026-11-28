@@ -177,6 +177,10 @@ public:
     VOID SetLocalDeclarationSeen(VOID) { LocalDeclarationSeen = TRUE; }
     HcDiagnostics& GetDiagnostics(VOID) { return Diag; }
 
+    /* Every source in the order it was opened, #line names included; Index is the file number */
+    const std::vector<std::unique_ptr<HC_PP_SOURCE>>& GetSources(VOID) const { return Sources; }
+    const std::map<std::string, HC_PP_MACRO>& GetMacros(VOID) const { return Macros; }
+
     /* Helpers the lexer and directives share */
     const std::string* Intern(_In_reads_(Length) const CHAR* Text, _In_ UINT Length);
     const std::string* Keep(_In_ std::string Text);
@@ -240,7 +244,7 @@ private:
     BOOL LegacyResourceArrays = FALSE;
     BOOL LocalDeclarationSeen = FALSE;
 
-    /* Pragma tokens waiting for Next to hand out */
+    /* Tokens Next has not handed out yet; pragmas land here while their directive runs */
     std::vector<HC_TOKEN> PragmaQueue;
     std::map<const std::string*, const std::string*> DiagFiles;
 };
