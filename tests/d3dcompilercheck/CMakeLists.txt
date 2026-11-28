@@ -1,0 +1,2 @@
+nt_add_console_exe(d3dcompilercheck main.cpp)
+target_link_libraries(d3dcompilercheck PRIVATE dxguid)
