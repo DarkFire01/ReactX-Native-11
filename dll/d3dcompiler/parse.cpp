@@ -5,7 +5,7 @@
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
  */
 
-#include "parse.hpp"
+#include "effect.hpp"
 
 HcParser::HcParser(
     _Inout_ HcPreprocessor& Preprocessor,
@@ -1061,60 +1061,10 @@ HcParser::ParseSemanticsAndRegisters(
 }
 
 VOID
-HcParser::ParseAnnotations(VOID)
+HcParser::ParseAnnotations(
+    _In_opt_ const VOID* Owner)
 {
-    UINT Depth = 0;
-
-    if (!IsPunct("<"))
-        return;
-
-    do
-    {
-        if (Peek().Kind == HcTokenEnd)
-        {
-            SyntaxError();
-            return;
-        }
-        if (IsPunct("<"))
-            Depth++;
-        else if (IsPunct(">"))
-            Depth--;
-        Advance();
-    } while (Depth > 0 && !Fatal);
-}
-
-VOID
-HcParser::SkipStateBlock(VOID)
-{
-    UINT Depth = 0;
-
-    if (!IsPunct("{"))
-        return;
-
-    do
-    {
-        if (Peek().Kind == HcTokenEnd)
-        {
-            SyntaxError();
-            return;
-        }
-        if (IsPunct("{"))
-            Depth++;
-        else if (IsPunct("}"))
-            Depth--;
-        Advance();
-    } while (Depth > 0 && !Fatal);
-}
-
-VOID
-HcParser::SkipTechnique(VOID)
-{
-    Advance();
-    if (Peek().Kind == HcTokenIdentifier)
-        Advance();
-    ParseAnnotations();
-    SkipStateBlock();
-    AcceptPunct(";");
+    HcFxParseAnnotations(*this, Owner, nullptr);
 }
 
 VOID
@@ -1226,6 +1176,7 @@ HcParser::ParseBuffer(
     Buffer->Name = Peek().Text;
     Advance();
     ParseSemanticsAndRegisters(&Ignored, &Buffer->Binding);
+    ParseAnnotations(Buffer);
     if (!ExpectPunct("{"))
         return;
 
@@ -1316,25 +1267,25 @@ HcParser::ParseDeclarators(
             return;
 
         ParseSemanticsAndRegisters(&Variable->Semantic, &Variable->Binding);
-        ParseAnnotations();
+        ParseAnnotations(Variable);
 
         if (AcceptPunct("="))
         {
             if (IsWord("sampler_state") || IsWord("SamplerState") || IsWord("SamplerComparisonState"))
             {
                 Advance();
-                SkipStateBlock();
+                HcFxParseStateBlocks(*this, Variable);
             }
-            else
+            else if (!HcFxParseStrings(*this, Variable))
             {
                 Variable->Init = ParseInitializer();
                 if (Variable->Init == nullptr)
                     return;
             }
         }
-        else if (IsPunct("{") && Variable->Type->Shape == HcShapeObject)
+        else if (IsPunct("{") && HcFxElementType(Variable->Type)->Shape == HcShapeObject)
         {
-            SkipStateBlock();
+            HcFxParseStateBlocks(*this, Variable);
         }
 
         /* Unsized arrays take the initializer length */
@@ -1772,11 +1723,8 @@ HcParser::ParseTopLevel(VOID)
             continue;
         }
 
-        if (IsWord("technique") || IsWord("technique10") || IsWord("technique11") || IsWord("fxgroup"))
-        {
-            SkipTechnique();
+        if (HcFxParseTopLevel(*this))
             continue;
-        }
 
         if (!ParseDeclSpec(Spec, TRUE))
             break;

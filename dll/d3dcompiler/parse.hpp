@@ -88,9 +88,7 @@ public:
     BOOL ParseParameter(_Out_ HC_VARIABLE*& Parameter);
     const HC_TYPE* ParseArraySuffix(_In_ const HC_TYPE* Type);
     VOID ParseSemanticsAndRegisters(_Inout_ HC_SEMANTIC* Semantic, _Inout_opt_ HC_BINDING* Binding);
-    VOID ParseAnnotations(VOID);
-    VOID SkipStateBlock(VOID);
-    VOID SkipTechnique(VOID);
+    VOID ParseAnnotations(_In_opt_ const VOID* Owner = nullptr);
     VOID ParseAttributes(_Inout_ std::vector<HC_ATTRIBUTE>& Attributes);
     HC_EXPR* ParseInitializer(VOID);
     VOID FinishGlobal(_Inout_ HC_VARIABLE* Variable, _In_opt_ HC_BUFFER* Buffer);

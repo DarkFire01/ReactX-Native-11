@@ -194,6 +194,7 @@ union HC_SCALAR
 };
 
 struct HC_EXPR;
+struct HC_FX_SOURCE;
 struct HC_STMT;
 struct HC_FUNCTION;
 struct HC_BUFFER;
@@ -461,6 +462,8 @@ public:
     std::vector<HC_VARIABLE*> InterfaceVariables;
     UINT InterfaceSlots = 0;
     HC_FRONT_OPTIONS Options;
+    /* Techniques, state blocks and annotations, see effect.hpp */
+    std::shared_ptr<HC_FX_SOURCE> Effect;
 
 private:
     const HC_TYPE* Intern(_In_ const HC_TYPE& Type);
