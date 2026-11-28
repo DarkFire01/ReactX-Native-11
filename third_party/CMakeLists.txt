@@ -103,3 +103,55 @@ target_include_directories(d3d11on12main
     PRIVATE ${_on12}/src)
 target_link_libraries(d3d11on12main PUBLIC d3d11on12core)
 rx_vendored_settings(d3d11on12main)
+
+# vkd3d-shader, the HLSL compiler and DXBC tools under dll/d3dcompiler; see vkd3d/README.ReactX
+set(_vkd3d "${CMAKE_CURRENT_SOURCE_DIR}/vkd3d")
+add_library(vkd3dshader STATIC
+    ${_vkd3d}/libs/vkd3d-common/debug.c
+    ${_vkd3d}/libs/vkd3d-common/error.c
+    ${_vkd3d}/libs/vkd3d-common/memory.c
+    ${_vkd3d}/libs/vkd3d-common/utf8.c
+    ${_vkd3d}/libs/vkd3d-shader/checksum.c
+    ${_vkd3d}/libs/vkd3d-shader/d3d_asm.c
+    ${_vkd3d}/libs/vkd3d-shader/d3dbc.c
+    ${_vkd3d}/libs/vkd3d-shader/dxbc.c
+    ${_vkd3d}/libs/vkd3d-shader/dxil.c
+    ${_vkd3d}/libs/vkd3d-shader/fx.c
+    ${_vkd3d}/libs/vkd3d-shader/hlsl.c
+    ${_vkd3d}/libs/vkd3d-shader/hlsl.tab.c
+    ${_vkd3d}/libs/vkd3d-shader/hlsl.yy.c
+    ${_vkd3d}/libs/vkd3d-shader/hlsl_codegen.c
+    ${_vkd3d}/libs/vkd3d-shader/hlsl_constant_ops.c
+    ${_vkd3d}/libs/vkd3d-shader/ir.c
+    ${_vkd3d}/libs/vkd3d-shader/preproc.tab.c
+    ${_vkd3d}/libs/vkd3d-shader/preproc.yy.c
+    ${_vkd3d}/libs/vkd3d-shader/tpf.c
+    ${_vkd3d}/libs/vkd3d-shader/vkd3d_shader_main.c
+    ${_vkd3d}/reactx/backends.c)
+target_include_directories(vkd3dshader
+    PUBLIC ${_vkd3d}/include
+    PRIVATE ${_vkd3d}/reactx
+    PRIVATE ${_vkd3d}/include/private
+    PRIVATE ${_vkd3d}/libs/vkd3d-shader)
+target_compile_definitions(vkd3dshader PRIVATE
+    LIBVKD3D_SHADER_SOURCE
+    VKD3D_DEBUG_ENV=VKD3D_SHADER_DEBUG
+    _USE_MATH_DEFINES
+    _CRT_SECURE_NO_WARNINGS)
+target_compile_options(vkd3dshader PRIVATE
+    /std:c17
+    /utf-8
+    /Gy
+    /Zi
+    /W3
+    /wd4018
+    /wd4047
+    /wd4098
+    /wd4146
+    /wd4244
+    /wd4267
+    /wd4309
+    /wd4715
+    /wd4996)
+set_target_properties(vkd3dshader PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

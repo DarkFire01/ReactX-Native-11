@@ -1,0 +1,27 @@
+vkd3d-shader for ReactX
+=======================
+
+Upstream:  https://gitlab.winehq.org/wine/vkd3d
+Release:   vkd3d-2.1 (tag vkd3d-2.1, commit fb7f9ff3c1f8d972ee6f1b8c6a92caf6c8ba1e10, 2026-08-24)
+Source:    https://dl.winehq.org/vkd3d/source/vkd3d-2.1.tar.xz
+License:   LGPL 2.1 or later, see COPYING and LICENSE
+
+Only libvkd3d-shader and the parts of libvkd3d-common it uses are kept. The upstream
+files are unchanged, except:
+
+- libs/vkd3d-shader/spirv.c, glsl.c, msl.c, make_spirv and include/private/spirv_grammar.h
+  are left out. reactx/backends.c stands in for their entry points.
+- hlsl.tab.[ch], hlsl.yy.c, preproc.tab.[ch] and preproc.yy.c are generated from the .y and
+  .l files with GNU Bison 3.5.4 and flex 2.6.4 (from RosBE), so the build needs neither:
+      bison -d -o hlsl.tab.c hlsl.y
+      bison -d -o preproc.tab.c preproc.y
+      flex -o hlsl.yy.c hlsl.l
+      flex -o preproc.yy.c preproc.l
+  Regenerate them after changing a .y or .l file.
+
+reactx/ holds what the MSVC build needs in place of the autotools output: config.h,
+vkd3d_version.h and an empty unistd.h.
+
+Fixes made to the upstream sources are listed below.
+
+(none)
