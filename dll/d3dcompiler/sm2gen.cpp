@@ -724,20 +724,67 @@ HcLegacyTranslator::EmitLegal(
                 Reg.Swizzle[Lane] = (UCHAR)Lane;
         }
 
-        /* Absolute values come from the abs instruction */
+        /* Absolute values come from the abs instruction, max(x, -x) on vs_1_1, for the components read */
         if (Reg.Absolute)
         {
             HC_L9_REG Into;
-            HC_L9_REG Plain = Reg;
+            HC_L9_REG Plain[2] = { Reg, Reg };
+            UINT Lanes = 0;
 
+            for (UINT Lane = 0; Lane < 4; Lane++)
+            {
+                if (ReadMasks[Index] & (1u << Lane))
+                    Lanes |= 1u << Reg.Swizzle[Lane];
+                Plain[0].Swizzle[Lane] = (UCHAR)Lane;
+            }
             Into.Index = Scratch();
-            Plain.Negate = FALSE;
-            Plain.Absolute = FALSE;
-            Emit(D3DSIO_ABS, Into, 0xF, FALSE, &Plain, 1);
+            Plain[0].Negate = FALSE;
+            Plain[0].Absolute = FALSE;
+            Plain[1] = Plain[0];
+            Plain[1].Negate = TRUE;
+            if (Native && Target.LegacyMajor == 1)
+                Emit(D3DSIO_MAX, Into, Lanes != 0 ? Lanes : 0xF, FALSE, Plain, 2);
+            else
+                Emit(D3DSIO_ABS, Into, Lanes != 0 ? Lanes : 0xF, FALSE, Plain, 1);
             Reg.File = HC_L9_TEMP;
             Reg.Index = Into.Index;
             Reg.Absolute = FALSE;
+            Reg.Relative = FALSE;
         }
+    }
+
+    /* vs_1_1 frc writes .y or .xy only: two lanes at a time through a temp */
+    if (Native && Target.LegacyMajor == 1 && Opcode == D3DSIO_FRC && Mask != 0x2 && Mask != 0x3)
+    {
+        HC_L9_REG Into;
+        UINT Lanes[4];
+        UINT Total = 0;
+
+        for (UINT Lane = 0; Lane < 4; Lane++)
+        {
+            if (Mask & (1u << Lane))
+                Lanes[Total++] = Lane;
+        }
+        Into.Index = Scratch();
+        for (UINT Pair = 0; Pair < Total; Pair += 2)
+        {
+            HC_L9_REG Source = Sources[0];
+            HC_L9_REG Value = Into;
+            UINT Two = 0x3;
+
+            Source.Swizzle[0] = Sources[0].Swizzle[Lanes[Pair]];
+            Source.Swizzle[1] = Sources[0].Swizzle[Lanes[Pair + 1 < Total ? Pair + 1 : Pair]];
+            Emit(D3DSIO_FRC, Into, Two, FALSE, &Source, 1);
+            for (UINT Half = 0; Half < 2 && Pair + Half < Total; Half++)
+            {
+                UINT Write = 1u << Lanes[Pair + Half];
+
+                for (UINT Copy = 0; Copy < 4; Copy++)
+                    Value.Swizzle[Copy] = (UCHAR)Half;
+                Emit(D3DSIO_MOV, Dst, Write, FALSE, &Value, 1);
+            }
+        }
+        return;
     }
 
     if (Pixel)
@@ -1166,8 +1213,9 @@ HcLegacyTranslator::Extra(
         Work.Index = Scratch();
         Pair.Index = Scratch();
 
-        /* Several lanes at once take the cosine series on x reduced to [-pi, pi]; sin(x) is cos(x - pi / 2) */
-        if ((SinMask & (SinMask - 1)) != 0 || (CosMask & (CosMask - 1)) != 0)
+        /* Several lanes at once, and vs_1_1 without sincos, take the cosine series on x reduced to [-pi, pi];
+           sin(x) is cos(x - pi / 2) */
+        if ((SinMask & (SinMask - 1)) != 0 || (CosMask & (CosMask - 1)) != 0 || (Native && Target.LegacyMajor == 1))
         {
             static const UINT Series[4] = { 0xB4878163u, 0x37CFB5A1u, 0xBAB609BAu, 0x3D2AAAA4u };
 
@@ -3463,7 +3511,24 @@ HcLegacyTranslator::Run(
     Code2.insert(Code2.end(), Body.begin(), Body.end());
     Code2.push_back(D3DSIO_END);
 
-    /* Shader model 2 and 3 targets return the bare token stream */
+    /* Shader model 1 instruction tokens leave the length field zero */
+    if (Native && Target.LegacyMajor == 1)
+    {
+        for (size_t At = 1; At < Code2.size() && Code2[At] != D3DSIO_END;)
+        {
+            UINT Token = Code2[At];
+
+            if ((Token & D3DSI_OPCODE_MASK) == D3DSIO_COMMENT)
+            {
+                At += 1 + ((Token & D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT);
+                continue;
+            }
+            Code2[At] = Token & ~D3DSI_INSTLENGTH_MASK;
+            At += 1 + ((Token & D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT);
+        }
+    }
+
+    /* Shader model 1 to 3 targets return the bare token stream */
     if (Native)
     {
         Chunk.resize(Code2.size() * sizeof(UINT));

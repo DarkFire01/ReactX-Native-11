@@ -390,7 +390,7 @@ D3DCompile2(
             HcDiagnostics Diag;
 
             Diag.Error(nullptr, 3539, "ps_1_x is no longer supported; use /Gec in fxc to automatically upgrade to ps_2_0");
-            Diag.Error(nullptr, 3539, "Alternately, fxc's /LD option allows use of the old compiler DLL");
+            Diag.Error(nullptr, 3539, "Alternately, fxc's /LD option allows use of the old compiler DLL\n");
             if (ppErrorMsgs != nullptr)
                 Diag.ToBlob(ppErrorMsgs);
             return E_NOTIMPL;

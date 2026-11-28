@@ -138,6 +138,7 @@ private:
     HC_VALUES Method(_In_ HC_EXPR* Expr);
     HC_VALUES TextureIntrinsic(_In_ HC_EXPR* Expr);
     BOOL StaticFlowOnly(VOID) const;
+    BOOL NoLoops(VOID) const { return StaticFlowOnly() && (Model.Stage == 'p' || Model.LegacyMajor == 1); }
     VOID CannotMap(_In_ const HC_LOCATION& Location);
     HC_VALUES Select(_In_ const HC_VALUES& Condition, _In_ const HC_VALUES& Left, _In_ const HC_VALUES& Right);
     BOOL UniformAccess(_In_ HC_EXPR* Expr, _Out_ HC_VALUES& Values);
@@ -6186,11 +6187,11 @@ HcLowerer::Loop(
     if (Stmt->Kind == HcStmtFor && Stmt->Init != nullptr)
         Statement(Stmt->Init);
 
-    if ((!(Stmt->Attributes & HC_ATTR_LOOP) || (StaticFlowOnly() && Model.Stage == 'p')) && TryUnroll(Stmt))
+    if ((!(Stmt->Attributes & HC_ATTR_LOOP) || NoLoops()) && TryUnroll(Stmt))
         return;
 
-    /* Pixel shaders before 3_0 have no loops at all */
-    if (StaticFlowOnly() && Model.Stage == 'p')
+    /* Pixel shaders before 3_0 and vs_1_1 have no loops at all */
+    if (NoLoops())
     {
         Diag.Error(&Stmt->HeaderLocation, 3511,
                    "unable to unroll loop, loop does not appear to terminate in a timely manner (%u iterations) or unrolled "
