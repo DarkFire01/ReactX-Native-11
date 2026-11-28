@@ -11,9 +11,11 @@ nt_add_usermode_dll(d3dcompiler_47
         disasm.cpp
         disasm4.cpp
         disasm9.cpp
+        disasmfx.cpp
         disasminfo.cpp
         disasmpdb.cpp
         disasmtext.cpp
+        disasmtrace.cpp
         dxbcgen.cpp
         include.cpp
         intrin.cpp

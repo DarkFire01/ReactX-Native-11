@@ -50,32 +50,6 @@ D3DReflectLibrary(
 extern "C"
 HRESULT
 WINAPI
-D3DDisassemble10Effect(
-    _In_ ID3D10Effect* pEffect,
-    _In_ UINT Flags,
-    _Out_ ID3DBlob** ppDisassembly)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
-D3DDisassemble11Trace(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_ void* pTrace,
-    _In_ UINT StartStep,
-    _In_ UINT NumSteps,
-    _In_ UINT Flags,
-    _Out_ ID3DBlob** ppDisassembly)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DCreateLinker(
     _Out_ ID3D11Linker** ppLinker)
 {
