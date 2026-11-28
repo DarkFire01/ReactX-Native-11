@@ -14,7 +14,8 @@
  *
  * A hull or domain shader entry needs pair=<entry>:<target> naming the other tessellation stage in the
  * same source; that stage is always built by the reference DLL. Pixel shaders with interfaces render once
- * for each class an interface slot can take.
+ * for each class an interface slot can take. Shader model 5.1 pixel and compute shaders run on a
+ * Direct3D 12 WARP device instead (render12.inl).
  */
 
 #include <windows.h>
@@ -22,6 +23,8 @@
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
 #include <d3d12shader.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -3534,6 +3537,103 @@ HkCompareOutput(
     return FALSE;
 }
 
+/* Compares the outputs of the two runs into render keys; returns FALSE when the render counts as skipped */
+static BOOL
+HkJudgeRuns(
+    _In_ HK_RUN* RefRun,
+    _In_ HK_RUN* TestRun,
+    _Inout_ std::vector<HK_NOTE>& Notes,
+    _Out_ BOOL* Match)
+{
+    BOOL AllMatch = TRUE;
+
+    *Match = FALSE;
+    if (FAILED(RefRun->CreateResult))
+    {
+        HkAddNote(Notes, "render", "skipped the device rejects the reference shader, " + HkHr(RefRun->CreateResult), FALSE);
+        return FALSE;
+    }
+    if (!RefRun->Failure.empty())
+    {
+        HkAddNote(Notes, "render", "skipped " + RefRun->Failure, FALSE);
+        return FALSE;
+    }
+    if (FAILED(TestRun->CreateResult))
+    {
+        HkAddNote(Notes, "render", "the device rejects the test shader, " + HkHr(TestRun->CreateResult), TRUE);
+        return TRUE;
+    }
+    if (!TestRun->Failure.empty())
+    {
+        HkAddNote(Notes, "render", "test run failed, " + TestRun->Failure, TRUE);
+        return TRUE;
+    }
+    if (RefRun->Outputs.size() != TestRun->Outputs.size())
+    {
+        HkAddNote(Notes, "render", HkFormat("output count differs, ref %Iu test %Iu", RefRun->Outputs.size(),
+                                            TestRun->Outputs.size()), TRUE);
+        return TRUE;
+    }
+    if (RefRun->Outputs.empty())
+    {
+        HkAddNote(Notes, "render", "skipped no outputs to compare", FALSE);
+        return FALSE;
+    }
+
+    for (SIZE_T Index = 0; Index < RefRun->Outputs.size(); Index++)
+    {
+        std::string Text;
+        BOOL Same = HkCompareOutput(&RefRun->Outputs[Index], &TestRun->Outputs[Index], &Text);
+
+        HkAddNote(Notes, "render." + RefRun->Outputs[Index].Name, Text, !Same);
+        AllMatch = AllMatch && Same;
+    }
+
+    HkAddNote(Notes, "render", AllMatch ? "match" : "mismatch", !AllMatch);
+    *Match = AllMatch;
+    return TRUE;
+}
+
+#include "render12.inl"
+
+/* Shader model 5.1 pixel and compute shaders on the Direct3D 12 WARP device */
+static BOOL
+HkRender12(
+    _In_ HK_STAGE Stage,
+    _In_ ID3DBlob* RefCode,
+    _In_ ID3DBlob* TestCode,
+    _In_ ID3D11ShaderReflection* RefReflection,
+    _In_ ID3D11ShaderReflection* TestReflection,
+    _In_opt_ ID3DBlob* Feeder,
+    _Inout_ std::vector<HK_NOTE>& Notes,
+    _Out_ BOOL* Match)
+{
+    HK_RUN RefRun = {};
+    HK_RUN TestRun = {};
+    std::string Reason;
+
+    *Match = FALSE;
+    if (Stage != HkStagePixel && Stage != HkStageCompute)
+    {
+        HkAddNote(Notes, "render", "skipped only pixel and compute shader model 5.1 run on Direct3D 12", FALSE);
+        return FALSE;
+    }
+    if (!Hk12Start(&Reason))
+    {
+        HkAddNote(Notes, "render", "skipped " + Reason, FALSE);
+        return FALSE;
+    }
+
+    Hk12Run(Stage, RefCode, RefReflection, Feeder, &RefRun);
+    Hk12Run(Stage, TestCode, TestReflection, Feeder, &TestRun);
+    if (FAILED(Hk12Device->GetDeviceRemovedReason()))
+    {
+        HkAddNote(Notes, "render", "Direct3D 12 device removed " + HkHr(Hk12Device->GetDeviceRemovedReason()), TRUE);
+        return TRUE;
+    }
+    return HkJudgeRuns(&RefRun, &TestRun, Notes, Match);
+}
+
 /* Runs a shader pair the same way and records the render keys; returns FALSE when the render was skipped */
 static BOOL
 HkRender(
@@ -3553,7 +3653,6 @@ HkRender(
     HK_RUN TestRun = {};
     HK_STAGE Stage;
     std::string Reason;
-    BOOL AllMatch = TRUE;
 
     *Match = FALSE;
     if (Case->Target.compare(0, 3, "ps_") == 0)
@@ -3637,6 +3736,9 @@ HkRender(
         }
     }
 
+    if (Case->Target.size() > 4 && Case->Target.compare(Case->Target.size() - 4, 4, "_5_1") == 0)
+        return HkRender12(Stage, RefCode, TestCode, RefReflection.Get(), TestReflection.Get(), Feeder.Get(), Notes, Match);
+
     /* Shaders with interfaces render once per class choice and compare every render */
     UINT Choices = 1;
     HK_LINKAGE Classes;
@@ -3698,50 +3800,7 @@ HkRender(
         return TRUE;
     }
 
-    if (FAILED(RefRun.CreateResult))
-    {
-        HkAddNote(Notes, "render", "skipped the device rejects the reference shader, " + HkHr(RefRun.CreateResult), FALSE);
-        return FALSE;
-    }
-    if (!RefRun.Failure.empty())
-    {
-        HkAddNote(Notes, "render", "skipped " + RefRun.Failure, FALSE);
-        return FALSE;
-    }
-    if (FAILED(TestRun.CreateResult))
-    {
-        HkAddNote(Notes, "render", "the device rejects the test shader, " + HkHr(TestRun.CreateResult), TRUE);
-        return TRUE;
-    }
-    if (!TestRun.Failure.empty())
-    {
-        HkAddNote(Notes, "render", "test run failed, " + TestRun.Failure, TRUE);
-        return TRUE;
-    }
-    if (RefRun.Outputs.size() != TestRun.Outputs.size())
-    {
-        HkAddNote(Notes, "render", HkFormat("output count differs, ref %Iu test %Iu", RefRun.Outputs.size(),
-                                            TestRun.Outputs.size()), TRUE);
-        return TRUE;
-    }
-    if (RefRun.Outputs.empty())
-    {
-        HkAddNote(Notes, "render", "skipped no outputs to compare", FALSE);
-        return FALSE;
-    }
-
-    for (SIZE_T Index = 0; Index < RefRun.Outputs.size(); Index++)
-    {
-        std::string Text;
-        BOOL Same = HkCompareOutput(&RefRun.Outputs[Index], &TestRun.Outputs[Index], &Text);
-
-        HkAddNote(Notes, "render." + RefRun.Outputs[Index].Name, Text, !Same);
-        AllMatch = AllMatch && Same;
-    }
-
-    HkAddNote(Notes, "render", AllMatch ? "match" : "mismatch", !AllMatch);
-    *Match = AllMatch;
-    return TRUE;
+    return HkJudgeRuns(&RefRun, &TestRun, Notes, Match);
 }
 
 static std::vector<std::string>
