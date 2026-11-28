@@ -230,6 +230,9 @@ private:
     std::map<std::pair<UINT, UINT>, UINT> BufferValues;
     std::map<std::pair<UINT, UINT>, UINT> RelativePoints;
     std::map<std::pair<UINT, UINT>, UINT> ElementResources;
+    /* Expressions and loops already reported, so unroll attempts that are rolled back do not report twice */
+    std::set<const HC_EXPR*> Reported;
+    std::set<const HC_STMT*> Warned;
     std::map<HC_VARIABLE*, UINT> IndexableIds;
     std::map<const void*, UINT> IcbRows;
     HC_LOCATION CallLocation;
@@ -1866,6 +1869,25 @@ HcLowerer::ResourceOf(
     return (UINT)Ir.Resources.size() - 1;
 }
 
+std::string
+HcArrayElementName(
+    _In_ const HC_IR_RESOURCE& Resource,
+    _In_ UINT Item)
+{
+    std::vector<UINT> Sizes;
+    std::string Name;
+    UINT Rest = Item;
+
+    for (const HC_TYPE* Type = Resource.Variable->Type; Type->Shape == HcShapeArray; Type = Type->Element)
+        Sizes.push_back(Type->Count);
+    for (size_t Level = Sizes.size(); Level-- > 0;)
+    {
+        Name = HcFormat("[%u]", Rest % Sizes[Level]) + Name;
+        Rest /= Sizes[Level];
+    }
+    return Resource.Name + Name;
+}
+
 UINT
 HcLowerer::ResourceIndex(
     _In_ HC_EXPR* Object,
@@ -1901,8 +1923,9 @@ HcLowerer::ResourceIndex(
         Copy = Ir.Resources[Whole];
         Copy.Count = 1;
         Copy.ArrayElement = Item;
-        Copy.Name = Copy.Name + HcFormat("[%u]", Item);
+        Copy.Parent = Whole;
         Copy.Used = FALSE;
+        Copy.Name = HcArrayElementName(Ir.Resources[Whole], Item);
         Ir.Resources.push_back(Copy);
         ElementResources[std::make_pair(Whole, Item)] = (UINT)Ir.Resources.size() - 1;
         return (UINT)Ir.Resources.size() - 1;
@@ -1911,6 +1934,32 @@ HcLowerer::ResourceIndex(
 }
 
 /* Expressions */
+
+/* An index the front end can fold by itself, without unrolling or inlining */
+static BOOL
+HcIsLiteral(
+    _In_ const HC_EXPR* Expr)
+{
+    switch (Expr->Kind)
+    {
+        case HcExprConstant:
+            return TRUE;
+        case HcExprVariable:
+            return Expr->Variable->HasConstant && (Expr->Variable->Storage & HC_STORE_CONST);
+        case HcExprUnary:
+        case HcExprBinary:
+        case HcExprCast:
+        case HcExprConditional:
+            for (const HC_EXPR* Arg : Expr->Args)
+            {
+                if (!HcIsLiteral(Arg))
+                    return FALSE;
+            }
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
 
 static const void*
 HcRootOf(
@@ -2645,17 +2694,59 @@ HcLowerer::ExprNode(
                     return Values;
             }
 
-            /* Arrays of resources */
+            /* Arrays of resources, indexed over every dimension at once */
             if (Node->Kind == HcExprIndex && Node->Args[0]->Type->Shape == HcShapeArray &&
                 HcComponentCount(Node->Type) == 1 && Node->Type->Shape == HcShapeObject)
             {
-                HC_VALUES Handle = Expr(Node->Args[0]);
-                HC_VALUES Index = Expr(Node->Args[1]);
+                std::vector<HC_EXPR*> Steps;
+                HC_EXPR* Walk = Node;
+                UINT Flat = 0;
+                BOOL Constant = TRUE;
+
+                while (Walk->Kind == HcExprIndex && Walk->Args[0]->Type->Shape == HcShapeArray)
+                {
+                    Steps.push_back(Walk);
+                    Walk = Walk->Args[0];
+                }
+
+                BOOL Literal = TRUE;
+                HC_VALUES Handle = Expr(Walk);
+                for (size_t Step = Steps.size(); Step-- > 0;)
+                {
+                    HC_VALUES Index = Expr(Steps[Step]->Args[1]);
+
+                    Literal = Literal && HcIsLiteral(Steps[Step]->Args[1]);
+                    if (!Ir.IsConst(Index[0]))
+                        Constant = FALSE;
+                    else
+                        Flat = Flat * Steps[Step]->Args[0]->Type->Count + Ir.ConstBits(Index[0]);
+                }
+
+                /* Before shader model 5.1 every element is a binding of its own, so loops indexing one unroll */
+                if (!(Model.Major == 5 && Model.Minor >= 1))
+                {
+                    HC_LOOP* Inner = Loops.empty() ? nullptr : Loops.back();
+                    HC_STMT* Owner = Inner != nullptr ? Inner->Statement : nullptr;
+                    BOOL Forced = Owner != nullptr && Owner->Kind != HcStmtSwitch && !(Owner->Attributes & HC_ATTR_UNROLL) &&
+                                  (Inner->Unrolling || (Owner->Attributes & HC_ATTR_LOOP));
+
+                    if (!Literal && Forced && Warned.insert(Owner).second)
+                    {
+                        Diag.Warning(&Node->Location, 3550, "sampler array index must be a literal expression, forcing loop to unroll");
+                        if (!Inner->Unrolling)
+                            Diag.Error(&Owner->HeaderLocation, 3531, "can't unroll loops marked with loop attribute");
+                    }
+                    else if (!Constant && !Forced && Reported.insert(Node).second)
+                    {
+                        Diag.Error(&Node->Location, 3512, "sampler array index must be a literal expression");
+                    }
+                }
+
                 UINT Value = Ir.NewValue(Ir.Values[Ir.Resolve(Handle[0])].Kind);
 
                 Ir.Values[Value].Bits = Ir.Values[Ir.Resolve(Handle[0])].Bits;
-                Ir.Values[Value].Offset = Ir.IsConst(Index[0]) ? Ir.ConstBits(Index[0]) : 0;
-                Ir.Values[Value].Element = Ir.IsConst(Index[0]) ? 1 : 0;
+                Ir.Values[Value].Offset = Constant ? Flat : 0;
+                Ir.Values[Value].Element = Constant ? 1 : 0;
                 return HC_VALUES{ Value };
             }
 

@@ -1021,6 +1021,14 @@ HcParser::MakeIndex(
         if (EvaluateInt(Index, &Constant))
         {
             UINT Limit = Type->Shape == HcShapeArray ? Type->Count : Type->Shape == HcShapeVector ? Type->Columns : Type->Rows;
+            const HC_TYPE* Leaf = Type;
+
+            while (Leaf->Shape == HcShapeArray)
+                Leaf = Leaf->Element;
+
+            /* Shader model 5.1 takes resource array indices past the end as they are */
+            if (Leaf->Shape == HcShapeObject && Program.Options.Major == 5 && Program.Options.Minor >= 1 && Constant >= 0)
+                Limit = UINT_MAX;
 
             if (Constant < 0 || (UINT)Constant >= Limit)
             {

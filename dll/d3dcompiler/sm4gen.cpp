@@ -128,7 +128,7 @@ private:
     VOID SourceScalar(_In_ UINT Value);
     VOID ImmediateScalar(_In_ UINT Bits);
     VOID ResourceOperand(_In_ D3D10_SB_OPERAND_TYPE Type, _In_opt_ const HC_IR_RESOURCE* Info, _In_opt_ const UCHAR* Swizzle);
-    VOID RangeDeclaration(_In_ D3D10_SB_OPERAND_TYPE Type, _In_ UINT Range, _In_ UINT Slot, _In_ UINT Components);
+    VOID RangeDeclaration(_In_ D3D10_SB_OPERAND_TYPE Type, _In_ UINT Range, _In_ UINT Slot, _In_ UINT Last, _In_ UINT Components);
     VOID EmitOp(_In_ UINT Inst);
     VOID EmitLaneOp(_In_ UINT Inst, _In_ UINT Opcode);
     VOID EmitDouble(_In_ UINT Inst);
@@ -1306,12 +1306,36 @@ HcCodegen::AssignSlots(VOID)
         return 't';
     };
 
-    /* Explicit registers first, then the rest in declaration order */
-    for (HC_IR_RESOURCE& Resource : Ir.Resources)
+    /* An array takes slots for all of its elements when any of them is read */
+    std::vector<BOOL> Placed(Ir.Resources.size(), FALSE);
+    std::vector<UINT> Reach(Ir.Resources.size(), 0);
+    std::vector<UINT> Lowest(Ir.Resources.size(), HC_NONE);
+    for (UINT Index = 0; Index < Ir.Resources.size(); Index++)
     {
-        if (!Resource.Used || !BindingOf(Resource).HasRegister || Resource.Shared)
+        const HC_IR_RESOURCE& Resource = Ir.Resources[Index];
+
+        if (Resource.Parent == HC_NONE)
+        {
+            Placed[Index] = Placed[Index] || Resource.Used;
+            if (Resource.Used)
+                Lowest[Index] = 0;
+        }
+        else if (Resource.Used)
+        {
+            Placed[Resource.Parent] = TRUE;
+            Reach[Resource.Parent] = std::max(Reach[Resource.Parent], Resource.ArrayElement + 1);
+            Lowest[Resource.Parent] = std::min(Lowest[Resource.Parent], Resource.ArrayElement);
+        }
+    }
+
+    /* Explicit registers first, then the rest in declaration order */
+    for (UINT Index = 0; Index < Ir.Resources.size(); Index++)
+    {
+        HC_IR_RESOURCE& Resource = Ir.Resources[Index];
+
+        if (!Placed[Index] || !BindingOf(Resource).HasRegister || Resource.Shared)
             continue;
-        Resource.Slot = BindingOf(Resource).Index + (Resource.ArrayElement != HC_NONE ? Resource.ArrayElement : 0);
+        Resource.Slot = BindingOf(Resource).Index;
         Resource.Space = BindingOf(Resource).Space;
         if (Resource.Space != 0)
             continue;
@@ -1320,16 +1344,21 @@ HcCodegen::AssignSlots(VOID)
     }
 
     std::vector<HC_IR_RESOURCE*> Order;
-    for (HC_IR_RESOURCE& Resource : Ir.Resources)
+    for (UINT Index = 0; Index < Ir.Resources.size(); Index++)
     {
-        if (Resource.Used && (!BindingOf(Resource).HasRegister || Resource.Shared))
-            Order.push_back(&Resource);
+        if (Placed[Index] && (!BindingOf(Ir.Resources[Index]).HasRegister || Ir.Resources[Index].Shared))
+            Order.push_back(&Ir.Resources[Index]);
     }
-    /* Unbound tbuffers take t# slots ahead of textures, and after them in shader model 5.1 */
-    auto Rank = [&](const HC_IR_RESOURCE* Resource) -> std::pair<UINT, UINT> {
+    /*
+     * Unbound tbuffers take t# slots ahead of textures. Shader model 5.1 goes by the lowest element read,
+     * then puts tbuffers after textures.
+     */
+    auto Rank = [&](const HC_IR_RESOURCE* Resource) -> std::tuple<UINT, UINT, UINT> {
+        UINT First = Sm51 ? Lowest[Resource - Ir.Resources.data()] : 0;
+
         if (Resource->TextureBuffer != HC_NONE)
-            return { Sm51 ? 2u : 0u, Program.Buffers[Resource->TextureBuffer]->Order };
-        return { 1u, Resource->Variable->Order };
+            return { First, Sm51 ? 2u : 0u, Program.Buffers[Resource->TextureBuffer]->Order };
+        return { First, 1u, Resource->Variable->Order };
     };
     std::stable_sort(Order.begin(), Order.end(),
                      [&](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) { return Rank(Left) < Rank(Right); });
@@ -1356,6 +1385,52 @@ HcCodegen::AssignSlots(VOID)
         Resource->Slot = Slot;
         for (UINT Index = 0; Index < Resource->Count; Index++)
             Slots.insert(Slot + Index);
+    }
+
+    /*
+     * Elements read with constant indices sit at the array's slot plus the index. Shader model 4 reflects
+     * the array up to the last element read, 5.0 each element, and 5.1 declares the whole array as one range.
+     */
+    for (UINT Index = 0; Index < Ir.Resources.size(); Index++)
+    {
+        HC_IR_RESOURCE& Resource = Ir.Resources[Index];
+
+        Resource.Listed = Resource.Used;
+        Resource.ListedCount = Resource.Count;
+        if (Resource.Parent != HC_NONE)
+        {
+            const HC_IR_RESOURCE& Whole = Ir.Resources[Resource.Parent];
+
+            Resource.Slot = Whole.Slot + Resource.ArrayElement;
+            Resource.Space = Whole.Space;
+            Resource.Listed = Resource.Used && Target.Major == 5 && !Sm51;
+            if (Sm51)
+                Resource.Used = FALSE;
+        }
+        else if (Reach[Index] != 0)
+        {
+            /* A structured array is described under its first element read, or element 0 in 5.1 */
+            UINT First = Reach[Index] - 1;
+
+            for (const HC_IR_RESOURCE& Element : Ir.Resources)
+            {
+                if (Element.Parent == Index && Element.Used)
+                    First = std::min(First, Element.ArrayElement);
+            }
+            if (Target.Major == 4)
+            {
+                Resource.Listed = TRUE;
+                Resource.Described = HcArrayElementName(Resource, First);
+                if (!Resource.Used)
+                    Resource.ListedCount = Reach[Index];
+            }
+            else if (Sm51)
+            {
+                Resource.Used = TRUE;
+                Resource.Listed = TRUE;
+                Resource.Described = HcArrayElementName(Resource, 0);
+            }
+        }
     }
 
     std::set<UINT>& Banks = Taken['b'];
@@ -1397,6 +1472,11 @@ HcCodegen::AssignSlots(VOID)
         });
         for (HC_IR_RESOURCE* Resource : Ranged)
             Resource->Range = Next[KindOf(*Resource)]++;
+        for (HC_IR_RESOURCE& Resource : Ir.Resources)
+        {
+            if (Resource.Parent != HC_NONE)
+                Resource.Range = Ir.Resources[Resource.Parent].Range;
+        }
 
         Out.BufferRange.assign(Program.Buffers.size(), 0);
         for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
@@ -2936,6 +3016,7 @@ HcCodegen::RangeDeclaration(
     _In_ D3D10_SB_OPERAND_TYPE Type,
     _In_ UINT Range,
     _In_ UINT Slot,
+    _In_ UINT Last,
     _In_ UINT Components)
 {
     Instruction.push_back(HcOperandToken(Type, D3D10_SB_OPERAND_INDEX_3D) |
@@ -2946,7 +3027,7 @@ HcCodegen::RangeDeclaration(
                                            : 0));
     Instruction.push_back(Range);
     Instruction.push_back(Slot);
-    Instruction.push_back(Slot);
+    Instruction.push_back(Last);
 }
 
 /* this[Slot] or this[Index + Slot], one component */
@@ -4238,7 +4319,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
             Out.BufferDynamic[Index] ? D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED : D3D10_SB_CONSTANT_BUFFER_IMMEDIATE_INDEXED);
         if (Sm51)
         {
-            RangeDeclaration(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, Out.BufferRange[Index], Out.BufferSlot[Index], 4);
+            RangeDeclaration(D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER, Out.BufferRange[Index], Out.BufferSlot[Index], Out.BufferSlot[Index], 4);
             Instruction.push_back(std::max<UINT>(1, Out.BufferRegisters[Index]));
             Instruction.push_back(Program.Buffers[Index]->Binding.Space);
             End();
@@ -4275,7 +4356,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
                                                                                 : D3D10_SB_SAMPLER_MODE_DEFAULT);
         if (Sm51)
         {
-            RangeDeclaration(D3D10_SB_OPERAND_TYPE_SAMPLER, Resource->Range, Resource->Slot, 0);
+            RangeDeclaration(D3D10_SB_OPERAND_TYPE_SAMPLER, Resource->Range, Resource->Slot, Resource->Slot + Resource->Count - 1, 0);
             Instruction.push_back(Resource->Space);
             End();
             continue;
@@ -4315,7 +4396,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
             if (Uav && Resource->Counter)
                 Instruction.back() |= D3D11_SB_UAV_HAS_ORDER_PRESERVING_COUNTER;
             if (Sm51)
-                RangeDeclaration(File, Resource->Range, Resource->Slot, 0);
+                RangeDeclaration(File, Resource->Range, Resource->Slot, Resource->Slot + Resource->Count - 1, 0);
             else
                 ResourceOperand(File, Resource, nullptr);
             Instruction.push_back(Resource->Stride);
@@ -4330,7 +4411,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
             Begin(Uav ? D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW : D3D11_SB_OPCODE_DCL_RESOURCE_RAW);
             if (Sm51)
             {
-                RangeDeclaration(File, Resource->Range, Resource->Slot, 0);
+                RangeDeclaration(File, Resource->Range, Resource->Slot, Resource->Slot + Resource->Count - 1, 0);
                 Instruction.push_back(Resource->Space);
             }
             else
@@ -4346,7 +4427,7 @@ HcCodegen::EmitGlobalDeclarations(VOID)
         if (Resource->Samples != 0)
             Instruction.back() |= ENCODE_D3D10_SB_RESOURCE_SAMPLE_COUNT(Resource->Samples);
         if (Sm51)
-            RangeDeclaration(File, Resource->Range, Resource->Slot, 0);
+            RangeDeclaration(File, Resource->Range, Resource->Slot, Resource->Slot + Resource->Count - 1, 0);
         else
             ResourceOperand(File, Resource, nullptr);
         Instruction.push_back(ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(Return, D3D10_SB_4_COMPONENT_X) |

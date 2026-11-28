@@ -370,8 +370,13 @@ struct HC_IR_RESOURCE
     BOOL GloballyCoherent = FALSE;
     /* Thread group shared memory, declared as g# instead of a binding */
     BOOL Shared = FALSE;
-    /* One element of a resource array that was indexed with a constant */
+    /* One element of a resource array that was indexed with a constant, and the whole array's resource */
     UINT ArrayElement = HC_NONE;
+    UINT Parent = HC_NONE;
+    /* Listed in reflection, with how many bind points and the name of its structure description */
+    BOOL Listed = FALSE;
+    UINT ListedCount = 0;
+    std::string Described;
     /* Shader model 5.1: the range id declarations and operands name the binding by */
     UINT Range = 0;
     /* The tbuffer, as an index into the program's buffers, whose reads this binding serves */
@@ -379,6 +384,12 @@ struct HC_IR_RESOURCE
     HC_OBJECT Object = HcObjectNone;
     const HC_TYPE* Inner = nullptr;
 };
+
+/* Name of one element of a resource array, flattened index Item: T[1][2] */
+std::string
+HcArrayElementName(
+    _In_ const HC_IR_RESOURCE& Resource,
+    _In_ UINT Item);
 
 /* Unordered access views among the shader input types */
 static inline BOOL

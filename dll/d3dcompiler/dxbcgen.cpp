@@ -413,12 +413,12 @@ HcRdefWriter::Build(VOID)
     {
         HC_BINDING_ENTRY Entry = {};
 
-        if (!Resource.Used || Resource.Shared)
+        if (!Resource.Listed || Resource.Shared)
             continue;
 
         Entry.Name = Resource.Name;
         Entry.Slot = Resource.Slot;
-        Entry.Count = Resource.Count;
+        Entry.Count = Resource.ListedCount;
         Entry.Type = Resource.Type;
         Entry.Space = Resource.Space;
         Entry.Range = Resource.Range;
@@ -519,7 +519,7 @@ HcRdefWriter::Build(VOID)
     std::vector<const HC_IR_RESOURCE*> Structured;
     for (const HC_IR_RESOURCE& Resource : Ir.Resources)
     {
-        if (Resource.Used && !Resource.Shared && Resource.Stride != 0 && Resource.Inner != nullptr)
+        if (Resource.Listed && !Resource.Shared && Resource.Stride != 0 && Resource.Inner != nullptr)
             Structured.push_back(&Resource);
     }
     std::stable_sort(Structured.begin(), Structured.end(), [](const HC_IR_RESOURCE* Left, const HC_IR_RESOURCE* Right) {
@@ -559,7 +559,7 @@ HcRdefWriter::Build(VOID)
             UINT Name;
             UINT Type;
 
-            Chunk.Put(Record, SharedString(Resource->Name));
+            Chunk.Put(Record, SharedString(Resource->Described.empty() ? Resource->Name : Resource->Described));
             Chunk.Put(Record + 4, 1);
             Chunk.Put(Record + 12, Resource->Stride);
             Chunk.Put(Record + 16, 0);
