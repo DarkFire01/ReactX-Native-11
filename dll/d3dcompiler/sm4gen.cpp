@@ -3952,9 +3952,17 @@ HcCodegen::EmitOp(
             DestRegister(DestLoc, Mask);
             Operand0 = HcOperandToken(Icb ? D3D10_SB_OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER : D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP,
                                       Icb ? D3D10_SB_OPERAND_INDEX_1D : D3D10_SB_OPERAND_INDEX_2D) |
-                       ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
-                       ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
-                       ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]);
+                       ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT);
+            if (!Icb && Components.size() == 1)
+            {
+                Operand0 |= ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                            ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(Swizzle[Components[0]]);
+            }
+            else
+            {
+                Operand0 |= ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
+                            ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(Swizzle[0], Swizzle[1], Swizzle[2], Swizzle[3]);
+            }
             if (Icb)
             {
                 Operand0 |= ENCODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(
@@ -4013,7 +4021,7 @@ HcCodegen::EmitOp(
                 Instruction.push_back(Ir.ConstBits(IndexValue));
             if (!Fixed)
                 RelativeIndex(IndexValue);
-            Source(Data, Targets, ModOf(1), FALSE);
+            Source(Data, Targets, ModOf(1), Data.size() == 1 && !HcIsScalarFile(Where(Data[0]).File));
             End();
             Out.Stat[HcStatMovs]--;
             Out.Stat[HcStatArrayOps]++;
@@ -4938,7 +4946,8 @@ HcCodegen::EmitDeclarations(VOID)
         Begin(D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP);
         Instruction.push_back(Index);
         Instruction.push_back(Ir.Indexables[Index].second);
-        Instruction.push_back(Ir.Indexables[Index].first);
+        /* The reference declares every element four components wide */
+        Instruction.push_back(4);
         End();
         Out.Stat[HcStatTempArrays] += Ir.Indexables[Index].second;
     }

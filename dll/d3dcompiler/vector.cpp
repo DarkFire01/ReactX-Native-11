@@ -176,6 +176,9 @@ HcVectorizer::TryBlock(
             UINT Width = A.Width + B.Width;
 
             Merged.Width = Width;
+            /* The reference reports a merged instruction at the later statement */
+            if (B.Site != HC_NONE)
+                Merged.Site = B.Site;
             Merged.Args.clear();
             Merged.Mods.clear();
             for (UINT Operand = 0; Operand < A.ArgCount; Operand++)

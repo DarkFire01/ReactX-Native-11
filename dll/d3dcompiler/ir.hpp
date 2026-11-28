@@ -491,6 +491,8 @@ public:
     std::vector<UINT> ImmediateConstants;
     /* Indexable temps: component count and register count per array */
     std::vector<std::pair<UINT, UINT>> Indexables;
+    /* The local each indexable temp holds, for debug information */
+    std::vector<const HC_VARIABLE*> IndexableVariables;
 
     /* Hull and domain shaders: patch constants, the hull shader's patch function and tessellator state */
     std::vector<HC_IR_ELEMENT> Patch;

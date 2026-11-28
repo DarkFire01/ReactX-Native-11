@@ -6844,6 +6844,7 @@ HcLowerer::IndexableId(
 
     Id = (UINT)Ir.Indexables.size();
     Ir.Indexables.emplace_back(HcComponentCount(Variable->Type->Element), Variable->Type->Count);
+    Ir.IndexableVariables.push_back(Variable);
     IndexableIds[Variable] = Id;
     return Id;
 }
@@ -7646,6 +7647,16 @@ HcLowerer::Run(
 
     if (Failed)
         return FALSE;
+
+    /* Without a return statement the final ret belongs to the closing brace */
+    if (Ir.ReturnSite == HC_NONE && Entry->Body != nullptr)
+    {
+        UINT Saved = Ir.Site;
+
+        HcSiteAtEnd(Ir, Entry->Body);
+        Ir.ReturnSite = Ir.Site;
+        Ir.Site = Saved;
+    }
 
     State.Reachable = TRUE;
     Result = State.Env[Frame.ValueKey];

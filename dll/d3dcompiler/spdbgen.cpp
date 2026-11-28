@@ -53,9 +53,14 @@ struct HC_PDB_PIECE_RANGE
     UINT Index;
     /* Geometry shader inputs also name the vertex */
     UINT Vertex = HC_NONE;
+    /* Register indices the range names; HC_NONE means one, or two with a vertex */
+    UINT Indices = HC_NONE;
     UINT Offset;
+    UINT Size = 4;
     UINT Start;
     UINT Length;
+    /* A whole indexable temp, which is not marked spilled like members are */
+    BOOL Whole = FALSE;
 };
 
 /* A variable of one frame and the ranges its components live in */
@@ -124,6 +129,8 @@ private:
     VOID BuildLocals(VOID);
     VOID EmitLocals(_Inout_ HcCvBuffer& Symbols, _In_ UINT Frame);
     BOOL InFrame(_In_ UINT Frame, _In_ UINT Instruction) const;
+    UINT FrameStart(_In_ UINT Frame) const;
+    UINT FrameEnd(_In_ UINT Frame) const;
     UINT SiteIn(_In_ UINT Frame, _In_ UINT Instruction) const;
     VOID Annotate(_In_ UINT Frame, _Inout_ HcCvBuffer& Annotations);
     VOID EncodeRange(_Inout_ HcCvBuffer& Annotations, _In_ UINT Start, _In_ UINT End, _In_ BOOL Contiguous,
@@ -723,6 +730,29 @@ HcPdbBuilder::InFrame(
     return std::find(Chains[Instruction].begin(), Chains[Instruction].end(), Frame) != Chains[Instruction].end();
 }
 
+/* Code offsets a frame covers, from its first instruction to the end of its last */
+UINT
+HcPdbBuilder::FrameStart(
+    _In_ UINT Frame) const
+{
+    if (Frame == 0 || Frames[Frame].First >= Instructions.size())
+        return CodeStart;
+    return Instructions[Frames[Frame].First].Offset;
+}
+
+/* An inlined call's variables last through the instruction that takes its result */
+UINT
+HcPdbBuilder::FrameEnd(
+    _In_ UINT Frame) const
+{
+    UINT Last;
+
+    if (Frame == 0 || Frames[Frame].Last >= Instructions.size())
+        return CodeSize;
+    Last = std::min<UINT>(Frames[Frame].Last + 1, (UINT)Instructions.size() - 1);
+    return Instructions[Last].Offset + Instructions[Last].Size;
+}
+
 /* The site an instruction has as seen from a frame: its own, or the call that leads to it */
 UINT
 HcPdbBuilder::SiteIn(
@@ -1133,19 +1163,22 @@ HcPdbBuilder::EmitVariable(
 
     for (const HC_PDB_PIECE_RANGE& Piece : Pieces)
     {
+        UINT Indices = Piece.Indices != HC_NONE ? Piece.Indices : Piece.Vertex != HC_NONE ? 2 : 1;
+
         Start = Symbols.Size();
         Symbols.Ushort(0);
         Symbols.Ushort(HC_CV_S_DEFRANGE_HLSL);
         Symbols.Ushort(Piece.RegisterType);
         /* Register index count; members of vectors and structures are marked spilled */
-        Symbols.Ushort((Piece.Vertex != HC_NONE ? 2 : 1) | (Aggregate ? 0x4 : 0));
+        Symbols.Ushort(Indices | (Aggregate && !Piece.Whole ? 0x4 : 0));
         Symbols.Ushort(Piece.Offset);
-        Symbols.Ushort(4);
+        Symbols.Ushort(Piece.Size);
         Symbols.Uint(Piece.Start);
         Symbols.Ushort(1);
         Symbols.Ushort(Piece.Length);
-        Symbols.Uint(Piece.Index);
-        if (Piece.Vertex != HC_NONE)
+        if (Indices > 0)
+            Symbols.Uint(Piece.Index);
+        if (Indices > 1)
             Symbols.Uint(Piece.Vertex);
         Symbols.PutUshort(Start, Symbols.Size() - Start - 2);
     }
@@ -1399,6 +1432,72 @@ HcPdbBuilder::BuildLocals(VOID)
         }
     }
 
+    /* A local held in indexable temps is there, whole, for as long as its frame runs */
+    for (UINT FrameIndex = 0; FrameIndex < Frames.size(); FrameIndex++)
+    {
+        const HC_FUNCTION* Function = Frames[FrameIndex].Callee != nullptr ? Frames[FrameIndex].Callee : Entry;
+        std::set<const HC_VARIABLE*> Declared;
+
+        HcPdbCollectDeclared(Function->Body, Declared);
+        for (UINT Array = 0; Array < Ir.IndexableVariables.size(); Array++)
+        {
+            const HC_VARIABLE* Variable = Ir.IndexableVariables[Array];
+            HC_PDB_LOCAL* Local = nullptr;
+            HC_PDB_PIECE_RANGE Piece;
+
+            if (!Declared.count(Variable))
+                continue;
+            for (HC_PDB_LOCAL& Existing : Frames[FrameIndex].Locals)
+            {
+                if (Existing.Variable == Variable)
+                    Local = &Existing;
+            }
+            if (Local == nullptr)
+            {
+                Frames[FrameIndex].Locals.emplace_back();
+                Local = &Frames[FrameIndex].Locals.back();
+                Local->Variable = Variable;
+            }
+
+            Packed = TRUE;
+            Piece.Size = LayoutSize(Variable->Type);
+            Packed = FALSE;
+            Piece.RegisterType = D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP;
+            Piece.Register = Array;
+            Piece.Component = 0;
+            Piece.Index = Array;
+            Piece.Indices = 1;
+            Piece.Offset = 0;
+            Piece.Whole = TRUE;
+            Piece.Start = FrameStart(FrameIndex);
+            Piece.Length = FrameEnd(FrameIndex) - Piece.Start;
+            Local->Pieces.push_back(Piece);
+        }
+    }
+
+    /* The return value first, then parameters, then locals as they were declared */
+    for (HC_PDB_FRAME& Frame : Frames)
+    {
+        const HC_FUNCTION* Function = Frame.Callee != nullptr ? Frame.Callee : Entry;
+
+        auto Rank = [&](const HC_PDB_LOCAL& Local) -> std::pair<UINT, UINT64> {
+            const HC_VARIABLE* Variable = Local.Variable;
+
+            if (Variable == nullptr)
+                return { 0, 0 };
+            if (Variable->Kind == HcVarParameter)
+            {
+                auto Found = std::find(Function->Parameters.begin(), Function->Parameters.end(), Variable);
+
+                return { 1, (UINT64)(Found - Function->Parameters.begin()) };
+            }
+            return { 2, ((UINT64)Variable->Location.Line << 32) | Variable->Location.Column };
+        };
+
+        std::stable_sort(Frame.Locals.begin(), Frame.Locals.end(),
+                         [&](const HC_PDB_LOCAL& Left, const HC_PDB_LOCAL& Right) { return Rank(Left) < Rank(Right); });
+    }
+
     /* A component that takes a new value stops being where the old one was */
     for (HC_PDB_FRAME& Frame : Frames)
     {
@@ -1430,8 +1529,13 @@ HcPdbBuilder::EmitLocals(
         if (Local.Variable != nullptr)
         {
             BOOL Parameter = Local.Variable->Kind == HcVarParameter;
+            UINT Type;
 
-            EmitVariable(Symbols, Local.Variable->Name, TypeOf(Local.Variable->Type), Parameter ? 0x1 : 0,
+            /* Indexable temps hold their arrays one element per register */
+            Packed = !Local.Pieces.empty() && Local.Pieces[0].Whole;
+            Type = TypeOf(Local.Variable->Type);
+            Packed = FALSE;
+            EmitVariable(Symbols, Local.Variable->Name, Type, Parameter ? 0x1 : 0,
                          Local.Variable->Type->Shape != HcShapeScalar, Local.Pieces);
         }
         else
