@@ -4013,10 +4013,11 @@ HcCodegen::EmitDeclarations(VOID)
                        : Name == "SV_DOMAINLOCATION" ? D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT
                        : Name == "SV_PRIMITIVEID"    ? D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID
                                                      : D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID;
+                /* Scalar system values are declared without components */
                 if (HcIsScalarFile(File))
                 {
                     Instruction.push_back(HcOperandToken(File, D3D10_SB_OPERAND_INDEX_0D) |
-                                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT));
+                                          ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT));
                 }
                 else
                 {
