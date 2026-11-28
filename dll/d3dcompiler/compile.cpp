@@ -5,7 +5,7 @@
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
  */
 
-#include "gen.hpp"
+#include "effect.hpp"
 
 /* Returned when a compile succeeded but warnings were treated as errors */
 #define HC_E_WARNINGS_AS_ERRORS ((HRESULT)0x88760B59L)
@@ -322,7 +322,15 @@ D3DCompile2(
                            ppErrorMsgs);
     }
 
-    /* Effects, libraries, root signatures and the older models are not generated yet */
+    if (Kind == HcTargetEffect)
+    {
+        if (SecondaryDataFlags != 0)
+            return E_INVALIDARG;
+        return HcCompileEffect(pSrcData, SrcDataSize, pSourceName, pDefines, pInclude, pTarget, Flags1, Flags2, ppCode,
+                               ppErrorMsgs);
+    }
+
+    /* Libraries, root signatures and the older models are not generated yet */
     if (Kind != HcTargetShader)
         return HcFailEarly(E_NOTIMPL, 3506, HcFormat("compiler target '%s' is not supported yet", pTarget).c_str(),
                            ppErrorMsgs);
