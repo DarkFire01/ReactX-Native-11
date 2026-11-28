@@ -37,6 +37,8 @@ struct HC_L9_REG
     UCHAR Swizzle[4] = { 0, 1, 2, 3 };
     BOOL Negate = FALSE;
     BOOL Absolute = FALSE;
+    /* Constants read at c[a0.x + Index] */
+    BOOL Relative = FALSE;
 };
 
 /* An input or output declaration of shader models 2 and 3 */
@@ -150,6 +152,8 @@ private:
     /* Shader model 2 and 3 targets rather than feature level 9 */
     BOOL Native = FALSE;
     std::set<std::pair<UINT, UINT>> RegistersRead;
+    /* Base registers of constant buffer reads with a computed index; their whole variable is mapped */
+    std::set<std::pair<UINT, UINT>> RelativeReads;
     std::map<std::pair<UINT, UINT>, const HC_VARIABLE*> Owner;
     std::map<std::pair<UINT, UINT>, UINT> NativeConstant;
     std::vector<HC_L9_CONSTANT> Uniforms;
@@ -186,6 +190,8 @@ private:
     UINT IntegerBase = 0;
     /* Open loops, TRUE for the ones that became a fixed rep */
     std::vector<BOOL> OpenLoops;
+    /* Translate keeps the scratch temps an earlier rewrite of the same instruction took */
+    BOOL KeepBusy = FALSE;
     /* Pixel shader inputs as texture coordinate registers, outputs kept in temps until the end */
     std::map<UINT, UINT> InputMap;
     std::map<UINT, UINT> InputMask;
@@ -234,6 +240,8 @@ HcLegacyTranslator::SourceToken(
         Token |= Reg.Negate ? D3DSPSM_ABSNEG : D3DSPSM_ABS;
     else if (Reg.Negate)
         Token |= D3DSPSM_NEG;
+    if (Reg.Relative)
+        Token |= D3DSHADER_ADDRMODE_RELATIVE;
     return Token;
 }
 
@@ -246,10 +254,29 @@ HcLegacyTranslator::Emit(
     _In_reads_(Count) const HC_L9_REG* Sources,
     _In_ UINT Count)
 {
-    Body.push_back(Opcode | ((Count + 1) << D3DSI_INSTLENGTH_SHIFT));
+    UINT Extra = 0;
+
+    /* Shader model 2 and later name the address register in a token after a relative source */
+    for (UINT Index = 0; Index < Count; Index++)
+    {
+        if (Sources[Index].Relative && Target.LegacyMajor >= 2)
+            Extra++;
+    }
+    Body.push_back(Opcode | ((Count + 1 + Extra) << D3DSI_INSTLENGTH_SHIFT));
     Body.push_back(DestToken(Dst, Mask, Saturate));
     for (UINT Index = 0; Index < Count; Index++)
+    {
         Body.push_back(SourceToken(Sources[Index]));
+        if (Sources[Index].Relative && Target.LegacyMajor >= 2)
+        {
+            HC_L9_REG Address;
+
+            Address.File = D3DSPR_ADDR;
+            for (UINT Lane = 0; Lane < 4; Lane++)
+                Address.Swizzle[Lane] = 0;
+            Body.push_back(SourceToken(Address));
+        }
+    }
 }
 
 /* Finds or adds a def register holding the literal lanes the mask reads */
@@ -405,7 +432,34 @@ HcLegacyTranslator::Source(
             UINT Register = (UINT)Operand.Index[1].Value;
 
             if (Operand.Index[1].Representation != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-                return Unsupported("relative constant buffer addressing");
+            {
+                HC_L9_REG Address;
+                HC_L9_REG Index;
+                const HC_SM4_INDEX& Relative = Operand.Index[1];
+                auto Found = Owner.find(std::make_pair(Slot, Register));
+
+                /* Vertex shaders index constants through a0: mova a0.x first */
+                if (Pixel || !Native || Relative.RelativeType != D3D10_SB_OPERAND_TYPE_TEMP || Found == Owner.end())
+                    return Unsupported("relative constant buffer addressing");
+                Index.Index = Relative.RelativeIndex[0];
+                for (UINT Lane = 0; Lane < 4; Lane++)
+                    Index.Swizzle[Lane] = (UCHAR)Relative.RelativeComponent;
+                Address.File = D3DSPR_ADDR;
+                Emit(Target.LegacyMajor >= 2 ? D3DSIO_MOVA : D3DSIO_MOV, Address, 0x1, FALSE, &Index, 1);
+
+                Reg->File = HC_L9_CONST;
+                Reg->Relative = TRUE;
+                Reg->Index = HC_NONE;
+                for (const HC_L9_CONSTANT& Constant : Uniforms)
+                {
+                    if (Constant.Variable == Found->second && Constant.Set == 2)
+                        Reg->Index = Constant.Register + Register - Found->second->Offset / 16;
+                }
+                if (Reg->Index == HC_NONE)
+                    return Unsupported("relative constant buffer addressing");
+                memcpy(Swizzle, Operand.Swizzle, sizeof(Swizzle));
+                break;
+            }
             Reg->File = HC_L9_CONST;
             if (Native)
                 Reg->Index = NativeConstant[std::make_pair(Slot, Register)];
@@ -472,6 +526,11 @@ HcLegacyTranslator::Dest(
             *Reg = Found->second;
             return TRUE;
         }
+        case D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH:
+            if (!Native || !Pixel)
+                return Unsupported("this destination");
+            Reg->File = D3DSPR_DEPTHOUT;
+            return TRUE;
         default:
             return Unsupported("this destination");
     }
@@ -718,7 +777,7 @@ HcLegacyTranslator::ScalarOutput(
     _In_ const HC_L9_REG& Reg)
 {
     if (Pixel)
-        return FALSE;
+        return Reg.File == D3DSPR_DEPTHOUT;
     if (Reg.File == HC_L9_RASTOUT)
         return Reg.Index != 0;
     if (Reg.File == HC_L9_TEXCRDOUT && Target.LegacyMajor >= 3)
@@ -1685,7 +1744,9 @@ HcLegacyTranslator::Translate(
     UINT Opcode;
     UINT Count;
 
-    Busy.clear();
+    if (!KeepBusy)
+        Busy.clear();
+    KeepBusy = FALSE;
 
     switch (Inst.Opcode)
     {
@@ -1709,6 +1770,28 @@ HcLegacyTranslator::Translate(
             break;
     }
 
+    /* A value and a comparison is the value where the comparison holds, a select against zero */
+    if (Inst.Opcode == D3D10_SB_OPCODE_AND && Inst.Operand[2].Type != D3D10_SB_OPERAND_TYPE_IMMEDIATE32 &&
+        ReadsCondition(Inst.Operand[1]) != ReadsCondition(Inst.Operand[2]))
+    {
+        HC_SM4_INSTRUCTION Pick = Inst;
+        BOOL Ok;
+
+        Pick.Opcode = D3D10_SB_OPCODE_MOVC;
+        Pick.OperandCount = 4;
+        if (!ReadsCondition(Inst.Operand[1]))
+        {
+            Pick.Operand[1] = Inst.Operand[2];
+            Pick.Operand[2] = Inst.Operand[1];
+        }
+        Pick.Operand[3] = HC_SM4_OPERAND();
+        Pick.Operand[3].Type = D3D10_SB_OPERAND_TYPE_IMMEDIATE32;
+        Pick.Operand[3].Components = D3D10_SB_OPERAND_1_COMPONENT;
+        Ok = Select(Pick);
+        NoteWrite(Inst.Operand[0]);
+        return Ok;
+    }
+
     /* Bool logic on comparison results works on 1 and 0 */
     if (Inst.Opcode == D3D10_SB_OPCODE_OR || Inst.Opcode == D3D10_SB_OPCODE_NOT ||
         (Inst.Opcode == D3D10_SB_OPCODE_AND && Inst.Operand[2].Type != D3D10_SB_OPERAND_TYPE_IMMEDIATE32) ||
@@ -1717,18 +1800,39 @@ HcLegacyTranslator::Translate(
         return Logic(Inst);
     }
 
-    /* A comparison result may only feed a select */
+    /* Comparison results read as numbers are the integers -1 and 0 */
     if (Inst.Opcode != D3D10_SB_OPCODE_MOVC && Inst.Opcode != D3D10_SB_OPCODE_AND)
     {
+        HC_SM4_INSTRUCTION Fixed = Inst;
+        BOOL Changed = FALSE;
+
         for (UINT Index = 1; Index < Inst.OperandCount; Index++)
         {
-            const HC_SM4_OPERAND& Operand = Inst.Operand[Index];
+            HC_SM4_OPERAND Whole = Inst.Operand[Index];
+            HC_L9_REG Value;
+            HC_L9_REG Into;
+            UINT Lanes = 0;
 
-            for (UINT Lane = 0; Lane < 4 && Operand.Type == D3D10_SB_OPERAND_TYPE_TEMP; Lane++)
+            if (!ReadsCondition(Whole))
+                continue;
+            for (UINT Lane = 0; Lane < 4; Lane++)
             {
-                if (Conditions.count(std::make_pair((UINT)Operand.Index[0].Value, (UINT)Operand.Swizzle[Lane])))
-                    return Unsupported("using a comparison result this way");
+                Lanes |= 1u << Whole.Swizzle[Lane];
+                Whole.Swizzle[Lane] = (UCHAR)Lane;
             }
+            Whole.Modifier = D3D10_SB_OPERAND_MODIFIER_NONE;
+            if (!Truth(Whole, Lanes, &Value))
+                return FALSE;
+            Into.Index = Scratch();
+            Value.Negate = !Value.Negate;
+            EmitLegal(D3DSIO_MOV, Into, Lanes, FALSE, &Value, &Lanes, 1);
+            Fixed.Operand[Index].Index[0].Value = Into.Index;
+            Changed = TRUE;
+        }
+        if (Changed)
+        {
+            KeepBusy = TRUE;
+            return Translate(Fixed);
         }
     }
 
@@ -2023,6 +2127,16 @@ HcLegacyTranslator::ComputeLiveness(VOID)
     LiveOut.assign(Count + 1, std::vector<UCHAR>(TempLimit, 0));
 
     auto Use = [&](const HC_SM4_OPERAND& Operand) {
+        for (UINT Dim = 0; Dim < Operand.IndexCount; Dim++)
+        {
+            const HC_SM4_INDEX& Index = Operand.Index[Dim];
+
+            if (Index.Representation != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 && Index.RelativeType == D3D10_SB_OPERAND_TYPE_TEMP &&
+                Index.RelativeIndex[0] < TempLimit)
+            {
+                Live[Index.RelativeIndex[0]] |= (UCHAR)(1u << Index.RelativeComponent);
+            }
+        }
         if (Operand.Type != D3D10_SB_OPERAND_TYPE_TEMP)
             return;
         for (UINT Lane = 0; Lane < 4; Lane++)
@@ -2552,6 +2666,11 @@ HcLegacyTranslator::MapUniforms(VOID)
                     Last = Last == HC_NONE ? Read.second : std::max(Last, Read.second);
                 }
             }
+            for (auto& Read : RelativeReads)
+            {
+                if (Read.first == Code.BufferSlot[Index] && Read.second >= Start && Read.second < Start + (Variable->Size + 15) / 16)
+                    Last = Start + (Variable->Size + 15) / 16 - 1;
+            }
             if (Last != HC_NONE)
                 Used.emplace_back(Variable, Last - Start + 1);
             for (UINT Register = Start; Last != HC_NONE && Register <= Last; Register++)
@@ -2992,6 +3111,9 @@ HcLegacyTranslator::Scan(VOID)
                 UINT Slot = (UINT)Operand.Index[0].Value;
                 UINT Register = (UINT)Operand.Index[1].Value;
 
+                if (Operand.Index[1].Representation != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+                    RelativeReads.insert(std::make_pair(Slot, Register));
+
                 if (Slot == RuntimeSlot)
                     continue;
                 RegistersRead.insert(std::make_pair(Slot, Register));
@@ -3083,14 +3205,19 @@ HcLegacyTranslator::MapRegisters(VOID)
 
     for (UINT Position = 0; Position < Program.size(); Position++)
     {
-        const HC_SM4_OPERAND& Operand = Program[Position].Operand[0];
-        UINT Register = (UINT)Operand.Index[0].Value;
+        UINT Written = Program[Position].Opcode == D3D10_SB_OPCODE_SINCOS ? 2 : 1;
 
-        if (Program[Position].OperandCount == 0 || Operand.Type != D3D10_SB_OPERAND_TYPE_OUTPUT)
-            continue;
-        if (!FirstWrite.count(Register))
-            FirstWrite[Register] = Position;
-        OutputMask[Register] |= Operand.Mask;
+        for (UINT Which = 0; Which < Written && Which < Program[Position].OperandCount; Which++)
+        {
+            const HC_SM4_OPERAND& Operand = Program[Position].Operand[Which];
+            UINT Register = (UINT)Operand.Index[0].Value;
+
+            if (Operand.Type != D3D10_SB_OPERAND_TYPE_OUTPUT || HcReadsFirst(Program[Position].Opcode))
+                continue;
+            if (!FirstWrite.count(Register))
+                FirstWrite[Register] = Position;
+            OutputMask[Register] |= Operand.Mask;
+        }
     }
 
     for (auto& Write : FirstWrite)
@@ -3171,6 +3298,13 @@ HcLegacyTranslator::Run(
         Dst.File = HC_L9_COLOROUT;
         Dst.Index = Output.first;
         Value.Index = Output.second;
+        if (Native)
+        {
+            /* Color outputs are written whole */
+            Dst = OutputMap[Output.first];
+            Emit(D3DSIO_MOV, Dst, 0xF, FALSE, &Value, 1);
+            continue;
+        }
         Emit(D3DSIO_MOV, Dst, OutputMask[Output.first], FALSE, &Value, 1);
     }
 
@@ -3375,7 +3509,7 @@ HcFloatOpOf(
         { HcIrUMin, HcIrMin, TRUE },  { HcIrUMax, HcIrMax, TRUE },  { HcIrIEq, HcIrEq, FALSE },
         { HcIrINe, HcIrNe, FALSE },   { HcIrILt, HcIrLt, FALSE },   { HcIrIGe, HcIrGe, FALSE },
         { HcIrULt, HcIrLt, TRUE },    { HcIrUGe, HcIrGe, TRUE },    { HcIrItoF, HcIrMov, FALSE },
-        { HcIrUtoF, HcIrMov, TRUE },  { HcIrFtoI, HcIrRoundZ, FALSE }, { HcIrFtoU, HcIrRoundZ, FALSE },
+        { HcIrUtoF, HcIrMov, TRUE },  { HcIrFtoI, HcIrRoundZ, FALSE }, { HcIrFtoU, HcIrRoundNi, FALSE },
     };
 
     for (const auto& Entry : Ops)

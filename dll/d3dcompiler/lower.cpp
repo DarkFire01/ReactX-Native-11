@@ -2339,6 +2339,20 @@ HcLowerer::UniformAccess(
         {
             Values.push_back(BufferValue(BufferIndex, ByteOffset, HcComponentBase(Type, Component) == HcBaseDouble, Item));
         }
+        else if (Model.LegacyMajor != 0 && Model.Stage == 'p')
+        {
+            /* Pixel shaders before shader model 4 cannot index constants; pick among every register the index reaches */
+            UINT Registers = (Variable->Offset + Variable->Size + 15) / 16 - ByteOffset / 16;
+            UINT Picked = BufferValue(BufferIndex, ByteOffset, FALSE);
+
+            for (UINT Register = 1; Register < Registers; Register++)
+            {
+                UINT Match = Op2(HcIrIEq, Dynamic, Ir.Constant(Register));
+
+                Picked = Op3(HcIrMovc, Match, BufferValue(BufferIndex, ByteOffset + Register * 16, FALSE), Picked);
+            }
+            Values.push_back(Picked);
+        }
         else
         {
             HC_VALUES Halves;
