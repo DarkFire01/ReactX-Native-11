@@ -1071,6 +1071,20 @@ HcGraphLinker::ValidateLegacy(
         return;
     }
 
+    /* Pixel shaders have 32 c registers and 16 b and i registers */
+    for (UINT Operand = First; Operand < Count; Operand++)
+    {
+        static const char* const Places[] = { "First source", "Second source", "Third source", "Fourth source" };
+        UINT Type = HcLegacyRegisterType(Operands[Operand]);
+        UINT Register = Operands[Operand] & HC_LEGACY_INDEX_MASK;
+        UINT Limit = Type == D3DSPR_CONST ? 31 : (Type == D3DSPR_CONSTINT || Type == D3DSPR_CONSTBOOL ? 15 : MAXUINT);
+
+        if (Register <= Limit || Operand - First >= ARRAYSIZE(Places))
+            continue;
+        Fail(HC_LINK_E_LEGACY_INVALID, HC_LINKER "validation error:  (%s param) Invalid register number: %u. Max allowed for this type is %u.",
+             Count - First == 1 ? "Source" : Places[Operand - First], Register, Limit);
+    }
+
     if (Profile->Minor == 0)
     {
         for (UINT Operand = First; Operand < Count; Operand++)
