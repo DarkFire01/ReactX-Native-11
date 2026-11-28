@@ -3355,7 +3355,11 @@ HcGraphLinker::EmitClipPlanes(VOID)
         Dot.Operands.resize(3);
         Dot.Operands[0] = HcLinkMaskOperand(D3D10_SB_OPERAND_TYPE_OUTPUT, Plane.Register, 1u << Plane.Component, 0);
 
+        /* The position copy is always read as a temp */
         HcLinkRegisterOperand(&Dot.Operands[1], PositionParam->Consumer[0]);
+        Dot.Operands[1].Type = D3D10_SB_OPERAND_TYPE_TEMP;
+        Dot.Operands[1].IndexCount = 1;
+        Dot.Operands[1].Components = D3D10_SB_OPERAND_4_COMPONENT;
         Dot.Operands[1].Selection = D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE;
         for (UINT Lane = 0; Lane < 4; Lane++)
             Dot.Operands[1].Swizzle[Lane] = (UCHAR)Lane;
@@ -3741,13 +3745,20 @@ HcGraphLinker::EmitReflection(
         UINT Slot = Linker->ClipPlanes[Plane].Slot;
         UINT At = BindingTable + HC_RDEF_BINDING_SIZE * Next;
 
-        if (Slot >= Buffers.size() || !Buffers[Slot].ClipPlane || Next >= BindingCount)
+        UINT Name;
+
+        if (Slot >= Buffers.size() || !Buffers[Slot].ClipPlane)
             continue;
 
-        Pool.PatchUint(At + 4, D3D_SIT_CBUFFER);
-        Pool.PatchUint(At + 20, Slot);
-        Pool.PatchUint(At + 24, 1);
-        Pool.PatchUint(At, Pool.AddString(HcFormat("$CBufferForClipPlane_%u", Plane).c_str(), TRUE));
+        /* Planes sharing a buffer each get a binding; the ones past the table only add their name */
+        Name = Pool.AddString(HcFormat("$CBufferForClipPlane_%u", Plane).c_str(), TRUE);
+        if (Next < BindingCount)
+        {
+            Pool.PatchUint(At + 4, D3D_SIT_CBUFFER);
+            Pool.PatchUint(At + 20, Slot);
+            Pool.PatchUint(At + 24, 1);
+            Pool.PatchUint(At, Name);
+        }
         Next++;
     }
 
