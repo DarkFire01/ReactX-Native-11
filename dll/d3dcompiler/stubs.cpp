@@ -112,18 +112,6 @@ D3DAssemble(
 extern "C"
 HRESULT
 WINAPI
-D3DReflect(
-    _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
-    _In_ SIZE_T SrcDataSize,
-    _In_ REFIID pInterface,
-    _Out_ void** ppReflector)
-{
-    return E_NOTIMPL;
-}
-
-extern "C"
-HRESULT
-WINAPI
 D3DReflectLibrary(
     _In_reads_bytes_(SrcDataSize) LPCVOID pSrcData,
     _In_ SIZE_T SrcDataSize,

@@ -11,6 +11,8 @@ nt_add_usermode_dll(d3dcompiler_47
         disasmpdb.cpp
         disasmtext.cpp
         parts.cpp
+        rdef.cpp
+        reflect.cpp
         sm4decode.cpp
         stubs.cpp)
 
