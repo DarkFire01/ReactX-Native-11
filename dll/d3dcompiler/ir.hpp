@@ -394,6 +394,11 @@ HcOptimize(
     _Inout_ HcIr& Ir,
     _In_ const HC_TARGET& Target);
 
+/* Merges independent lane ops that read the same registers into wider ones */
+VOID
+HcVectorize(
+    _Inout_ HcIr& Ir);
+
 BOOL
 HcIsLaneOp(
     _In_ HC_IR_OP Op);

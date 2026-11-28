@@ -82,6 +82,7 @@ private:
     VOID AssignSlots(VOID);
     VOID PackSignature(_Inout_ std::vector<HC_IR_ELEMENT>& Elements, _In_ BOOL PerRegister, _In_ BOOL Targets);
     VOID Linearize(_In_ UINT Block);
+    VOID LinearizeNodes(_In_ UINT Block);
     VOID EmitPhiMoves(_In_ const std::vector<HC_IR_PHI>& Phis, _In_ UINT Input);
     VOID LoopEdgeMoves(_In_ UINT LoopNode, _In_ UINT Edge, _In_ BOOL Exit);
     UINT NewTemp(VOID);
@@ -134,6 +135,7 @@ private:
     std::vector<UINT> PhaseInputs;
     std::vector<UINT> PhasePatch;
     std::vector<UINT> PhaseControl;
+    std::vector<std::map<std::vector<UINT>, std::vector<UINT>>> GatherScopes;
     std::set<std::string> PhaseSpecials;
     VOID BuildGroups(VOID);
     VOID BuildPhase(_In_ UINT EntryBlock);
@@ -940,6 +942,35 @@ HcCodegen::GatherOperands(
                 Mixed = TRUE;
         }
 
+        /* The same lanes gathered earlier in a block that dominates this one are reused */
+        std::vector<UINT> Wanted(Ir.Insts[Index].Args.begin() + Start, Ir.Insts[Index].Args.begin() + Start + Width);
+        if (Mixed && !AllConstant)
+        {
+            for (UINT Lane = 0; Lane < Width; Lane++)
+                Wanted.push_back(Ir.Insts[Index].Mods.size() > Start + Lane ? Ir.Insts[Index].Mods[Start + Lane] : 0);
+
+            BOOL Reused = FALSE;
+            for (size_t Level = GatherScopes.size(); Level-- > 0 && !Reused;)
+            {
+                auto Found = GatherScopes[Level].find(Wanted);
+
+                if (Found != GatherScopes[Level].end())
+                {
+                    for (UINT Lane = 0; Lane < Width; Lane++)
+                    {
+                        Ir.Insts[Index].Args[Start + Lane] = Found->second[Lane];
+                        Ir.Insts[Index].Mods[Start + Lane] = 0;
+                    }
+                    Reused = TRUE;
+                }
+            }
+            if (Reused)
+            {
+                Start += Width;
+                continue;
+            }
+        }
+
         if (Mixed && !AllConstant)
         {
             std::vector<UINT> Copies;
@@ -999,6 +1030,8 @@ HcCodegen::GatherOperands(
             Code.push_back(Move);
             for (UINT Lane = 0; Lane < Width; Lane++)
                 Ir.Insts[Index].Args[Start + Lane] = Copies[Lane];
+            if (!GatherScopes.empty())
+                GatherScopes.back()[Wanted] = Copies;
         }
 
         Start += Width;
@@ -1064,6 +1097,15 @@ HcCodegen::LoopEdgeMoves(
 
 VOID
 HcCodegen::Linearize(
+    _In_ UINT Block)
+{
+    GatherScopes.emplace_back();
+    LinearizeNodes(Block);
+    GatherScopes.pop_back();
+}
+
+VOID
+HcCodegen::LinearizeNodes(
     _In_ UINT Block)
 {
     for (UINT NodeId : Ir.Blocks[Block].Nodes)
@@ -1468,9 +1510,12 @@ HcCodegen::Where(
             return Location2;
         case HcValueInput:
         {
-            const HC_IR_ELEMENT& Element = Ir.Inputs[Info.Element];
+            /* Patch constants and control point outputs index other element lists */
+            const HC_IR_ELEMENT& Element = Info.Space == HC_SPACE_PATCH         ? Ir.Patch[Info.Element]
+                                           : Info.Space == HC_SPACE_CONTROL_OUT ? Ir.Outputs[Info.Element]
+                                                                                : Ir.Inputs[Info.Element];
 
-            if (Element.Special)
+            if (Element.Special && Info.Space != HC_SPACE_PATCH && Info.Space != HC_SPACE_CONTROL_OUT)
             {
                 std::string Name = Element.Name;
 
@@ -3227,6 +3272,8 @@ HcCodegen::Run(VOID)
     WriteList = &Ir.Writes;
 
     FoldModifiers();
+    if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
+        HcVectorize(Ir);
     AssignSlots();
 
     /* Signatures */

@@ -29,7 +29,8 @@ nt_add_usermode_dll(d3dcompiler_47
         sm4decode.cpp
         sm4gen.cpp
         stubs.cpp
-        types.cpp)
+        types.cpp
+        vector.cpp)
 
 target_link_libraries(d3dcompiler_47 PRIVATE dxguid uuid)
 

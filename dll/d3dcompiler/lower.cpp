@@ -745,6 +745,20 @@ HcLowerer::LaneOp(
         }
     }
 
+    /* c ? x : 0 with a mask condition is an and */
+    if (Op == HcIrMovc && Operands.size() == 3)
+    {
+        BOOL Zero = !Operands[2]->empty();
+
+        for (UINT Value : *Operands[2])
+        {
+            if (!Ir.IsConst(Value) || Ir.ConstBits(Value) != 0)
+                Zero = FALSE;
+        }
+        if (Zero)
+            return Lanes(HcIrAnd, *Operands[0], *Operands[1]);
+    }
+
     /* Constants go last in commutative ops, the way the reference compiler orders them */
     std::vector<const HC_VALUES*> Ordered = Operands;
     if (Ordered.size() >= 2 && HcIsCommutative(Op))
