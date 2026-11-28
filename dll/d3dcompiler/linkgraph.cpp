@@ -2640,8 +2640,9 @@ HcGraphLinker::EmitMov(
     Write->Selection = D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE;
     Write->Mask = Mask & 0xF;
 
+    /* A single written component reads its source with a select */
     HcLinkRegisterOperand(Read, Source);
-    if (Read->Components == D3D10_SB_OPERAND_1_COMPONENT)
+    if (HcLinkBitCount(Mask) == 1)
     {
         Read->Selection = D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE;
         Read->Select = SourceLanes[0];
@@ -2770,7 +2771,8 @@ HcLinkSpecialOperand(
     HC_LINK_OPND Operand;
 
     Operand.Type = Type;
-    Operand.Components = HcLinkIsScalarRegister(Type) ? D3D10_SB_OPERAND_1_COMPONENT : D3D10_SB_OPERAND_0_COMPONENT;
+    Operand.Components = HcLinkIsScalarRegister(Type) || Type == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK ? D3D10_SB_OPERAND_1_COMPONENT
+                                                                                                        : D3D10_SB_OPERAND_0_COMPONENT;
     Operand.IndexCount = 0;
     Operand.SetMinPrecision(Precision);
     return Operand;
