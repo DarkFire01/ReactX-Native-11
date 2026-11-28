@@ -13,7 +13,8 @@
  * XORed into the test compile flags, to see that differences get caught.
  *
  * A hull or domain shader entry needs pair=<entry>:<target> naming the other tessellation stage in the
- * same source; that stage is always built by the reference DLL.
+ * same source; that stage is always built by the reference DLL. Pixel shaders with interfaces render once
+ * for each class an interface slot can take.
  */
 
 #include <windows.h>
@@ -309,6 +310,67 @@ HkFindChunk(
     }
 
     return nullptr;
+}
+
+/* Classes, instances and the classes each run of interface slots can take, from a container's IFCE chunk */
+typedef struct _HK_LINKAGE
+{
+    std::vector<std::string> Types;
+    std::vector<std::pair<std::string, UINT>> Instances;
+    std::vector<std::pair<UINT, std::vector<UINT>>> Slots;
+} HK_LINKAGE;
+
+/* Which class each interface slot takes in the current render; every class gets a turn */
+static UINT HkClassChoice = 0;
+
+static BOOL
+HkReadLinkage(
+    _In_ ID3DBlob* Code,
+    _Out_ HK_LINKAGE* Linkage)
+{
+    const BYTE* Bytes = static_cast<const BYTE*>(Code->GetBufferPointer());
+    SIZE_T Size = Code->GetBufferSize();
+    const BYTE* Chunk = nullptr;
+    UINT ChunkSize = 0;
+    UINT Count;
+
+    *Linkage = HK_LINKAGE();
+    if (Size < 32 || memcmp(Bytes, "DXBC", 4) != 0)
+        return FALSE;
+    Count = *reinterpret_cast<const UINT*>(Bytes + 28);
+    for (UINT Index = 0; Index < Count && 32 + Index * 4 + 4 <= Size; Index++)
+    {
+        UINT Offset = *reinterpret_cast<const UINT*>(Bytes + 32 + Index * 4);
+
+        if (static_cast<SIZE_T>(Offset) + 8 <= Size && memcmp(Bytes + Offset, "IFCE", 4) == 0)
+        {
+            Chunk = Bytes + Offset + 8;
+            ChunkSize = *reinterpret_cast<const UINT*>(Bytes + Offset + 4);
+        }
+    }
+    if (Chunk == nullptr || ChunkSize < 36)
+        return FALSE;
+
+    auto Word = [&](UINT Offset) -> UINT { return Offset + 4 <= ChunkSize ? *reinterpret_cast<const UINT*>(Chunk + Offset) : 0; };
+    auto Half = [&](UINT Offset) -> UINT { return Offset + 2 <= ChunkSize ? *reinterpret_cast<const USHORT*>(Chunk + Offset) : 0; };
+    auto Text = [&](UINT Offset) -> std::string {
+        return Offset < ChunkSize ? std::string(reinterpret_cast<const char*>(Chunk + Offset), strnlen(reinterpret_cast<const char*>(Chunk + Offset), ChunkSize - Offset)) : std::string();
+    };
+
+    for (UINT Index = 0; Index < Word(4); Index++)
+        Linkage->Types.push_back(Text(Word(Word(20) + Index * 12)));
+    for (UINT Index = 0; Index < Word(0); Index++)
+        Linkage->Instances.emplace_back(Text(Word(Word(16) + Index * 16)), Half(Word(16) + Index * 16 + 4));
+    for (UINT Index = 0; Index < Word(8); Index++)
+    {
+        UINT Record = Word(24) + Index * 16;
+        std::vector<UINT> Classes;
+
+        for (UINT Class = 0; Class < Word(Record + 4); Class++)
+            Classes.push_back(Half(Word(Record + 8) + Class * 2));
+        Linkage->Slots.emplace_back(Word(Record), Classes);
+    }
+    return TRUE;
 }
 
 static std::string
@@ -2625,9 +2687,60 @@ HkRunPixel(
     BOOL Depth = FALSE;
     HRESULT hr;
 
-    Run->CreateResult = HkDevice->CreatePixelShader(Code->GetBufferPointer(), Code->GetBufferSize(), nullptr, &Shader);
+    ComPtr<ID3D11ClassLinkage> Linkage;
+    std::vector<ComPtr<ID3D11ClassInstance>> Instances;
+    std::vector<ID3D11ClassInstance*> Bound;
+
+    if (Own->GetNumInterfaceSlots() != 0 && FAILED(HkDevice->CreateClassLinkage(&Linkage)))
+    {
+        Run->Failure = "CreateClassLinkage failed";
+        return;
+    }
+    Run->CreateResult = HkDevice->CreatePixelShader(Code->GetBufferPointer(), Code->GetBufferSize(), Linkage.Get(), &Shader);
     if (FAILED(Run->CreateResult))
         return;
+
+    /* Each run of slots takes its classes in turn, by name so both compilers get the same choice */
+    if (Linkage != nullptr)
+    {
+        HK_LINKAGE Info;
+
+        if (!HkReadLinkage(Code, &Info))
+        {
+            Run->Failure = "no IFCE chunk";
+            return;
+        }
+        for (const auto& Slots : Info.Slots)
+        {
+            std::vector<std::string> Names;
+
+            for (UINT Class : Slots.second)
+                Names.push_back(Class < Info.Types.size() ? Info.Types[Class] : std::string());
+            std::sort(Names.begin(), Names.end());
+            for (UINT Slot = 0; Slot < Slots.first; Slot++)
+            {
+                ComPtr<ID3D11ClassInstance> Instance;
+                std::string Name = Names.empty() ? std::string() : Names[(HkClassChoice + Slot) % Names.size()];
+                HRESULT Made = E_FAIL;
+
+                for (const auto& Known : Info.Instances)
+                {
+                    if (Known.second < Info.Types.size() && Info.Types[Known.second] == Name && FAILED(Made))
+                        Made = Linkage->GetClassInstance(Known.first.c_str(), 0, &Instance);
+                }
+                if (FAILED(Made) && !Name.empty())
+                    Made = Linkage->CreateClassInstance(Name.c_str(), 0, 0, 0, 0, &Instance);
+                if (FAILED(Made))
+                {
+                    Run->Failure = "no class instance for " + Name;
+                    return;
+                }
+                Instances.push_back(Instance);
+            }
+        }
+        for (const ComPtr<ID3D11ClassInstance>& Instance : Instances)
+            Bound.push_back(Instance.Get());
+    }
     hr = HkDevice->CreateVertexShader(Feeder->GetBufferPointer(), Feeder->GetBufferSize(), nullptr, &Vertex);
     if (FAILED(hr))
     {
@@ -2734,7 +2847,7 @@ HkRunPixel(
 
     HkContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     HkContext->VSSetShader(Vertex.Get(), nullptr, 0);
-    HkContext->PSSetShader(Shader.Get(), nullptr, 0);
+    HkContext->PSSetShader(Shader.Get(), Bound.empty() ? nullptr : Bound.data(), (UINT)Bound.size());
     HkContext->Draw(HK_GRID * HK_GRID * 6, 0);
     HkContext->ClearState();
 
@@ -3462,7 +3575,7 @@ HkRender(
         return FALSE;
     }
 
-    if (RefReflection->GetNumInterfaceSlots())
+    if (RefReflection->GetNumInterfaceSlots() && Stage != HkStagePixel)
     {
         HkAddNote(Notes, "render", "skipped shader uses interfaces", FALSE);
         return FALSE;
@@ -3501,12 +3614,29 @@ HkRender(
         }
     }
 
-    for (UINT Pass = 0; Pass < 2; Pass++)
-    {
-        ID3DBlob* Code = Pass == 0 ? RefCode : TestCode;
-        ID3D11ShaderReflection* Own = Pass == 0 ? RefReflection.Get() : TestReflection.Get();
-        HK_RUN* Run = Pass == 0 ? &RefRun : &TestRun;
+    /* Shaders with interfaces render once per class choice and compare every render */
+    UINT Choices = 1;
+    HK_LINKAGE Classes;
 
+    if (RefReflection->GetNumInterfaceSlots() && HkReadLinkage(RefCode, &Classes))
+    {
+        for (const auto& Slots : Classes.Slots)
+            Choices = std::max<UINT>(Choices, (UINT)Slots.second.size());
+    }
+
+    for (UINT Pass = 0; Pass < 2 * Choices; Pass++)
+    {
+        ID3DBlob* Code = Pass % 2 == 0 ? RefCode : TestCode;
+        ID3D11ShaderReflection* Own = Pass % 2 == 0 ? RefReflection.Get() : TestReflection.Get();
+        HK_RUN* Run = Pass % 2 == 0 ? &RefRun : &TestRun;
+        HK_RUN Extra;
+
+        HkClassChoice = Pass / 2;
+        if (Pass >= 2)
+        {
+            Run = &Extra;
+            Extra.CreateResult = S_OK;
+        }
         Run->CreateResult = S_OK;
         if (Stage == HkStagePixel)
             HkRunPixel(Code, Own, RefReflection.Get(), Feeder.Get(), Run);
@@ -3521,6 +3651,22 @@ HkRender(
             HkRunCompute(Code, Own, RefReflection.Get(), Run);
         HkContext->ClearState();
         HkContext->Flush();
+
+        /* Later class choices add their outputs under their own names */
+        if (Pass >= 2)
+        {
+            HK_RUN* Into = Pass % 2 == 0 ? &RefRun : &TestRun;
+
+            if (Into->Failure.empty())
+                Into->Failure = Extra.Failure;
+            if (SUCCEEDED(Into->CreateResult))
+                Into->CreateResult = Extra.CreateResult;
+            for (HK_OUTPUT& Output : Extra.Outputs)
+            {
+                Output.Name += HkFormat(".class%u", Pass / 2);
+                Into->Outputs.push_back(Output);
+            }
+        }
     }
 
     if (FAILED(HkDevice->GetDeviceRemovedReason()))
