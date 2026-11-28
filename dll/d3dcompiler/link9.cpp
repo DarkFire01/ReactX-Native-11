@@ -1107,6 +1107,57 @@ HcGraphLinker::CheckLegacyRead(
          Register, Detail.c_str());
 }
 
+/* Source lanes a ps_2_0 instruction reads from operand Index */
+UINT
+HcGraphLinker::LegacyReadLanes(
+    _In_ UINT Token,
+    _In_reads_(Index + 1) const UINT* Operands,
+    _In_ UINT Index)
+{
+    UINT Mask = (Operands[0] & D3DSP_WRITEMASK_ALL) >> HC_LEGACY_SWIZZLE_SHIFT;
+
+    switch (Token & D3DSI_OPCODE_MASK)
+    {
+        case D3DSIO_RCP:
+        case D3DSIO_RSQ:
+        case D3DSIO_EXP:
+        case D3DSIO_LOG:
+        case D3DSIO_POW:
+        case D3DSIO_SINCOS:
+            return 0x1;
+        case D3DSIO_DP3:
+        case D3DSIO_CRS:
+        case D3DSIO_NRM:
+        case D3DSIO_M3x2:
+        case D3DSIO_M3x3:
+        case D3DSIO_M3x4:
+            return 0x7;
+        case D3DSIO_DP4:
+        case D3DSIO_M4x3:
+        case D3DSIO_M4x4:
+            return 0xF;
+        case D3DSIO_DP2ADD:
+            return Index == 3 ? 0x1 : 0x3;
+        case D3DSIO_TEXKILL:
+            return Mask;
+        case D3DSIO_TEX:
+        {
+            UINT Sampler = Operands[2] & HC_LEGACY_INDEX_MASK;
+            UINT Dimension = 0;
+
+            if (Index != 1)
+                return 0;
+            if (Token & (D3DSI_TEXLD_PROJECT | D3DSI_TEXLD_BIAS))
+                return 0xF;
+            if (Sampler < LegacySamplers.size() && LegacySamplers[Sampler].Resource < Linker->ResourceViews.size())
+                Dimension = Linker->ResourceViews[LegacySamplers[Sampler].Resource].Dimension;
+            return Dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D ? 0x3 : 0x7;
+        }
+    }
+
+    return Mask;
+}
+
 VOID
 HcGraphLinker::EmitLegacyMov(
     _In_ const HC_LINK_REG& Destination,
@@ -1479,6 +1530,9 @@ HcGraphLinker::EmitLegacyFunction(
             if (FAILED(hr))
                 return hr;
         }
+
+        for (UINT Operand = HcLegacyWritesFirst(Cursor.Opcode) ? 1 : 0; Operand < Count; Operand++)
+            CheckLegacyRead(Cursor.Operands[Operand], LegacyReadLanes(Cursor.Token, Cursor.Operands, Operand));
         EmitLegacyInstruction(Cursor.Token, Cursor.Operands, Count);
     }
 

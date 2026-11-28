@@ -378,6 +378,7 @@ private:
     VOID EmitPositionOffset(_In_ const HC_LINK_REG& Source);
     VOID EmitLegacyInstruction(_In_ UINT Token, _In_reads_(Count) const UINT* Operands, _In_ UINT Count);
     VOID CheckLegacyRead(_In_ UINT Source, _In_ UINT Lanes);
+    UINT LegacyReadLanes(_In_ UINT Token, _In_reads_(Index + 1) const UINT* Operands, _In_ UINT Index);
 
     HcFunctionLinker* Linker;
     const HC_LINK_PROFILE* Profile = nullptr;
