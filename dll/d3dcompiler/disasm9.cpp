@@ -591,10 +591,12 @@ HcSm2PrintMinPrecision(
 {
     UINT Precision = (Token >> 14) & 3;
 
-    if (Precision == 1)
-        Out->Printf(" {min16f}");
-    else if (Precision == 2)
-        Out->Printf(" {min2_8f}");
+    if (Precision != 1 && Precision != 2)
+        return;
+
+    Out->SetColor(HcColorComment);
+    Out->Printf(Precision == 1 ? " {min16f}" : " {min2_8f}");
+    Out->UnsetColor();
 }
 
 static VOID
@@ -606,6 +608,11 @@ HcSm2PrintRegister(
     HcDisasmText* Out = State->Out;
     UINT Number = Token & 0x7FF;
     UINT Type = ((Token >> 28) & 7) | ((Token >> 8) & 0x18);
+    static const UINT Nested = 0;
+
+    /* Without the parameter bit the token names no known register */
+    if (!(Token & 0x80000000))
+        Type = MAXUINT;
 
     switch (Type)
     {
@@ -661,7 +668,7 @@ HcSm2PrintRegister(
         UINT Index = Relative != nullptr ? *Relative : (0x80000000u | (D3DSPR_ADDR << 28));
 
         Out->Printf("[");
-        HcSm2PrintRegister(State, Index, nullptr);
+        HcSm2PrintRegister(State, Index, &Nested);
         HcSm2PrintSwizzle(Out, Index);
         Out->Printf("]");
     }
@@ -1362,17 +1369,38 @@ HcDisassembleSm2(
 VOID
 HcPrintLegacyMapping(
     _Inout_ HcDisasmText* Out,
-    _In_reads_bytes_(Size) const BYTE* Chunk,
-    _In_ UINT Size)
+    _In_reads_bytes_(Available) const BYTE* Source,
+    _In_ UINT Available)
 {
     static const char* const Conversions[] = { " FLT", "BOOL", " INT", "UINT", "UNKN" };
-    USHORT Constants = HcReadUshort(Chunk + 16);
-    USHORT Integers = HcReadUshort(Chunk + 20);
-    USHORT Booleans = HcReadUshort(Chunk + 24);
-    USHORT Samplers = HcReadUshort(Chunk + 28);
-    USHORT Runtime = HcReadUshort(Chunk + 32);
+    static const UINT EntrySizes[] = { 12, 8, 8, 4, 4 };
+    std::vector<BYTE> Copy;
+    const BYTE* Chunk;
+    UINT64 Needed = 36;
+    USHORT Constants;
+    USHORT Integers;
+    USHORT Booleans;
+    USHORT Samplers;
+    USHORT Runtime;
 
-    UNREFERENCED_PARAMETER(Size);
+    /* Tables may point anywhere a 16 bit offset reaches; whatever lies past the container reads as zero */
+    Copy.assign(Source, Source + std::min<UINT>(Available, 36));
+    Copy.resize(36, 0);
+    for (UINT Table = 0; Table < 5; Table++)
+    {
+        UINT64 End = HcReadUshort(Copy.data() + 18 + 4 * Table) + (UINT64)HcReadUshort(Copy.data() + 16 + 4 * Table) * EntrySizes[Table];
+
+        Needed = std::max(Needed, End);
+    }
+    Copy.assign(Source, Source + std::min<UINT64>(Available, Needed));
+    Copy.resize((SIZE_T)Needed, 0);
+    Chunk = Copy.data();
+
+    Constants = HcReadUshort(Chunk + 16);
+    Integers = HcReadUshort(Chunk + 20);
+    Booleans = HcReadUshort(Chunk + 24);
+    Samplers = HcReadUshort(Chunk + 28);
+    Runtime = HcReadUshort(Chunk + 32);
 
     if (Constants != 0 || Booleans != 0 || Integers != 0)
     {

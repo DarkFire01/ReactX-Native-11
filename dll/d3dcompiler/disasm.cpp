@@ -123,7 +123,8 @@ HcDisassembleShader(
             UINT Minor = Version & 0xF;
 
             Job->Code = Code;
-            Job->CodeSize = CodeSize;
+            /* Like the system disassembler, code may run on past its chunk into the rest of the container */
+            Job->CodeSize = (UINT)(Job->Container.GetBase() + Job->Container.GetTotalSize() - Code);
             Job->Sm51 = Major > 5 || (Major == 5 && Minor != 0);
         }
         Out->RangeRegisters = Job->Sm51;
@@ -406,7 +407,7 @@ D3DGetTraceInstructionOffsets(
     if (!Container.Lookup(HC_TAG_SHEX, &Code, &CodeSize) && !Container.Lookup(HC_TAG_SHDR, &Code, &CodeSize))
         return E_FAIL;
 
-    hr = Reader.Open(Code, CodeSize);
+    hr = Reader.Open(Code, (UINT)(Container.GetBase() + Container.GetTotalSize() - Code));
     if (FAILED(hr))
         return hr;
 

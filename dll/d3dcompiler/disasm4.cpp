@@ -2381,29 +2381,46 @@ HcPrintTessellation(
     Out->Printf("//\n");
 }
 
+/* Reads that stay inside the container; anything outside comes back as zero */
+struct HC_BOUNDED_VIEW
+{
+    const BYTE* Base;
+    const BYTE* End;
+
+    BOOL Inside(_In_ UINT64 Offset, _In_ UINT Width) const
+    {
+        return Offset + Width <= (UINT64)(End - Base);
+    }
+    UINT Uint(_In_ UINT64 Offset) const
+    {
+        return Inside(Offset, 4) ? HcReadUint(Base + Offset) : 0;
+    }
+    USHORT Ushort(_In_ UINT64 Offset) const
+    {
+        return Inside(Offset, 2) ? HcReadUshort(Base + Offset) : 0;
+    }
+    std::string Text(_In_ UINT64 Offset) const
+    {
+        if (!Inside(Offset, 1))
+            return std::string();
+        return std::string(reinterpret_cast<const char*>(Base + Offset), strnlen(reinterpret_cast<const char*>(Base + Offset), End - Base - (SIZE_T)Offset));
+    }
+};
+
 static VOID
 HcPrintInterfaces(
     _Inout_ HcDisasmText* Out,
-    _In_reads_bytes_(Size) const BYTE* Chunk,
-    _In_ UINT Size)
+    _In_ const HC_BOUNDED_VIEW* View)
 {
-    UINT InstanceCount;
-    UINT TypeCount;
-    UINT SlotRecords;
-    const BYTE* Types;
-    const BYTE* Instances;
-    const BYTE* Slots;
+    UINT InstanceCount = View->Uint(0);
+    UINT TypeCount = View->Uint(4);
+    UINT SlotRecords = View->Uint(8);
+    UINT64 Instances = View->Uint(16);
+    UINT64 Types = View->Uint(20);
+    UINT64 Slots = View->Uint(24);
+    UINT64 Limit = View->End - View->Base;
     UINT FirstSlot = 0;
     UINT NextSlot = 0;
-
-    UNREFERENCED_PARAMETER(Size);
-
-    InstanceCount = HcReadUint(Chunk);
-    TypeCount = HcReadUint(Chunk + 4);
-    SlotRecords = HcReadUint(Chunk + 8);
-    Instances = Chunk + HcReadUint(Chunk + 16);
-    Types = Chunk + HcReadUint(Chunk + 20);
-    Slots = Chunk + HcReadUint(Chunk + 24);
 
     Out->SetColor(HcColorComment);
     Out->Printf("//\n");
@@ -2411,12 +2428,12 @@ HcPrintInterfaces(
     Out->Printf("//\n");
     Out->Printf("// Name                             ID CB Stride Texture Sampler\n");
     Out->Printf("// ------------------------------ ---- --------- ------- -------\n");
-    for (UINT Index = 0; Index < TypeCount; Index++)
+    for (UINT Index = 0; Index < TypeCount && Types + 12ull * Index < Limit; Index++)
     {
-        const BYTE* Entry = Types + 12 * Index;
+        UINT64 Entry = Types + 12ull * Index;
 
-        Out->Printf("// %-30s %4u %9u %7u %7u\n", reinterpret_cast<const char*>(Chunk + HcReadUint(Entry)), Index,
-                    HcReadUshort(Entry + 6), HcReadUshort(Entry + 8), HcReadUshort(Entry + 10));
+        Out->Printf("// %-30s %4u %9u %7u %7u\n", View->Text(View->Uint(Entry)).c_str(), Index, View->Ushort(Entry + 6),
+                    View->Ushort(Entry + 8), View->Ushort(Entry + 10));
     }
 
     if (InstanceCount != 0)
@@ -2426,49 +2443,49 @@ HcPrintInterfaces(
         Out->Printf("//\n");
         Out->Printf("// Name                        Type CB CB Offset Texture Sampler\n");
         Out->Printf("// --------------------------- ---- -- --------- ------- -------\n");
-        for (UINT Index = 0; Index < InstanceCount; Index++)
+        for (UINT Index = 0; Index < InstanceCount && Instances + 16ull * Index < Limit; Index++)
         {
-            const BYTE* Entry = Instances + 16 * Index;
-            const char* Name = reinterpret_cast<const char*>(Chunk + HcReadUint(Entry));
-            USHORT Count = HcReadUshort(Entry + 6);
+            UINT64 Entry = Instances + 16ull * Index;
+            std::string Name = View->Text(View->Uint(Entry));
+            USHORT Count = View->Ushort(Entry + 6);
             char Label[512];
 
             if (Count == 1)
-                _snprintf_s(Label, _TRUNCATE, "%s", Name);
+                _snprintf_s(Label, _TRUNCATE, "%s", Name.c_str());
             else
-                _snprintf_s(Label, _TRUNCATE, "%s[%u]", Name, Count);
+                _snprintf_s(Label, _TRUNCATE, "%s[%u]", Name.c_str(), Count);
 
-            Out->Printf("// %-27s %4u ", Label, HcReadUshort(Entry + 4));
-            if (HcReadUshort(Entry + 8) == 0xFFFF)
+            Out->Printf("// %-27s %4u ", Label, View->Ushort(Entry + 4));
+            if (View->Ushort(Entry + 8) == 0xFFFF)
                 Out->Printf(" -         - ");
             else
-                Out->Printf("%2u %9u ", HcReadUshort(Entry + 8), HcReadUshort(Entry + 10));
-            if (HcReadUshort(Entry + 12) == 0xFFFF)
+                Out->Printf("%2u %9u ", View->Ushort(Entry + 8), View->Ushort(Entry + 10));
+            if (View->Ushort(Entry + 12) == 0xFFFF)
                 Out->Printf("      - ");
             else
-                Out->Printf("%7u ", HcReadUshort(Entry + 12));
-            if (HcReadUshort(Entry + 14) == 0xFFFF)
+                Out->Printf("%7u ", View->Ushort(Entry + 12));
+            if (View->Ushort(Entry + 14) == 0xFFFF)
                 Out->Printf("      -\n");
             else
-                Out->Printf("%7u\n", HcReadUshort(Entry + 14));
+                Out->Printf("%7u\n", View->Ushort(Entry + 14));
         }
     }
 
     Out->Printf("//\n");
-    Out->Printf("// Interface slots, %u total:\n", HcReadUint(Chunk + 12));
+    Out->Printf("// Interface slots, %u total:\n", View->Uint(12));
     Out->Printf("//\n");
     Out->Printf("//             Slots\n");
     Out->Printf("// +----------+---------+---------------------------------------\n");
-    for (UINT Record = 0; Record < SlotRecords; Record++)
+    for (UINT Record = 0; Record < SlotRecords && Slots + 16ull * Record < Limit; Record++)
     {
-        const BYTE* Entry = Slots + 16 * Record;
-        UINT Span = HcReadUint(Entry);
-        UINT Count = HcReadUint(Entry + 4);
-        const BYTE* TypeIds = Chunk + HcReadUint(Entry + 8);
-        const BYTE* TableIds = Chunk + HcReadUint(Entry + 12);
+        UINT64 Entry = Slots + 16ull * Record;
+        UINT Span = View->Uint(Entry);
+        UINT Count = View->Uint(Entry + 4);
+        UINT64 TypeIds = View->Uint(Entry + 8);
+        UINT64 TableIds = View->Uint(Entry + 12);
         UINT Row = 0;
 
-        while (Row < Count)
+        while (Row < Count && TypeIds + 2ull * Row < Limit)
         {
             UINT Column;
             UINT RowEnd;
@@ -2481,11 +2498,11 @@ HcPrintInterfaces(
                 Out->Printf("// | Type ID  |%4u-%-4u|", FirstSlot, FirstSlot + Span - 1);
 
             for (Column = Row; Column < Count && Column - Row < 8; Column++)
-                Out->Printf("%-5u", HcReadUshort(TypeIds + 2 * Column));
+                Out->Printf("%-5u", View->Ushort(TypeIds + 2ull * Column));
 
             Out->Printf("\n// | Table ID |         |");
             for (Column = Row; Column < Count && Column - Row < 8; Column++)
-                Out->Printf("%-5u", HcReadUint(TableIds + 4 * Column));
+                Out->Printf("%-5u", View->Uint(TableIds + 4ull * Column));
             Out->Printf("\n");
 
             /* The running slot number advances once per printed row */
@@ -2518,7 +2535,7 @@ HcPrintSecondaryShaders(
             return E_FAIL;
 
         Out->SetColor(HcColorComment);
-        HcPrintLegacyMapping(Out, Chunk, Size);
+        HcPrintLegacyMapping(Out, Chunk, (UINT)(Job->Container.GetBase() + Job->Container.GetTotalSize() - Chunk));
         Out->UnsetColor();
 
         Start = Size >= 16 ? HcReadUint(Chunk + 12) : MAXUINT;
@@ -2631,7 +2648,11 @@ HcDisassembleSm4(
     if (!Out->InstructionOnly)
     {
         if (Job->Container.Lookup(HC_TAG_IFCE, &Data, &Size))
-            HcPrintInterfaces(Out, Data, Size);
+        {
+            HC_BOUNDED_VIEW View = { Data, Job->Container.GetBase() + Job->Container.GetTotalSize() };
+
+            HcPrintInterfaces(Out, &View);
+        }
 
         hr = HcPrintSecondaryShaders(Out, Job, HC_TAG_AON9, "Level9");
         if (FAILED(hr))

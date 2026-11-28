@@ -222,8 +222,9 @@ HcDisassembleSm2(
     _In_reads_bytes_(Bytes) const BYTE* Data,
     _In_ SIZE_T Bytes);
 
+/* Available counts the bytes from Chunk to the end of the container */
 VOID
 HcPrintLegacyMapping(
     _Inout_ HcDisasmText* Out,
-    _In_reads_bytes_(Size) const BYTE* Chunk,
-    _In_ UINT Size);
+    _In_reads_bytes_(Available) const BYTE* Chunk,
+    _In_ UINT Available);

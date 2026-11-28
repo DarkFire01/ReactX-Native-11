@@ -65,6 +65,20 @@ HcRangeInside(
     return Last >= First && Last <= (UINT_PTR)End;
 }
 
+/* Rejects tables whose last entry would start past the end, before anything is allocated for them */
+static BOOL
+HcTableFits(
+    _In_ const BYTE* Table,
+    _In_ UINT Stride,
+    _In_ UINT Count,
+    _In_ const BYTE* End)
+{
+    if (Stride == 0)
+        return Count <= 0x10000;
+
+    return (UINT_PTR)Table + (UINT64)Stride * (Count - 1) < (UINT_PTR)End && Table < End;
+}
+
 static HRESULT
 HcReadType(
     _In_ const HC_RDEF_LAYOUT* Layout,
@@ -229,6 +243,9 @@ HcReadBuffer(
     {
         const BYTE* Variables = Base + HcReadUint(Entry + 8);
 
+        if (!HcTableFits(Variables, Layout->VariableStride, Buffer->VariableCount, Span->End))
+            return E_FAIL;
+
         Buffer->Variables.resize(Buffer->VariableCount);
         for (UINT Index = 0; Index < Buffer->VariableCount; Index++)
         {
@@ -284,6 +301,9 @@ HcReadResourceDefinition(
     if (BufferCount != 0)
     {
         const BYTE* Buffers = Chunk + Layout.Header[1];
+
+        if (!HcTableFits(Buffers, Layout.BufferStride, BufferCount, End))
+            return E_FAIL;
 
         Summary->Buffers.resize(BufferCount);
         for (UINT Index = 0; Index < BufferCount; Index++)
@@ -593,7 +613,7 @@ HcSummarizeFunction(
     if (Data + 4 > End || Size < 4 || HcReadUshort(Data + 2) != 0xFFF0)
         return E_FAIL;
 
-    hr = HcScanDeclarations(Data, Size, Summary);
+    hr = HcScanDeclarations(Data, (UINT)(End - Data), Summary);
     if (FAILED(hr))
         return hr;
 
@@ -661,7 +681,7 @@ HcSummarizeShader(
     if (Data + 4 > End)
         return E_FAIL;
 
-    hr = HcScanDeclarations(Data, Size, Summary);
+    hr = HcScanDeclarations(Data, (UINT)(End - Data), Summary);
     if (FAILED(hr))
         return hr;
 
