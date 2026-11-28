@@ -423,17 +423,72 @@ HcCountUses(
     return Uses;
 }
 
-/* a * b + c becomes mad when the product feeds nothing else */
+/* Program order positions of instructions and of the values they and phis define */
+static VOID
+HcNumberBlock(
+    _In_ HcIr& Ir,
+    _In_ UINT Block,
+    _Inout_ std::vector<UINT>& InstPos,
+    _Inout_ std::vector<UINT>& ValuePos,
+    _Inout_ UINT& Next)
+{
+    if (Block == HC_NONE)
+        return;
+
+    for (UINT Node : Ir.Blocks[Block].Nodes)
+    {
+        HC_IR_NODE& Entry = Ir.Nodes[Node];
+
+        if (Entry.Kind == HcNodeInst)
+        {
+            const HC_IR_INST& Inst = Ir.Insts[Entry.Inst];
+
+            InstPos[Entry.Inst] = Next;
+            for (UINT Lane = 0; Lane < Inst.Width && Lane < 4; Lane++)
+            {
+                if (Inst.Result[Lane] != HC_NONE)
+                    ValuePos[Inst.Result[Lane]] = Next;
+            }
+            Next++;
+        }
+        else if (Entry.Kind == HcNodeIf)
+        {
+            HcNumberBlock(Ir, Entry.Then, InstPos, ValuePos, Next);
+            HcNumberBlock(Ir, Entry.Else, InstPos, ValuePos, Next);
+            for (HC_IR_PHI& Phi : Entry.Phis)
+                ValuePos[Phi.Result] = Next;
+            Next++;
+        }
+        else if (Entry.Kind == HcNodeLoop)
+        {
+            for (HC_IR_PHI& Phi : Entry.Phis)
+                ValuePos[Phi.Result] = Next;
+            Next++;
+            HcNumberBlock(Ir, Entry.Body, InstPos, ValuePos, Next);
+            for (HC_IR_PHI& Phi : Entry.ExitPhis)
+                ValuePos[Phi.Result] = Next;
+            Next++;
+        }
+    }
+}
+
+/*
+ * Regroups chains of float adds or multiplies the way the reference does: literals are combined
+ * or moved to the outer operation, and a repeated operand is paired with itself.
+ */
 static BOOL
-HcFormMad(
-    _Inout_ HcIr& Ir,
-    _In_ BOOL Integer)
+HcReassociate(
+    _Inout_ HcIr& Ir)
 {
     std::vector<UINT> Uses = HcCountUses(Ir);
+    std::vector<UINT> InstPos(Ir.Insts.size(), 0);
+    std::vector<UINT> ValuePos(Ir.Values.size(), 0);
+    std::vector<BOOL> Touched(Ir.Insts.size(), FALSE);
     BOOL Changed = FALSE;
-    HC_IR_OP AddOp = Integer ? HcIrIAdd : HcIrAdd;
-    HC_IR_OP MulOp = Integer ? HcIrIMul : HcIrMul;
-    HC_IR_OP MadOp = Integer ? HcIrIMad : HcIrMad;
+    UINT Next = 1;
+
+    HcNumberBlock(Ir, Ir.Entry, InstPos, ValuePos, Next);
+    HcNumberBlock(Ir, Ir.PatchEntry, InstPos, ValuePos, Next);
 
     HcWalkAll(Ir, [&](UINT Node) {
         HC_IR_NODE& Entry = Ir.Nodes[Node];
@@ -441,55 +496,276 @@ HcFormMad(
         if (Entry.Kind != HcNodeInst)
             return;
 
-        HC_IR_INST& Add = Ir.Insts[Entry.Inst];
-        if (Add.Op != AddOp || Add.Dead || (Add.Flags & HC_INST_PRECISE))
+        UINT OuterId = Entry.Inst;
+        HC_IR_INST& Outer = Ir.Insts[OuterId];
+        UINT Width = Outer.Width;
+
+        if ((Outer.Op != HcIrAdd && Outer.Op != HcIrMul) || Outer.Dead || (Outer.Flags & HC_INST_PRECISE))
             return;
 
-        UINT Width = Add.Width;
-        INT Side = -1;
-
-        /* Pick one operand position where every lane is a single use product */
-        for (INT Try = 0; Try < 2 && Side < 0; Try++)
-        {
-            BOOL Fits = TRUE;
-
-            for (UINT Lane = 0; Lane < Width && Fits; Lane++)
-            {
-                UINT Value = Ir.Resolve(Add.Args[Try * Width + Lane]);
-                const HC_IR_VALUE& Info = Ir.Values[Value];
-
-                if (Info.Kind != HcValueInst || Ir.Insts[Info.Inst].Op != MulOp || Ir.Insts[Info.Inst].Dead ||
-                    Uses[Value] != 1)
-                {
-                    Fits = FALSE;
-                }
-            }
-
-            if (Fits)
-                Side = Try;
-        }
-
-        if (Side < 0)
-            return;
-
-        std::vector<UINT> Args(Width * 3);
         for (UINT Lane = 0; Lane < Width; Lane++)
         {
-            UINT Value = Ir.Resolve(Add.Args[Side * Width + Lane]);
-            const HC_IR_VALUE& Info = Ir.Values[Value];
-            HC_IR_INST& Mul = Ir.Insts[Info.Inst];
+            for (UINT Side = 0; Side < 2; Side++)
+            {
+                UINT Value = Ir.Resolve(Outer.Args[Side * Width + Lane]);
+                const HC_IR_VALUE& Info = Ir.Values[Value];
 
-            Args[Lane] = Mul.Args[Info.Lane];
-            Args[Width + Lane] = Mul.Args[Mul.Width + Info.Lane];
-            Args[2 * Width + Lane] = Add.Args[(1 - Side) * Width + Lane];
+                if (Touched[OuterId] || Info.Kind != HcValueInst || Info.Inst == OuterId)
+                    continue;
+
+                HC_IR_INST& Inner = Ir.Insts[Info.Inst];
+                if (Inner.Op != Outer.Op || Inner.Dead || Touched[Info.Inst] || (Inner.Flags & HC_INST_PRECISE))
+                    continue;
+
+                UINT& First = Inner.Args[Info.Lane];
+                UINT& Second = Inner.Args[Inner.Width + Info.Lane];
+                UINT& Other = Outer.Args[(1 - Side) * Width + Lane];
+                BOOL FirstConst = Ir.IsConst(First);
+                BOOL SecondConst = Ir.IsConst(Second);
+                BOOL OtherConst = Ir.IsConst(Other);
+                BOOL Done = FALSE;
+
+                /* Combining literals leaves the inner operation alone; the other forms rewrite it */
+                if ((FirstConst && SecondConst) || (Uses[Value] != 1 && !((FirstConst || SecondConst) && OtherConst)))
+                    continue;
+
+                if (FirstConst || SecondConst)
+                {
+                    UINT& Literal = FirstConst ? First : Second;
+                    UINT Variable = FirstConst ? Second : First;
+
+                    if (OtherConst)
+                    {
+                        UINT Bits[2] = { Ir.ConstBits(Literal), Ir.ConstBits(Other) };
+                        UINT Folded;
+
+                        if (!HcFoldLane(Outer.Op, Bits, 2, &Folded))
+                            continue;
+                        Outer.Args[Side * Width + Lane] = Variable;
+                        Other = Ir.Constant(Folded);
+                        Uses[Ir.Resolve(Variable)]++;
+                        Uses[Value]--;
+                        Done = TRUE;
+                    }
+                    else if (ValuePos[Ir.Resolve(Other)] < InstPos[Info.Inst])
+                    {
+                        std::swap(Literal, Other);
+                        Done = TRUE;
+                    }
+                }
+                else if (!OtherConst)
+                {
+                    UINT Match = Ir.Resolve(Other);
+
+                    if (Ir.Resolve(First) == Match && Ir.Resolve(Second) != Match)
+                    {
+                        std::swap(Second, Other);
+                        Done = TRUE;
+                    }
+                    else if (Ir.Resolve(Second) == Match && Ir.Resolve(First) != Match)
+                    {
+                        std::swap(First, Other);
+                        Done = TRUE;
+                    }
+                }
+
+                if (!Done)
+                    continue;
+
+                /* Keep a literal operand last like the lowering does */
+                if (Ir.IsConst(Outer.Args[Lane]) && !Ir.IsConst(Outer.Args[Width + Lane]))
+                    std::swap(Outer.Args[Lane], Outer.Args[Width + Lane]);
+                Touched[OuterId] = TRUE;
+                Touched[Info.Inst] = TRUE;
+                Changed = TRUE;
+            }
+        }
+    });
+
+    return Changed;
+}
+
+/* The two factors a mad takes from an add operand, when it has a form that folds */
+static BOOL
+HcMadFactors(
+    _In_ HcIr& Ir,
+    _In_ UINT Value,
+    _In_ BOOL Integer,
+    _Out_ UINT* Left,
+    _Out_ UINT* Right)
+{
+    const HC_IR_VALUE& Info = Ir.Values[Value];
+    BOOL Negate = FALSE;
+
+    *Left = HC_NONE;
+    *Right = HC_NONE;
+    if (Info.Kind != HcValueInst)
+        return FALSE;
+
+    const HC_IR_INST* Source = &Ir.Insts[Info.Inst];
+    UINT Lane = Info.Lane;
+
+    /* a - (b + b) takes a doubled factor of -2 */
+    if (!Integer && Source->Op == HcIrNeg && !Source->Dead)
+    {
+        const HC_IR_VALUE& Inner = Ir.Values[Ir.Resolve(Source->Args[Lane])];
+
+        if (Inner.Kind != HcValueInst || Ir.Insts[Inner.Inst].Op != HcIrAdd)
+            return FALSE;
+        Source = &Ir.Insts[Inner.Inst];
+        Lane = Inner.Lane;
+        Negate = TRUE;
+    }
+
+    if (Source->Dead || (Source->Flags & HC_INST_PRECISE))
+        return FALSE;
+
+    UINT First = Ir.Resolve(Source->Args[Lane]);
+    UINT Second = Ir.Resolve(Source->Args[Source->Width + Lane]);
+
+    if (!Negate && Source->Op == (Integer ? HcIrIMul : HcIrMul))
+    {
+        *Left = First;
+        *Right = Second;
+        return TRUE;
+    }
+
+    if (Source->Op == (Integer ? HcIrIAdd : HcIrAdd) && First == Second)
+    {
+        const HC_IR_VALUE& Doubled = Ir.Values[First];
+
+        /* -b + -b folds the negation into the literal */
+        if (!Integer && Doubled.Kind == HcValueInst && Ir.Insts[Doubled.Inst].Op == HcIrNeg &&
+            !Ir.Insts[Doubled.Inst].Dead)
+        {
+            First = Ir.Resolve(Ir.Insts[Doubled.Inst].Args[Doubled.Lane]);
+            Negate = !Negate;
+        }
+        *Left = First;
+        *Right = Integer ? Ir.Constant(2) : Ir.Float(Negate ? -2.0f : 2.0f);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * a + b * c and a + (b + b) become mad lane by lane even when the product has other readers,
+ * the way the reference does. Lanes that do not fold stay in an add of their own.
+ */
+static BOOL
+HcFormMad(
+    _Inout_ HcIr& Ir,
+    _In_ BOOL Integer)
+{
+    BOOL Changed = FALSE;
+    HC_IR_OP AddOp = Integer ? HcIrIAdd : HcIrAdd;
+    HC_IR_OP MadOp = Integer ? HcIrIMad : HcIrMad;
+
+    for (UINT Block = 0; Block < Ir.Blocks.size(); Block++)
+    {
+        std::vector<UINT> Nodes;
+
+        for (UINT Node : Ir.Blocks[Block].Nodes)
+        {
+            Nodes.push_back(Node);
+            if (Ir.Nodes[Node].Kind != HcNodeInst)
+                continue;
+
+            UINT AddId = Ir.Nodes[Node].Inst;
+            if (Ir.Insts[AddId].Op != AddOp || Ir.Insts[AddId].Dead || (Ir.Insts[AddId].Flags & HC_INST_PRECISE))
+                continue;
+
+            UINT Width = Ir.Insts[AddId].Width;
+            std::vector<UINT> Fused;
+            std::vector<UINT> Kept;
+            std::vector<UINT> MadArgs[3];
+
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                const HC_IR_INST& Add = Ir.Insts[AddId];
+                UINT Left = HC_NONE;
+                UINT Right = HC_NONE;
+                INT Side = -1;
+
+                for (UINT Try = 0; Try < 2 && Side < 0; Try++)
+                {
+                    if (HcMadFactors(Ir, Ir.Resolve(Add.Args[Try * Width + Lane]), Integer, &Left, &Right))
+                        Side = (INT)Try;
+                }
+
+                if (Side < 0)
+                {
+                    Kept.push_back(Lane);
+                    continue;
+                }
+
+                Fused.push_back(Lane);
+                MadArgs[0].push_back(Left);
+                MadArgs[1].push_back(Right);
+                MadArgs[2].push_back(Add.Args[(1 - Side) * Width + Lane]);
+            }
+
+            if (Fused.empty())
+                continue;
+
+            UINT MadId = AddId;
+            if (!Kept.empty())
+            {
+                UINT MadNode;
+                UINT Result[4] = { HC_NONE, HC_NONE, HC_NONE, HC_NONE };
+                std::vector<UINT> Args;
+
+                MadId = Ir.NewInst(MadOp, (UINT)Fused.size());
+                Ir.Insts[MadId].Flags = Ir.Insts[AddId].Flags;
+                MadNode = Ir.NewNode(HcNodeInst);
+                Ir.Nodes[MadNode].Inst = MadId;
+                Nodes.push_back(MadNode);
+
+                /* The add keeps only the lanes that did not fold */
+                HC_IR_INST& Add = Ir.Insts[AddId];
+                for (UINT Operand = 0; Operand < 2; Operand++)
+                {
+                    for (UINT Lane : Kept)
+                        Args.push_back(Add.Args[Operand * Width + Lane]);
+                }
+                for (UINT Index = 0; Index < Kept.size(); Index++)
+                {
+                    Result[Index] = Add.Result[Kept[Index]];
+                    if (Result[Index] != HC_NONE)
+                        Ir.Values[Result[Index]].Lane = Index;
+                }
+                for (UINT Index = 0; Index < Fused.size(); Index++)
+                {
+                    UINT Value = Add.Result[Fused[Index]];
+
+                    Ir.Insts[MadId].Result[Index] = Value;
+                    if (Value != HC_NONE)
+                    {
+                        Ir.Values[Value].Inst = MadId;
+                        Ir.Values[Value].Lane = Index;
+                    }
+                }
+                Add.Args = Args;
+                Add.Width = (UINT)Kept.size();
+                Add.ArgWidth[0] = Add.ArgWidth[1] = (UCHAR)Kept.size();
+                memcpy(Add.Result, Result, sizeof(Result));
+            }
+
+            HC_IR_INST& Mad = Ir.Insts[MadId];
+            UCHAR Count = (UCHAR)Fused.size();
+
+            Mad.Op = MadOp;
+            Mad.Args.clear();
+            for (UINT Operand = 0; Operand < 3; Operand++)
+                Mad.Args.insert(Mad.Args.end(), MadArgs[Operand].begin(), MadArgs[Operand].end());
+            Mad.ArgCount = 3;
+            Mad.ArgWidth[0] = Mad.ArgWidth[1] = Mad.ArgWidth[2] = Count;
+            Changed = TRUE;
         }
 
-        Add.Op = MadOp;
-        Add.Args = Args;
-        Add.ArgCount = 3;
-        Add.ArgWidth[0] = Add.ArgWidth[1] = Add.ArgWidth[2] = (UCHAR)Width;
-        Changed = TRUE;
-    });
+        Ir.Blocks[Block].Nodes = Nodes;
+    }
 
     return Changed;
 }
@@ -509,6 +785,9 @@ HcOptimize(
 
     if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
     {
+        Rounds = 0;
+        while (HcReassociate(Ir) && Rounds++ < 64)
+            HcRemoveDeadCode(Ir);
         if (HcFormMad(Ir, FALSE))
             HcRemoveDeadCode(Ir);
         if (HcFormMad(Ir, TRUE))

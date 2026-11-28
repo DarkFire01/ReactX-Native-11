@@ -603,7 +603,7 @@ HcCodegen::FoldModifiers(VOID)
     }
 }
 
-/* x - a * b becomes mad with a negated factor once negation is a source modifier */
+/* x - a * b becomes mad with a negated factor once negation is a source modifier, even with other readers */
 VOID
 HcCodegen::NegatedMads(VOID)
 {
@@ -652,7 +652,7 @@ HcCodegen::NegatedMads(VOID)
                 UINT Value = Add.Args[Side * Width + Lane];
                 const HC_IR_VALUE& Info = Ir.Values[Value];
 
-                if (Add.Mods[Side * Width + Lane] != HC_MOD_NEG || Info.Kind != HcValueInst || Count[Value] != 1)
+                if (Add.Mods[Side * Width + Lane] != HC_MOD_NEG || Info.Kind != HcValueInst || Count[Value] == 0)
                     Fits = FALSE;
                 else if (Ir.Insts[Info.Inst].Op != HcIrMul || Ir.Insts[Info.Inst].Dead || Ir.Insts[Info.Inst].Saturate)
                     Fits = FALSE;
@@ -689,15 +689,12 @@ HcCodegen::NegatedMads(VOID)
                 BOOL Used = FALSE;
 
                 /* The product dies once nothing else reads any of its lanes */
+                Count[Add.Args[Side * Width + Lane]]--;
                 for (UINT Other = 0; Other < Mul.Width; Other++)
                 {
-                    if (Mul.Result[Other] != HC_NONE && Mul.Result[Other] != Add.Args[Side * Width + Lane] &&
-                        Count[Mul.Result[Other]] != 0)
-                    {
+                    if (Mul.Result[Other] != HC_NONE && Count[Mul.Result[Other]] != 0)
                         Used = TRUE;
-                    }
                 }
-                Count[Add.Args[Side * Width + Lane]] = 0;
                 if (!Used)
                     Mul.Dead = TRUE;
             }
@@ -2671,12 +2668,12 @@ HcCodegen::EmitOp(
                                   D3D10_SB_OPERAND_4_COMPONENT_MASK_X);
             Instruction.push_back(ResourceSlot(Resource));
             {
-                std::vector<UINT> Address = Operand(0);
+                std::vector<UINT> Coords = Operand(0);
 
-                if (Address.size() == 1)
-                    SourceScalar(Address[0]);
+                if (Coords.size() == 1)
+                    SourceScalar(Coords[0]);
                 else
-                    Source(Address, Linear((UINT)Address.size()), 0, FALSE);
+                    Source(Coords, Linear((UINT)Coords.size()), 0, FALSE);
             }
             for (UINT Extra = 1; Extra < Inst.ArgCount; Extra++)
                 SourceScalar(Operand(Extra)[0]);

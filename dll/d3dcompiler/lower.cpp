@@ -3536,7 +3536,6 @@ HcLowerer::Method(
                 std::vector<HC_VALUES> Operands;
                 BOOL Want = Node->Args.size() > 2 + Values;
                 HC_IR_INST Inst;
-                UINT Id;
 
                 Inst.Op = Want || Op == HcIntrinsicInterlockedExchange ? HcIrImmAtomic : HcIrAtomic;
                 Inst.Width = Inst.Op == HcIrImmAtomic ? 1 : 0;
