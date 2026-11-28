@@ -2485,9 +2485,11 @@ HcLowerer::Pow(
             return Lanes(HcIrSqrt, Base);
     }
 
-    /* The log based expansion only works for bases that are never negative */
+    /* The log based expansion only works for bases that are never negative; the optimizer is what checks */
     for (UINT Value : Base)
     {
+        if (Model.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION)
+            break;
         if (!NonNegative(Value, 0))
         {
             if (PowWarnings.insert(std::make_pair(Location.Line, Location.Column)).second)
