@@ -534,6 +534,11 @@ BOOL
 HcBufferStartsRegister(
     _In_ const HC_TYPE* Type);
 
+/* Shader models 1 to 3 start every value in a register of its own; set for the compile on this thread */
+VOID
+HcSetLegacyLayout(
+    _In_ BOOL Legacy);
+
 /* Bytes the type takes in a constant buffer (last register not padded) */
 UINT
 HcBufferSize(

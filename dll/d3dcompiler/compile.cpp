@@ -234,6 +234,7 @@ HcCompileShader(
     HRESULT hr;
 
     Diag.SetWarningsAreErrors((Target.Flags1 & D3DCOMPILE_WARNINGS_ARE_ERRORS) != 0);
+    HcSetLegacyLayout(Target.LegacyMajor != 0);
     if (Target.Upgraded)
         Diag.Warning(nullptr, 3561, "ps_1_x is no longer supported; using ps_2_0");
 
@@ -314,6 +315,7 @@ HcCompileShader(
     if (ppErrorMsgs != nullptr)
         Diag.ToBlob(ppErrorMsgs);
 
+    HcSetLegacyLayout(FALSE);
     return hr;
 }
 

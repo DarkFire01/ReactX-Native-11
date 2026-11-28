@@ -449,10 +449,21 @@ HcIsRowMajor(
     return (Type->Modifiers & HC_TYPE_ROW_MAJOR) != 0;
 }
 
+static thread_local BOOL HcLegacyLayout = FALSE;
+
+VOID
+HcSetLegacyLayout(
+    _In_ BOOL Legacy)
+{
+    HcLegacyLayout = Legacy;
+}
+
 BOOL
 HcBufferStartsRegister(
     _In_ const HC_TYPE* Type)
 {
+    if (HcLegacyLayout)
+        return TRUE;
     if (Type->Shape == HcShapeMatrix)
         return (HcIsRowMajor(Type) ? Type->Rows : Type->Columns) > 1;
     return Type->Shape == HcShapeArray || Type->Shape == HcShapeStruct;

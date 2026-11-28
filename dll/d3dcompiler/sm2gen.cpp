@@ -1481,15 +1481,45 @@ HcLegacyTranslator::MapUniforms(VOID)
                                                   const std::pair<const HC_VARIABLE*, UINT>& Right) {
         return Left.second > Right.second;
     });
+
+    /* Bound uniforms keep their register; the rest take the first free run */
+    std::set<UINT> Taken;
+    for (auto& Entry : Used)
+    {
+        if (!Entry.first->Binding.HasRegister)
+            continue;
+        for (UINT Index = 0; Index < Entry.second; Index++)
+            Taken.insert(Entry.first->Binding.Index + Index);
+    }
     for (auto& Entry : Used)
     {
         HC_L9_CONSTANT Constant;
 
         Constant.Variable = Entry.first;
-        Constant.Register = Next;
         Constant.Count = Entry.second;
+        if (Entry.first->Binding.HasRegister)
+        {
+            Constant.Register = Entry.first->Binding.Index;
+        }
+        else
+        {
+            for (Constant.Register = 0;; Constant.Register++)
+            {
+                BOOL Free = TRUE;
+
+                for (UINT Index = 0; Index < Entry.second; Index++)
+                {
+                    if (Taken.count(Constant.Register + Index))
+                        Free = FALSE;
+                }
+                if (Free)
+                    break;
+            }
+            for (UINT Index = 0; Index < Entry.second; Index++)
+                Taken.insert(Constant.Register + Index);
+        }
         Uniforms.push_back(Constant);
-        Next += Entry.second;
+        Next = std::max(Next, Constant.Register + Constant.Count);
     }
     DefBase = Next;
 
@@ -1618,6 +1648,102 @@ HcLegacyTranslator::Unit(
     return HC_NONE;
 }
 
+/* Appends a NUL terminated string and returns where it starts */
+static UINT
+HcTableString(
+    _Inout_ std::vector<BYTE>& Table,
+    _In_ const std::string& Text)
+{
+    UINT At = (UINT)Table.size();
+
+    Table.insert(Table.end(), Text.begin(), Text.end());
+    Table.push_back(0);
+    return At;
+}
+
+static VOID
+HcTableAlign(
+    _Inout_ std::vector<BYTE>& Table)
+{
+    while (Table.size() % 4)
+        Table.push_back(0xAB);
+}
+
+/* Appends the type description of a constant table entry, members before the structure that lists them; equal
+   descriptions of types that agree on const are written once */
+static UINT
+HcTableType(
+    _Inout_ std::vector<BYTE>& Table,
+    _Inout_ std::vector<std::pair<UINT, BOOL>>& Written,
+    _In_ const HC_TYPE* Type,
+    _In_ UINT SamplerType,
+    _In_ BOOL Constant)
+{
+    USHORT Info[6] = { 0, 0, 1, 1, 1, 0 };
+    UINT Members = 0;
+    UINT At;
+
+    while (Type->Shape == HcShapeArray)
+    {
+        Info[4] = (USHORT)(Info[4] * Type->Count);
+        Type = Type->Element;
+    }
+
+    if (SamplerType != 0)
+    {
+        Info[0] = D3D_SVC_OBJECT;
+        Info[1] = (USHORT)SamplerType;
+    }
+    else if (Type->Shape == HcShapeStruct)
+    {
+        std::vector<std::pair<UINT, UINT>> Fields;
+
+        for (const HC_FIELD& Field : Type->Struct->Fields)
+        {
+            UINT Name = HcTableString(Table, Field.Name);
+
+            Fields.emplace_back(Name, HcTableType(Table, Written, Field.Type, 0, FALSE));
+        }
+        HcTableAlign(Table);
+        Members = (UINT)Table.size();
+        for (const auto& Field : Fields)
+        {
+            Table.insert(Table.end(), (const BYTE*)&Field.first, (const BYTE*)&Field.first + 4);
+            Table.insert(Table.end(), (const BYTE*)&Field.second, (const BYTE*)&Field.second + 4);
+        }
+        Info[0] = D3D_SVC_STRUCT;
+        Info[1] = D3D_SVT_VOID;
+        Info[3] = (USHORT)HcComponentCount(Type);
+        Info[5] = (USHORT)Fields.size();
+    }
+    else
+    {
+        Info[0] = (USHORT)(Type->Shape == HcShapeScalar   ? D3D_SVC_SCALAR
+                           : Type->Shape == HcShapeVector ? D3D_SVC_VECTOR
+                           : HcIsRowMajor(Type)           ? D3D_SVC_MATRIX_ROWS
+                                                          : D3D_SVC_MATRIX_COLUMNS);
+        Info[1] = (USHORT)(Type->Base == HcBaseInt ? D3D_SVT_INT : Type->Base == HcBaseBool ? D3D_SVT_BOOL : D3D_SVT_FLOAT);
+        Info[2] = (USHORT)Type->Rows;
+        Info[3] = (USHORT)Type->Columns;
+    }
+
+    for (const auto& Earlier : Written)
+    {
+        if (SamplerType == 0 && Earlier.second == Constant && memcmp(Table.data() + Earlier.first, Info, sizeof(Info)) == 0 &&
+            memcmp(Table.data() + Earlier.first + 12, &Members, 4) == 0)
+        {
+            return Earlier.first;
+        }
+    }
+    HcTableAlign(Table);
+    At = (UINT)Table.size();
+    Table.insert(Table.end(), (const BYTE*)Info, (const BYTE*)Info + sizeof(Info));
+    Table.insert(Table.end(), (const BYTE*)&Members, (const BYTE*)&Members + sizeof(Members));
+    if (SamplerType == 0)
+        Written.emplace_back(At, Constant);
+    return At;
+}
+
 /* The constant table comment that describes the uniforms */
 VOID
 HcLegacyTranslator::ConstantTable(
@@ -1626,6 +1752,7 @@ HcLegacyTranslator::ConstantTable(
 {
     std::vector<BYTE> Table(28, 0);
     std::vector<const HC_L9_CONSTANT*> Sorted;
+    std::vector<std::pair<UINT, BOOL>> Written;
     static const char Creator[] = "Microsoft (R) HLSL Shader Compiler 10.1";
     std::string Profile = HcLegacyProfileName(Target);
     UINT Header[7];
@@ -1636,75 +1763,45 @@ HcLegacyTranslator::ConstantTable(
         return Left->Variable->Name < Right->Variable->Name;
     });
 
-    auto Align = [&]() {
-        while (Table.size() % 4)
-            Table.push_back(0xAB);
-    };
-    auto Put = [&](size_t At, const void* Data, size_t Size) { memcpy(Table.data() + At, Data, Size); };
-
     Table.resize(28 + 20 * Sorted.size(), 0);
     for (size_t Index = 0; Index < Sorted.size(); Index++)
     {
         const HC_L9_CONSTANT* Constant = Sorted[Index];
-        const HC_TYPE* Type = Constant->Variable->Type;
-        UINT Elements = 1;
+        const HC_VARIABLE* Variable = Constant->Variable;
         USHORT Info[4] = { (USHORT)Constant->Set, (USHORT)Constant->Register, (USHORT)Constant->Count, 0 };
-        UINT NameAt;
-        UINT TypeAt;
-        USHORT TypeInfo[6];
-        UINT Members = 0;
+        UINT Entry[5];
 
-        if (Type->Shape == HcShapeArray)
+        /* Bound registers are noted in the reserved field as the register times four plus two */
+        if (Variable->Binding.HasRegister)
+            Info[3] = (USHORT)(Variable->Binding.Index * 4 + 2);
+        Entry[0] = HcTableString(Table, Variable->Name);
+        Entry[3] = HcTableType(Table, Written, Variable->Type, Constant->SamplerType, (Variable->Storage & HC_STORE_CONST) != 0);
+        Entry[4] = 0;
+
+        /* Defaults cover the registers the entry names, four components each */
+        if (Variable->HasDefault && Constant->Set == 2)
         {
-            Elements = Type->Count;
-            Type = Type->Element;
+            HcTableAlign(Table);
+            Entry[4] = (UINT)Table.size();
+            for (UINT Byte = 0; Byte < Constant->Count * 16; Byte++)
+                Table.push_back(Byte < Variable->Default.size() ? Variable->Default[Byte] : 0);
         }
-
-        NameAt = (UINT)Table.size();
-        Table.insert(Table.end(), Constant->Variable->Name.begin(), Constant->Variable->Name.end());
-        Table.push_back(0);
-        Align();
-        TypeAt = (UINT)Table.size();
-
-        TypeInfo[0] = (USHORT)(Type->Shape == HcShapeScalar   ? D3D_SVC_SCALAR
-                               : Type->Shape == HcShapeVector ? D3D_SVC_VECTOR
-                               : (Type->Modifiers & HC_TYPE_ROW_MAJOR) ? D3D_SVC_MATRIX_ROWS
-                                                                        : D3D_SVC_MATRIX_COLUMNS);
-        TypeInfo[1] = (USHORT)(Type->Base == HcBaseInt ? D3D_SVT_INT : Type->Base == HcBaseBool ? D3D_SVT_BOOL : D3D_SVT_FLOAT);
-        TypeInfo[2] = (USHORT)Type->Rows;
-        TypeInfo[3] = (USHORT)Type->Columns;
-        TypeInfo[4] = (USHORT)Elements;
-        TypeInfo[5] = 0;
-        if (Constant->Set == 3)
-        {
-            TypeInfo[0] = D3D_SVC_OBJECT;
-            TypeInfo[1] = (USHORT)Constant->SamplerType;
-            TypeInfo[2] = 1;
-            TypeInfo[3] = 1;
-        }
-        Table.resize(Table.size() + 16, 0);
-        Put(TypeAt, TypeInfo, sizeof(TypeInfo));
-        Put(TypeAt + 12, &Members, sizeof(Members));
-
-        UINT Zero = 0;
-        Put(28 + 20 * Index, &NameAt, 4);
-        Put(28 + 20 * Index + 4, Info, sizeof(Info));
-        Put(28 + 20 * Index + 12, &TypeAt, 4);
-        Put(28 + 20 * Index + 16, &Zero, 4);
+        memcpy(&Entry[1], Info, sizeof(Info));
+        memcpy(Table.data() + 28 + 20 * Index, Entry, sizeof(Entry));
     }
 
     Header[6] = (UINT)Table.size();
     Table.insert(Table.end(), Profile.c_str(), Profile.c_str() + Profile.size() + 1);
     Header[1] = (UINT)Table.size();
     Table.insert(Table.end(), Creator, Creator + sizeof(Creator));
-    Align();
+    HcTableAlign(Table);
 
     Header[0] = 28;
     Header[2] = Version;
     Header[3] = (UINT)Sorted.size();
     Header[4] = Sorted.empty() ? 0 : 28;
     Header[5] = Target.Flags1 | D3DCOMPILE_NO_PRESHADER;
-    Put(0, Header, sizeof(Header));
+    memcpy(Table.data(), Header, sizeof(Header));
 
     Tokens.push_back(D3DSIO_COMMENT | ((UINT)(Table.size() / 4 + 1) << 16));
     Tokens.push_back(HC_FOURCC('C', 'T', 'A', 'B'));

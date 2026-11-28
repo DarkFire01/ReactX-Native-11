@@ -1340,7 +1340,19 @@ HcParser::ParseDeclarators(
         }
 
         if (Variable->Init != nullptr)
+        {
             Variable->Init = ConvertInitializer(Variable->Init, Variable->Type, SpanFrom(NameLocation));
+
+            /* A global const without static is still a uniform the application sets */
+            if (Kind == HcVarGlobal && (Spec.Storage & HC_STORE_CONST) && !(Spec.Storage & HC_STORE_STATIC))
+            {
+                HC_LOCATION Where = SpanFrom(NameLocation);
+
+                Diag.Warning(&Where, 3207,
+                             "Initializer used on a global 'const' variable. This requires setting an external constant. "
+                             "If a literal is desired, use 'static const' instead.");
+            }
+        }
 
         Existing = LookupLocal(Variable->Name);
         if (Existing != nullptr && (Existing->Variable != nullptr || !Existing->Functions.empty()))
