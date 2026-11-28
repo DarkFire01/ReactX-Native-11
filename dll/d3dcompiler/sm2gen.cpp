@@ -380,13 +380,17 @@ HcLegacyTranslator::Source(
             return Unsupported("this operand");
     }
 
-    /* A single read lane is replicated, otherwise unread lanes keep their own position */
+    /* Read lanes that all take one component replicate it, otherwise unread lanes keep their own position */
+    Single = TRUE;
     for (UINT Lane = 0; Lane < 4; Lane++)
     {
-        if ((Mask & (1u << Lane)) && First == HC_NONE)
+        if (!(Mask & (1u << Lane)))
+            continue;
+        if (First == HC_NONE)
             First = Swizzle[Lane];
+        else if (Swizzle[Lane] != First)
+            Single = Replicate;
     }
-    Single = (Mask & (Mask - 1)) == 0 || Replicate;
     for (UINT Lane = 0; Lane < 4; Lane++)
     {
         if (Single && First != HC_NONE)
