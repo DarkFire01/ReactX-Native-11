@@ -48,6 +48,8 @@ struct HC_L9_DCL
     UINT Usage = 0;
     UINT UsageIndex = 0;
     UINT Mask = 0xF;
+    /* vPos and vFace are declared without a usage */
+    BOOL Misc = FALSE;
 };
 
 /* A uniform and the registers it got */
@@ -409,6 +411,27 @@ HcLegacyTranslator::Source(
                     return Unsupported("reading this input");
                 Reg->File = Found->second.Reg.File;
                 Reg->Index = Found->second.Reg.Index;
+
+                /* vFace only feeds cmp and branches; its sign as 1 or -1 is what arithmetic reads */
+                if (Reg->File == D3DSPR_MISCTYPE && Reg->Index == D3DSMO_FACE)
+                {
+                    HC_L9_REG Choice[3];
+                    HC_L9_REG Into;
+                    UINT Masks[3] = { 0x1, 0x1, 0x1 };
+
+                    Choice[0] = *Reg;
+                    Choice[0].Negate = FALSE;
+                    Choice[0].Absolute = FALSE;
+                    Choice[1] = Scalar(HC_L9_FLOAT_ONE);
+                    Choice[2] = Scalar(0xBF800000u);
+                    Into.Index = Scratch();
+                    EmitLegal(D3DSIO_CMP, Into, 0x1, FALSE, Choice, Masks, 3);
+                    Reg->File = HC_L9_TEMP;
+                    Reg->Index = Into.Index;
+                    for (UINT Lane = 0; Lane < 4; Lane++)
+                        Swizzle[Lane] = 0;
+                    break;
+                }
             }
             else if (Pixel)
             {
@@ -2551,7 +2574,21 @@ HcLegacyTranslator::MapNative(VOID)
     {
         UINT Usage = HcLegacyUsage(Element.Name);
         HC_L9_DCL Dcl;
+        std::string Upper = Element.Name;
 
+        for (CHAR& Letter : Upper)
+            Letter = (CHAR)toupper((UCHAR)Letter);
+
+        /* ps_3_0 reads the pixel position and the face from the misc registers */
+        if (Target.Stage == 'p' && Target.LegacyMajor >= 3 && (Upper == "VPOS" || Upper == "VFACE"))
+        {
+            Dcl.Misc = TRUE;
+            Dcl.Reg.File = D3DSPR_MISCTYPE;
+            Dcl.Reg.Index = Upper == "VPOS" ? D3DSMO_POSITION : D3DSMO_FACE;
+            Dcl.Mask = Upper == "VPOS" ? ((1u << Element.Components) - 1) << Element.FirstComponent : 0xF;
+            NativeInputs[Element.Register] = Dcl;
+            continue;
+        }
         if (Usage == HC_NONE)
             return Unsupported("this input semantic");
         Dcl.Usage = Usage;
@@ -3357,7 +3394,7 @@ HcLegacyTranslator::Run(
                 if (List == &NativeInputs && !InputsRead.count(Entry.first))
                     continue;
                 Code2.push_back(D3DSIO_DCL | (2 << D3DSI_INSTLENGTH_SHIFT));
-                Code2.push_back(0x80000000u | (Usage ? Dcl.Usage | (Dcl.UsageIndex << D3DSP_DCL_USAGEINDEX_SHIFT) : 0));
+                Code2.push_back(0x80000000u | (Usage && !Dcl.Misc ? Dcl.Usage | (Dcl.UsageIndex << D3DSP_DCL_USAGEINDEX_SHIFT) : 0));
                 Code2.push_back(DestToken(Dcl.Reg, Dcl.Mask, FALSE));
             }
         }
@@ -3564,6 +3601,24 @@ HcFloatIntegers(
                 Result = IsInteger(Inst.Args[1]) || IsInteger(Inst.Args[2]);
             for (UINT Lane = 0; Lane < 4 && Result; Lane++)
                 Mark(Inst.Result[Lane]);
+
+            /* and backwards: what integer ops read are integers, through moves and selects */
+            if (HcFloatOpOf(Inst.Op, &Float, &Unsigned) && Inst.Op != HcIrFtoI && Inst.Op != HcIrFtoU)
+            {
+                for (UINT Arg : Inst.Args)
+                {
+                    if (!Ir.IsConst(Arg))
+                        Mark(Ir.Resolve(Arg));
+                }
+            }
+            else if ((Inst.Op == HcIrMov || Inst.Op == HcIrMovc) && Inst.Result[0] != HC_NONE && IsInteger(Inst.Result[0]))
+            {
+                for (UINT Index = Inst.Op == HcIrMovc ? 1 : 0; Index < Inst.Args.size(); Index++)
+                {
+                    if (!Ir.IsConst(Inst.Args[Index]))
+                        Mark(Ir.Resolve(Inst.Args[Index]));
+                }
+            }
         }
         for (HC_IR_NODE& Node : Ir.Nodes)
         {
@@ -3575,6 +3630,11 @@ HcFloatIntegers(
                     {
                         if (IsInteger(Input))
                             Mark(Phi.Result);
+                    }
+                    for (UINT Input : Phi.Inputs)
+                    {
+                        if (IsInteger(Phi.Result) && !Ir.IsConst(Input))
+                            Mark(Ir.Resolve(Input));
                     }
                 }
             }
@@ -3616,6 +3676,12 @@ HcFloatIntegers(
         {
             for (UINT Index = 1; Index < Inst.Args.size(); Index++)
                 Convert(Inst.Args[Index], FALSE);
+        }
+        else if (Inst.Op == HcIrAnd && Inst.Result[0] != HC_NONE && IsInteger(Inst.Result[0]))
+        {
+            /* A bool made an integer: the mask picks the number, which is a float now */
+            for (UINT& Arg : Inst.Args)
+                Convert(Arg, FALSE);
         }
     }
     for (HC_IR_NODE& Node : Ir.Nodes)

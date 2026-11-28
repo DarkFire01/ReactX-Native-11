@@ -234,6 +234,14 @@ HcFxParsePrimary(
                     return nullptr;
                 return Value;
             }
+            /* <Name> names an object the way Direct3D 9 effects write it */
+            if (P.AcceptPunct("<"))
+            {
+                Value = HcFxParsePrimary(P);
+                if (Value == nullptr || !P.ExpectPunct(">"))
+                    return nullptr;
+                return Value;
+            }
             P.SyntaxError();
             return nullptr;
     }

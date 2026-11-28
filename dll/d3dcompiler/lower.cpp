@@ -138,6 +138,7 @@ private:
     HC_VALUES Method(_In_ HC_EXPR* Expr);
     HC_VALUES TextureIntrinsic(_In_ HC_EXPR* Expr);
     BOOL StaticFlowOnly(VOID) const;
+    VOID CannotMap(_In_ const HC_LOCATION& Location);
     HC_VALUES Select(_In_ const HC_VALUES& Condition, _In_ const HC_VALUES& Left, _In_ const HC_VALUES& Right);
     BOOL UniformAccess(_In_ HC_EXPR* Expr, _Out_ HC_VALUES& Values);
     BOOL Place(_In_ HC_EXPR* Expr, _Out_ HC_PLACE& Out);
@@ -250,6 +251,8 @@ private:
     UINT ExprDepth = 0;
     BOOL DoublesReported = FALSE;
     BOOL Dx9Reported = FALSE;
+    /* The legacy code generator gives up at the first expression it cannot map */
+    BOOL MapReported = FALSE;
     /* Conditions of the flattened ifs around the statement being lowered, a discard only runs under all of them */
     std::vector<UINT> FlatGuards;
     /* Passes the last unroll attempt got through */
@@ -4171,6 +4174,17 @@ HcLowerer::Intrinsic(
             return Result;
     }
 
+    /* ps_2_0 and ps_2_b have no derivative instructions, vertex shaders none at all */
+    if (Model.LegacyMajor != 0 &&
+        (Node->Intrinsic == HcIntrinsicDdx || Node->Intrinsic == HcIntrinsicDdy || Node->Intrinsic == HcIntrinsicFwidth ||
+         Node->Intrinsic == HcIntrinsicDdxCoarse || Node->Intrinsic == HcIntrinsicDdyCoarse ||
+         Node->Intrinsic == HcIntrinsicDdxFine || Node->Intrinsic == HcIntrinsicDdyFine) &&
+        (Model.Stage != 'p' || (Model.LegacyMajor < 3 && Model.LegacyVariant != 'a' && Model.LegacyVariant != 'w')))
+    {
+        CannotMap(Node->Location);
+        return Zeroes(Node->Type);
+    }
+
     switch (Node->Intrinsic)
     {
         case HcIntrinsicAbs:
@@ -4678,6 +4692,18 @@ HcLowerer::Intrinsic(
     }
 }
 
+/* X4532 for an expression a shader model 1 to 3 target has no instruction for */
+VOID
+HcLowerer::CannotMap(
+    _In_ const HC_LOCATION& Location)
+{
+    if (!MapReported)
+        Diag.Error(&Location, 4532, "cannot map expression to %s shader instruction set", Model.Stage == 'v' ? "vertex" : "pixel");
+    MapReported = TRUE;
+    Failed = TRUE;
+    Ir.Failure = E_NOTIMPL;
+}
+
 /* Shader models 1 and 2 without dynamic flow control: every pixel shader before 3_0, vs_1_1 and vs_2_0 */
 BOOL
 HcLowerer::StaticFlowOnly(VOID) const
@@ -4725,6 +4751,43 @@ HcLowerer::TextureIntrinsic(
             Diag.Error(&Node->Location, 3523, "DX9-style intrinsics are disabled when not in dx9 compatibility mode.");
         Dx9Reported = TRUE;
         Failed = TRUE;
+        return Zeroes(Node->Type);
+    }
+
+    /* What each model can sample: no vertex textures before vs_3_0, only levels there, no levels before ps_3_0 */
+    if (Legacy && Model.Stage == 'v' && Model.LegacyMajor < 3)
+    {
+        if (!Dx9Reported)
+            Diag.Error(nullptr, 4545, "%s target does not support texture lookups", HcProfileName(Model).c_str());
+        Dx9Reported = TRUE;
+        Failed = TRUE;
+        return Zeroes(Node->Type);
+    }
+    if (Legacy && Model.Stage == 'v' && Form != HcTextureLod)
+    {
+        CannotMap(Node->Location);
+        return Zeroes(Node->Type);
+    }
+    if (Legacy && Model.LegacyMajor < 3 && Form == HcTextureLod && Model.LegacyVariant != 'w')
+    {
+        if (!MapReported)
+            Diag.Error(&Node->Location, 4532, "texlod not supported on this target");
+        MapReported = TRUE;
+        Failed = TRUE;
+        Ir.Failure = E_NOTIMPL;
+        return Zeroes(Node->Type);
+    }
+    if (Legacy && Model.LegacyMajor < 3 && Model.LegacyVariant == '0' &&
+        (Form == HcTextureGrad || Node->Args.size() == 4))
+    {
+        HC_LOCATION Where = Node->Location;
+
+        /* The assembler's validation turns these down, at the start of the call */
+        Where.EndLine = Where.Line;
+        Where.EndColumn = Where.Column;
+        Diag.Error(&Where, 5190, "Instruction not supported by version %s pixel shader.", HcProfileName(Model).c_str());
+        Failed = TRUE;
+        Ir.Failure = (HRESULT)0x88760B59L;
         return Zeroes(Node->Type);
     }
 
@@ -4899,6 +4962,14 @@ HcLowerer::Method(
     Info = &Ir.Resources[Resource];
     Coordinates = HcObjectCoordinates(Info->Object);
     Count = Node->Type != nullptr && Node->Type->Shape != HcShapeVoid ? HcComponentCount(Node->Type) : 0;
+
+    /* Shader models 1 to 3 only sample */
+    if (Model.LegacyMajor != 0 && Node->Intrinsic != HcMethodSample && Node->Intrinsic != HcMethodSampleBias &&
+        Node->Intrinsic != HcMethodSampleGrad && Node->Intrinsic != HcMethodSampleLevel)
+    {
+        CannotMap(Node->Location);
+        return Zeroes(Node->Type);
+    }
 
     for (size_t Index = 1; Index < Node->Args.size(); Index++)
     {
@@ -6547,6 +6618,16 @@ HcLowerer::MakeElement(
         if (Model.LegacyMajor != 0 && Output && Model.Stage == 'v' && Upper == "POSITION")
             Element.SystemValue = D3D_NAME_POSITION;
 
+        /* Pixel shaders before 3_0 read texture coordinates and colors only */
+        if (!Output && Model.Stage == 'p' && Model.LegacyMajor != 0 && Model.LegacyMajor < 3 && Upper != "TEXCOORD" &&
+            Upper != "COLOR")
+        {
+            if (!Mismatched)
+                Diag.Error(&SemanticWhere, 4502, "invalid %s input semantic '%s'", HcProfileName(Model).c_str(),
+                           SemanticText.c_str());
+            Mismatched = TRUE;
+            Failed = TRUE;
+        }
         if (Output && Model.Stage == 'p' && Element.SystemValue == D3D_NAME_UNDEFINED)
         {
             std::string Profile = HcProfileName(Model);
@@ -7333,6 +7414,28 @@ HcLowerer::Run(
     Frame.ValueKey = &Keys.back();
     Frames.push_back(Frame);
     CallStack.push_back(Entry);
+
+    /* Shader models 1 to 3 keep no half uniforms unless the compatibility flag treats them as float */
+    if (Model.LegacyMajor != 0 && !(Model.Flags1 & D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY))
+    {
+        for (HC_VARIABLE* Variable : Program.Globals)
+        {
+            const HC_TYPE* Leaf = Variable->Type;
+            HC_LOCATION Where = Variable->Location;
+
+            while (Leaf->Shape == HcShapeArray)
+                Leaf = Leaf->Element;
+            if (Variable->Buffer == nullptr || !HcIsNumeric(Leaf) || Leaf->Base != HcBaseHalf)
+                continue;
+            Where.EndLine = Where.Line;
+            Where.EndColumn = Where.Column;
+            Diag.Error(&Where, 3650,
+                       "'%s': global variables cannot use the 'half' type in %s. To treat this variable as a float, use the "
+                       "backwards compatibility flag.",
+                       Variable->Name.c_str(), HcProfileName(Model).c_str());
+            Failed = TRUE;
+        }
+    }
 
     /* Tessellator state from the attributes */
     {
