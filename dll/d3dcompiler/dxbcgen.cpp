@@ -240,6 +240,8 @@ HcRdefWriter::TypeName(
     /* Scalar uint is named after its internal spelling */
     if (Type->Shape == HcShapeScalar && Type->Base == HcBaseUint)
         return SharedString("dword");
+    if (Type->Shape == HcShapeStruct && Type->Struct->Name.empty())
+        return SharedString("<unnamed>");
     return SharedString(HcTypeName(Type));
 }
 
