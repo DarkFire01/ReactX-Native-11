@@ -775,8 +775,28 @@ HcLowerer::LaneOp(
             return TRUE;
         };
 
+        /* Computed values first, then inputs, then constant buffers, each by position */
+        auto Rank = [&](const HC_VALUES* Operand) -> UINT64 {
+            const HC_IR_VALUE& Value = Ir.Values[Ir.Resolve((*Operand)[0])];
+
+            switch (Value.Kind)
+            {
+                case HcValueInput:
+                    return (1ull << 60) | ((UINT64)Value.Space << 48) | ((UINT64)Value.Element << 16) | Value.Offset;
+                case HcValueBuffer:
+                    return (2ull << 60) | ((UINT64)Value.Element << 32) | Value.Offset;
+                default:
+                    return 0;
+            }
+        };
+
         if (AllConstant(Ordered[0]) && !AllConstant(Ordered[1]))
             std::swap(Ordered[0], Ordered[1]);
+        else if (!AllConstant(Ordered[0]) && !AllConstant(Ordered[1]) && !Ordered[0]->empty() && !Ordered[1]->empty() &&
+                 Rank(Ordered[0]) > Rank(Ordered[1]))
+        {
+            std::swap(Ordered[0], Ordered[1]);
+        }
     }
 
     return OrderedLaneOp(Op, Ordered, Width);
