@@ -1732,6 +1732,46 @@ HcParser::ParseTopLevel(VOID)
             continue;
         }
 
+        /* ConstantBuffer<T> Name is a constant buffer holding one variable of type T, both named Name */
+        if (IsWord("ConstantBuffer") && IsPunct("<", 1))
+        {
+            HC_BUFFER* Buffer = Program.NewBuffer();
+            HC_VARIABLE* Variable = Program.NewVariable();
+            const HC_TYPE* Inner;
+            HC_SEMANTIC Ignored;
+
+            /* Only shader model 5.1 knows the template */
+            if (Program.Options.Major != 5 || Program.Options.Minor < 1)
+            {
+                Diag.Error(&Peek().Location, 3000, "unrecognized identifier 'ConstantBuffer'");
+                Fatal = TRUE;
+                break;
+            }
+            Advance();
+            Advance();
+            Inner = ParseType();
+            if (Inner == nullptr || !ExpectPunct(">") || Peek().Kind != HcTokenIdentifier)
+            {
+                SyntaxError();
+                break;
+            }
+            Buffer->Name = Peek().Text;
+            Buffer->Location = Peek().Location;
+            Buffer->Template = TRUE;
+            Variable->Name = Peek().Text;
+            Variable->Location = Peek().Location;
+            Variable->Type = Inner;
+            Variable->Kind = HcVarGlobal;
+            Advance();
+            ParseSemanticsAndRegisters(&Ignored, &Buffer->Binding);
+            ExpectPunct(";");
+            Declare(Variable->Name).Variable = Variable;
+            FinishGlobal(Variable, Buffer);
+            Buffer->Order = (UINT)Program.Buffers.size();
+            Program.Buffers.push_back(Buffer);
+            continue;
+        }
+
         if (IsWord("technique") || IsWord("technique10") || IsWord("technique11") || IsWord("fxgroup"))
         {
             SkipTechnique();

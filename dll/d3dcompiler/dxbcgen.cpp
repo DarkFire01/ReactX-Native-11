@@ -462,7 +462,7 @@ HcRdefWriter::Build(VOID)
         Entry.Type = Program.Buffers[Index]->Texture ? D3D_SIT_TBUFFER : D3D_SIT_CBUFFER;
         Entry.Space = Program.Buffers[Index]->Binding.Space;
         Entry.Range = Shader.BufferRange.size() > Index ? Shader.BufferRange[Index] : 0;
-        if (Program.Buffers[Index]->Binding.HasRegister)
+        if (Program.Buffers[Index]->Binding.HasRegister && !Program.Buffers[Index]->Template)
             Entry.Flags = D3D_SIF_USERPACKED;
         Bindings.push_back(Entry);
     }

@@ -234,6 +234,8 @@ struct HC_BUFFER
 {
     std::string Name;
     BOOL Texture = FALSE;
+    /* Declared as ConstantBuffer<T>, which reflection never shows as user packed */
+    BOOL Template = FALSE;
     HC_BINDING Binding;
     std::vector<HC_VARIABLE*> Variables;
     UINT Size = 0;
