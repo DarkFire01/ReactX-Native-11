@@ -2978,7 +2978,14 @@ HcLowerer::Intrinsic(
         case HcIntrinsicCountBits:
             return Lanes(HcIrCountBits, Args[0]);
         case HcIntrinsicFirstBitHigh:
-            return Lanes(Signed ? HcIrFirstBitShi : HcIrFirstBitHi, Args[0]);
+        {
+            /* The instruction counts from the top bit; HLSL counts from bit 0 and returns -1 for none */
+            HC_VALUES Top = Lanes(Signed ? HcIrFirstBitShi : HcIrFirstBitHi, Args[0]);
+            HC_VALUES Index = Lanes(HcIrIAdd, Lanes(HcIrINeg, Top), HC_VALUES{ Ir.Constant(31) });
+            HC_VALUES Found = Signed ? Lanes(HcIrINe, Top, HC_VALUES{ Ir.Constant(0xFFFFFFFFu) }) : Args[0];
+
+            return Lanes(HcIrMovc, Found, Index, HC_VALUES{ Ir.Constant(0xFFFFFFFFu) });
+        }
         case HcIntrinsicFirstBitLow:
             return Lanes(HcIrFirstBitLo, Args[0]);
         case HcIntrinsicReverseBits:

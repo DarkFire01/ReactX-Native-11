@@ -1164,6 +1164,18 @@ HcCodegen::GatherOperands(
                 Mixed = TRUE;
         }
 
+        /* Relative indices have to come from a temp register */
+        if (Ir.Insts[Index].Op == HcIrLoadCb && Operand == 0)
+        {
+            HC_VALUE_KIND Kind = Ir.Values[Ir.Insts[Index].Args[Start]].Kind;
+
+            if (Kind != HcValueInst && Kind != HcValuePhi)
+            {
+                Mixed = TRUE;
+                AllConstant = FALSE;
+            }
+        }
+
         /* The same lanes gathered earlier in a block that dominates this one are reused */
         std::vector<UINT> Wanted(Ir.Insts[Index].Args.begin() + Start, Ir.Insts[Index].Args.begin() + Start + Width);
         if (Mixed && !AllConstant)

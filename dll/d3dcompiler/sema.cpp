@@ -486,6 +486,12 @@ HcParser::MakeBinary(
         Common = Operand;
     }
 
+    if ((Op == HcOpDiv || Op == HcOpMod) && HcIsSignedBase(Common->Base))
+    {
+        Diag.Warning(&Location, 3556, Op == HcOpDiv ? "integer divides may be much slower, try using uints if possible."
+                                                    : "integer modulus may be much slower, try using uints if possible.");
+    }
+
     Expr = Program.NewExpr(HcExprBinary, Location);
     Expr->Op = Op;
     Expr->Type = Common;
