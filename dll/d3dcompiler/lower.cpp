@@ -1,0 +1,4547 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Lowers the checked syntax tree of the entry point to SSA form
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#include "ir.hpp"
+
+#include <cmath>
+#include <functional>
+#include <set>
+
+#define HC_TRUE 0xFFFFFFFFu
+#define HC_FLOAT_ONE 0x3F800000u
+#define HC_UNROLL_LIMIT 1024
+#define HC_UNROLL_INSTRUCTIONS 16384
+
+typedef std::vector<UINT> HC_VALUES;
+typedef std::unordered_map<const void*, HC_VALUES> HC_ENV;
+
+struct HC_STATE
+{
+    HC_ENV Env;
+    BOOL Reachable = TRUE;
+};
+
+/* An assignable place: one or more alternatives picked by a dynamic index */
+struct HC_PLACE
+{
+    const void* Root = nullptr;
+    std::vector<std::pair<UINT, std::vector<UINT>>> Choices;
+    /* Writes to a resource element instead of a variable */
+    BOOL Resource = FALSE;
+    HC_EXPR* Object = nullptr;
+    HC_VALUES Address;
+    UINT ByteOffset = 0;
+    const HC_TYPE* Type = nullptr;
+    std::vector<UINT> Swizzle;
+};
+
+struct HC_FRAME
+{
+    HC_FUNCTION* Function = nullptr;
+    /* Keys of the returned flag and the return value in the environment */
+    const void* ReturnedKey = nullptr;
+    const void* ValueKey = nullptr;
+    UINT LoopBase = 0;
+};
+
+struct HC_LOOP
+{
+    UINT Node = HC_NONE;
+    std::vector<std::pair<const void*, UINT>> Carried;
+    std::vector<HC_VALUES> BackEdges;
+    std::vector<HC_VALUES> Exits;
+    BOOL Unrolling = FALSE;
+    BOOL Broke = FALSE;
+    BOOL Failed = FALSE;
+    HC_STMT* Statement = nullptr;
+};
+
+class HcLowerer
+{
+public:
+    HcLowerer(_Inout_ HcProgram& Prog, _In_ const HC_TARGET& Tgt, _Inout_ HcDiagnostics& Diagnostics, _Out_ HcIr& Out)
+        : Program(Prog), Model(Tgt), Diag(Diagnostics), Ir(Out)
+    {
+    }
+
+    BOOL Run(_In_ HC_FUNCTION* Entry);
+
+private:
+    /* Emission */
+    UINT Emit(_In_ HC_IR_INST& Inst);
+    HC_VALUES Lanes(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A);
+    HC_VALUES Lanes(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A, _In_ const HC_VALUES& B);
+    HC_VALUES Lanes(_In_ HC_IR_OP Op, _In_ const HC_VALUES& A, _In_ const HC_VALUES& B, _In_ const HC_VALUES& C);
+    HC_VALUES LaneOp(_In_ HC_IR_OP Op, _In_ const std::vector<const HC_VALUES*>& Operands);
+    BOOL Simplify(_In_ HC_IR_OP Op, _In_reads_(Count) const UINT* Args, _In_ UINT Count, _Out_ UINT* Result);
+    UINT Op1(_In_ HC_IR_OP Op, _In_ UINT A) { return Lanes(Op, HC_VALUES{ A })[0]; }
+    UINT Op2(_In_ HC_IR_OP Op, _In_ UINT A, _In_ UINT B) { return Lanes(Op, HC_VALUES{ A }, HC_VALUES{ B })[0]; }
+    UINT Op3(_In_ HC_IR_OP Op, _In_ UINT A, _In_ UINT B, _In_ UINT C)
+    {
+        return Lanes(Op, HC_VALUES{ A }, HC_VALUES{ B }, HC_VALUES{ C })[0];
+    }
+    UINT Dot(_In_ const HC_VALUES& A, _In_ const HC_VALUES& B);
+    UINT Float(_In_ float Value) { return Ir.Float(Value); }
+    UINT Splat(_In_ UINT Value, _In_ UINT Count, _Out_ HC_VALUES& Out);
+    VOID AppendInst(_In_ UINT Inst);
+    VOID PushCse(VOID) { Cse.emplace_back(); }
+    VOID PopCse(VOID) { Cse.pop_back(); }
+
+    /* Environment */
+    HC_VALUES& Storage(_In_ HC_VARIABLE* Variable);
+    HC_VALUES Zeroes(_In_ const HC_TYPE* Type);
+    VOID Merge(_In_ UINT Node, _In_ UINT Condition, _In_ HC_STATE& Then, _In_ HC_STATE& Else, _In_ BOOL Flat);
+
+    /* Expressions */
+    HC_VALUES Expr(_In_ HC_EXPR* Expr);
+    HC_VALUES Convert(_In_ const HC_VALUES& Values, _In_ const HC_TYPE* From, _In_ const HC_TYPE* To);
+    UINT ConvertScalar(_In_ UINT Value, _In_ HC_BASE From, _In_ HC_BASE To);
+    HC_VALUES Binary(_In_ HC_EXPR* Expr);
+    HC_VALUES BinaryValues(_In_ HC_OP Op, _In_ HC_BASE Base, _In_ const HC_VALUES& Left, _In_ const HC_VALUES& Right);
+    HC_VALUES Unary(_In_ HC_EXPR* Expr);
+    HC_VALUES Assign(_In_ HC_EXPR* Expr);
+    HC_VALUES Call(_In_ HC_EXPR* Expr);
+    HC_VALUES Intrinsic(_In_ HC_EXPR* Expr);
+    HC_VALUES Method(_In_ HC_EXPR* Expr);
+    HC_VALUES Select(_In_ const HC_VALUES& Condition, _In_ const HC_VALUES& Left, _In_ const HC_VALUES& Right);
+    BOOL UniformAccess(_In_ HC_EXPR* Expr, _Out_ HC_VALUES& Values);
+    BOOL Place(_In_ HC_EXPR* Expr, _Out_ HC_PLACE& Out);
+    HC_VALUES ReadPlace(_In_ const HC_PLACE& Where);
+    VOID WritePlace(_In_ const HC_PLACE& Where, _In_ const HC_VALUES& Values);
+    VOID Store(_In_ HC_EXPR* Target, _In_ const HC_VALUES& Values);
+    UINT ResourceIndex(_In_ HC_EXPR* Object, _Out_opt_ UINT* Element);
+    UINT ResourceOf(_In_ HC_VARIABLE* Variable);
+    HC_VALUES Pow(_In_ const HC_VALUES& Base, _In_ const HC_VALUES& Exponent);
+    HC_VALUES IntAbs(_In_ const HC_VALUES& Values);
+    HC_VALUES MulIntrinsic(_In_ HC_EXPR* Expr);
+    HC_VALUES Arc(_In_ HC_INTRINSIC Id, _In_ const HC_VALUES& Values);
+    HC_VALUES Atan2(_In_ const HC_VALUES& Y, _In_ const HC_VALUES& X);
+    HC_VALUES Fmod(_In_ const HC_VALUES& Left, _In_ const HC_VALUES& Right);
+    UINT ResourceInst(_In_ HC_IR_OP Op, _In_ UINT Width, _In_ UINT Resource, _In_ UINT Sampler,
+                      _In_ const std::vector<HC_VALUES>& Operands, _Out_ HC_VALUES& Results);
+
+    /* Statements */
+    VOID Statement(_In_ HC_STMT* Stmt);
+    VOID Statements(_In_ const std::vector<HC_STMT*>& List, _In_ size_t First);
+    VOID IfStatement(_In_ HC_STMT* Stmt);
+    VOID Conditional(_In_ UINT Condition, _In_ BOOL Flat, _In_ const std::function<VOID()>& Then,
+                     _In_ const std::function<VOID()>& Else);
+    VOID Loop(_In_ HC_STMT* Stmt);
+    BOOL TryUnroll(_In_ HC_STMT* Stmt);
+    VOID LoopBody(_In_ HC_STMT* Stmt, _Inout_ HC_LOOP& Context);
+    VOID Break(VOID);
+    VOID Continue(VOID);
+    VOID Return(_In_ HC_STMT* Stmt);
+    VOID Switch(_In_ HC_STMT* Stmt);
+    UINT ReturnedValue(VOID);
+    HC_VALUES Inline(_In_ HC_FUNCTION* Function, _In_ std::vector<HC_EXPR*>& Args);
+
+    /* Analysis of syntax trees */
+    BOOL HasHeavyWork(_In_opt_ HC_STMT* Stmt);
+    BOOL ExprHeavy(_In_opt_ HC_EXPR* Expr);
+    BOOL HasLoopExit(_In_opt_ HC_STMT* Stmt, _In_ BOOL Nested);
+    VOID CollectAssigned(_In_opt_ HC_STMT* Stmt, _Inout_ std::set<const void*>& Keys);
+    VOID CollectAssignedExpr(_In_opt_ HC_EXPR* Expr, _Inout_ std::set<const void*>& Keys);
+    BOOL HasReturn(_In_opt_ HC_STMT* Stmt);
+
+    /* Signatures */
+    BOOL AddElements(_In_ const HC_TYPE* Type, _In_ const HC_SEMANTIC& Semantic, _In_ UINT Storage, _In_ BOOL Output,
+                     _In_ const HC_LOCATION& Location, _Inout_ HC_VALUES& Values, _Inout_ UINT& NextIndex,
+                     _In_ BOOL Inherit);
+    BOOL MakeElement(_In_ const HC_TYPE* Type, _In_ const std::string& Name, _In_ UINT Index, _In_ UINT Storage,
+                     _In_ BOOL Output, _In_ const HC_LOCATION& Location, _Inout_ HC_VALUES& Values);
+
+    HcProgram& Program;
+    const HC_TARGET& Model;
+    HcDiagnostics& Diag;
+    HcIr& Ir;
+
+    HC_STATE State;
+    UINT Block = HC_NONE;
+    std::vector<HC_FRAME> Frames;
+    std::vector<HC_LOOP*> Loops;
+    std::deque<UINT> Keys;
+    std::vector<std::unordered_map<std::string, UINT>> Cse;
+    std::unordered_map<HC_VARIABLE*, UINT> ResourceMap;
+    BOOL Failed = FALSE;
+    std::vector<std::pair<UINT, UINT>> OutputSlots;
+    std::vector<HC_FUNCTION*> CallStack;
+};
+
+/* Ir helpers */
+
+UINT
+HcIr::Constant(
+    _In_ UINT Bits)
+{
+    auto Found = ConstantMap.find(Bits);
+    UINT Id;
+
+    if (Found != ConstantMap.end())
+        return Found->second;
+
+    Id = NewValue(HcValueConst);
+    Values[Id].Bits = Bits;
+    ConstantMap[Bits] = Id;
+    return Id;
+}
+
+UINT
+HcIr::Float(
+    _In_ float Value)
+{
+    UINT Bits;
+
+    memcpy(&Bits, &Value, sizeof(Bits));
+    return Constant(Bits);
+}
+
+UINT
+HcIr::NewValue(
+    _In_ HC_VALUE_KIND Kind)
+{
+    Values.emplace_back();
+    Values.back().Kind = Kind;
+    Replaced.push_back(HC_NONE);
+    return (UINT)Values.size() - 1;
+}
+
+UINT
+HcIr::NewInst(
+    _In_ HC_IR_OP Op,
+    _In_ UINT Width)
+{
+    Insts.emplace_back();
+    Insts.back().Op = Op;
+    Insts.back().Width = Width;
+    return (UINT)Insts.size() - 1;
+}
+
+UINT
+HcIr::NewBlock(VOID)
+{
+    Blocks.emplace_back();
+    return (UINT)Blocks.size() - 1;
+}
+
+UINT
+HcIr::NewNode(
+    _In_ HC_NODE_KIND Kind)
+{
+    Nodes.emplace_back();
+    Nodes.back().Kind = Kind;
+    return (UINT)Nodes.size() - 1;
+}
+
+UINT
+HcIr::Resolve(
+    _In_ UINT Value) const
+{
+    while (Value != HC_NONE && Value < Replaced.size() && Replaced[Value] != HC_NONE)
+        Value = Replaced[Value];
+    return Value;
+}
+
+UINT
+HcIr::ArgStart(
+    _In_ const HC_IR_INST& Inst,
+    _In_ UINT Operand) const
+{
+    UINT Start = 0;
+
+    for (UINT Index = 0; Index < Operand; Index++)
+        Start += Inst.ArgWidth[Index];
+    return Start;
+}
+
+BOOL
+HcIsLaneOp(
+    _In_ HC_IR_OP Op)
+{
+    return Op <= HcIrLaneOpLast;
+}
+
+static float
+HcBitsFloat(
+    _In_ UINT Bits)
+{
+    float Value;
+
+    memcpy(&Value, &Bits, sizeof(Value));
+    return Value;
+}
+
+static UINT
+HcFloatBits(
+    _In_ float Value)
+{
+    UINT Bits;
+
+    memcpy(&Bits, &Value, sizeof(Bits));
+    return Bits;
+}
+
+BOOL
+HcFoldLane(
+    _In_ HC_IR_OP Op,
+    _In_reads_(Count) const UINT* Args,
+    _In_ UINT Count,
+    _Out_ UINT* Result)
+{
+    float A = Count > 0 ? HcBitsFloat(Args[0]) : 0.0f;
+    float B = Count > 1 ? HcBitsFloat(Args[1]) : 0.0f;
+    float C = Count > 2 ? HcBitsFloat(Args[2]) : 0.0f;
+    UINT U = Count > 0 ? Args[0] : 0;
+    UINT V = Count > 1 ? Args[1] : 0;
+    UINT W = Count > 2 ? Args[2] : 0;
+
+    *Result = 0;
+    switch (Op)
+    {
+        case HcIrMov:
+            *Result = U;
+            return TRUE;
+        case HcIrAdd:
+            *Result = HcFloatBits(A + B);
+            return TRUE;
+        case HcIrMul:
+            *Result = HcFloatBits(A * B);
+            return TRUE;
+        case HcIrMad:
+            *Result = HcFloatBits(A * B + C);
+            return TRUE;
+        case HcIrDiv:
+            *Result = HcFloatBits(A / B);
+            return TRUE;
+        case HcIrMin:
+            *Result = HcFloatBits(A < B ? A : (B != B ? A : B));
+            return TRUE;
+        case HcIrMax:
+            *Result = HcFloatBits(A > B ? A : (B != B ? A : B));
+            return TRUE;
+        case HcIrNeg:
+            *Result = U ^ 0x80000000u;
+            return TRUE;
+        case HcIrAbs:
+            *Result = U & 0x7FFFFFFFu;
+            return TRUE;
+        case HcIrSat:
+            *Result = HcFloatBits(A != A ? 0.0f : A < 0.0f ? 0.0f : A > 1.0f ? 1.0f : A);
+            return TRUE;
+        case HcIrFrc:
+            *Result = HcFloatBits(A - floorf(A));
+            return TRUE;
+        case HcIrRoundNi:
+            *Result = HcFloatBits(floorf(A));
+            return TRUE;
+        case HcIrRoundPi:
+            *Result = HcFloatBits(ceilf(A));
+            return TRUE;
+        case HcIrRoundNe:
+            *Result = HcFloatBits(nearbyintf(A));
+            return TRUE;
+        case HcIrRoundZ:
+            *Result = HcFloatBits(truncf(A));
+            return TRUE;
+        case HcIrSqrt:
+            *Result = HcFloatBits(sqrtf(A));
+            return TRUE;
+        case HcIrRsq:
+            *Result = HcFloatBits(1.0f / sqrtf(A));
+            return TRUE;
+        case HcIrRcp:
+            *Result = HcFloatBits(1.0f / A);
+            return TRUE;
+        case HcIrExp:
+            *Result = HcFloatBits(exp2f(A));
+            return TRUE;
+        case HcIrLog:
+            *Result = HcFloatBits(log2f(A));
+            return TRUE;
+        case HcIrSin:
+            *Result = HcFloatBits(sinf(A));
+            return TRUE;
+        case HcIrCos:
+            *Result = HcFloatBits(cosf(A));
+            return TRUE;
+        case HcIrEq:
+            *Result = A == B ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrNe:
+            *Result = A != B ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrLt:
+            *Result = A < B ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrGe:
+            *Result = A >= B ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrIAdd:
+            *Result = U + V;
+            return TRUE;
+        case HcIrIMul:
+            *Result = U * V;
+            return TRUE;
+        case HcIrIMad:
+            *Result = U * V + W;
+            return TRUE;
+        case HcIrINeg:
+            *Result = 0u - U;
+            return TRUE;
+        case HcIrIMin:
+            *Result = (INT)U < (INT)V ? U : V;
+            return TRUE;
+        case HcIrIMax:
+            *Result = (INT)U > (INT)V ? U : V;
+            return TRUE;
+        case HcIrUMin:
+            *Result = U < V ? U : V;
+            return TRUE;
+        case HcIrUMax:
+            *Result = U > V ? U : V;
+            return TRUE;
+        case HcIrUDiv:
+            *Result = V == 0 ? 0xFFFFFFFFu : U / V;
+            return TRUE;
+        case HcIrURem:
+            *Result = V == 0 ? 0xFFFFFFFFu : U % V;
+            return TRUE;
+        case HcIrIShl:
+            *Result = U << (V & 31);
+            return TRUE;
+        case HcIrIShr:
+            *Result = (UINT)((INT)U >> (V & 31));
+            return TRUE;
+        case HcIrUShr:
+            *Result = U >> (V & 31);
+            return TRUE;
+        case HcIrAnd:
+            *Result = U & V;
+            return TRUE;
+        case HcIrOr:
+            *Result = U | V;
+            return TRUE;
+        case HcIrXor:
+            *Result = U ^ V;
+            return TRUE;
+        case HcIrNot:
+            *Result = ~U;
+            return TRUE;
+        case HcIrIEq:
+            *Result = U == V ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrINe:
+            *Result = U != V ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrILt:
+            *Result = (INT)U < (INT)V ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrIGe:
+            *Result = (INT)U >= (INT)V ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrULt:
+            *Result = U < V ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrUGe:
+            *Result = U >= V ? HC_TRUE : 0;
+            return TRUE;
+        case HcIrFtoI:
+            if (A != A)
+                *Result = 0;
+            else if (A >= 2147483648.0f)
+                *Result = 0x7FFFFFFFu;
+            else if (A <= -2147483648.0f)
+                *Result = 0x80000000u;
+            else
+                *Result = (UINT)(INT)A;
+            return TRUE;
+        case HcIrFtoU:
+            if (A != A || A <= 0.0f)
+                *Result = 0;
+            else if (A >= 4294967296.0f)
+                *Result = 0xFFFFFFFFu;
+            else
+                *Result = (UINT)A;
+            return TRUE;
+        case HcIrItoF:
+            *Result = HcFloatBits((float)(INT)U);
+            return TRUE;
+        case HcIrUtoF:
+            *Result = HcFloatBits((float)U);
+            return TRUE;
+        case HcIrMovc:
+            *Result = U != 0 ? V : W;
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* Emission */
+
+static VOID
+HcAppendKey(
+    _Inout_ std::string& Key,
+    _In_ UINT Value)
+{
+    Key.append((const CHAR*)&Value, sizeof(Value));
+}
+
+static BOOL
+HcIsPure(
+    _In_ HC_IR_OP Op)
+{
+    return Op < HcIrStoreIndexable && Op != HcIrLoadIndexable;
+}
+
+UINT
+HcLowerer::Emit(
+    _In_ HC_IR_INST& Inst)
+{
+    std::string Key;
+    UINT Id;
+
+    for (UINT& Arg : Inst.Args)
+        Arg = Ir.Resolve(Arg);
+
+    if (HcIsPure(Inst.Op) && !(Inst.Flags & HC_INST_SIDE_EFFECT))
+    {
+        HcAppendKey(Key, Inst.Op);
+        HcAppendKey(Key, Inst.Width);
+        for (UINT Arg : Inst.Args)
+            HcAppendKey(Key, Arg);
+        for (UINT Index = 0; Index < Inst.ArgCount; Index++)
+            HcAppendKey(Key, Inst.ArgWidth[Index]);
+        HcAppendKey(Key, Inst.Resource);
+        HcAppendKey(Key, Inst.Sampler);
+        HcAppendKey(Key, (UINT)Inst.Offsets[0]);
+        HcAppendKey(Key, (UINT)Inst.Offsets[1]);
+        HcAppendKey(Key, (UINT)Inst.Offsets[2]);
+        HcAppendKey(Key, Inst.Aux);
+        HcAppendKey(Key, Inst.Aux2);
+        HcAppendKey(Key, *(const UINT*)Inst.Swizzle);
+
+        for (size_t Level = Cse.size(); Level-- > 0;)
+        {
+            auto Found = Cse[Level].find(Key);
+
+            if (Found != Cse[Level].end() && Found->second < Ir.Insts.size() && !Ir.Insts[Found->second].Dead)
+                return Found->second;
+        }
+    }
+
+    Id = (UINT)Ir.Insts.size();
+    Ir.Insts.push_back(Inst);
+    for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+    {
+        UINT Value = Ir.NewValue(HcValueInst);
+
+        Ir.Values[Value].Inst = Id;
+        Ir.Values[Value].Lane = Lane;
+        Ir.Insts[Id].Result[Lane] = Value;
+    }
+
+    if (!Key.empty() && !Cse.empty())
+        Cse.back()[Key] = Id;
+
+    AppendInst(Id);
+    return Id;
+}
+
+VOID
+HcLowerer::AppendInst(
+    _In_ UINT Inst)
+{
+    UINT Node = Ir.NewNode(HcNodeInst);
+
+    Ir.Nodes[Node].Inst = Inst;
+    Ir.Append(Block, Node);
+}
+
+/* Identities that need no instruction, like x * 1 or x + 0 */
+BOOL
+HcLowerer::Simplify(
+    _In_ HC_IR_OP Op,
+    _In_reads_(Count) const UINT* Args,
+    _In_ UINT Count,
+    _Out_ UINT* Result)
+{
+    auto Is = [&](UINT Index, UINT Bits) -> BOOL {
+        return Index < Count && Ir.IsConst(Args[Index]) && Ir.ConstBits(Args[Index]) == Bits;
+    };
+
+    *Result = HC_NONE;
+    switch (Op)
+    {
+        case HcIrMov:
+            *Result = Args[0];
+            return TRUE;
+        case HcIrAdd:
+            if (Is(1, 0) || Is(1, 0x80000000u))
+                *Result = Args[0];
+            else if (Is(0, 0) || Is(0, 0x80000000u))
+                *Result = Args[1];
+            break;
+        case HcIrMul:
+            if (Is(1, HC_FLOAT_ONE))
+                *Result = Args[0];
+            else if (Is(0, HC_FLOAT_ONE))
+                *Result = Args[1];
+            break;
+        case HcIrDiv:
+            if (Is(1, HC_FLOAT_ONE))
+                *Result = Args[0];
+            break;
+        case HcIrIAdd:
+        case HcIrOr:
+        case HcIrXor:
+            if (Is(1, 0))
+                *Result = Args[0];
+            else if (Is(0, 0))
+                *Result = Args[1];
+            break;
+        case HcIrIMul:
+            if (Is(1, 1))
+                *Result = Args[0];
+            else if (Is(0, 1))
+                *Result = Args[1];
+            break;
+        case HcIrAnd:
+            if (Is(1, HC_TRUE))
+                *Result = Args[0];
+            else if (Is(0, HC_TRUE))
+                *Result = Args[1];
+            else if (Is(0, 0) || Is(1, 0))
+                *Result = Ir.Constant(0);
+            break;
+        case HcIrIShl:
+        case HcIrIShr:
+        case HcIrUShr:
+            if (Is(1, 0))
+                *Result = Args[0];
+            break;
+        case HcIrMovc:
+            if (Ir.IsConst(Args[0]))
+                *Result = Ir.ConstBits(Args[0]) != 0 ? Args[1] : Args[2];
+            else if (Ir.Resolve(Args[1]) == Ir.Resolve(Args[2]))
+                *Result = Args[1];
+            break;
+        case HcIrNeg:
+        case HcIrINeg:
+        case HcIrNot:
+        {
+            UINT Source = Ir.Resolve(Args[0]);
+            const HC_IR_VALUE& Value = Ir.Values[Source];
+
+            if (Value.Kind == HcValueInst && Ir.Insts[Value.Inst].Op == Op)
+                *Result = Ir.Insts[Value.Inst].Args[Value.Lane];
+            break;
+        }
+        case HcIrSat:
+        {
+            UINT Source = Ir.Resolve(Args[0]);
+            const HC_IR_VALUE& Value = Ir.Values[Source];
+
+            if (Value.Kind == HcValueInst && Ir.Insts[Value.Inst].Op == HcIrSat)
+                *Result = Source;
+            break;
+        }
+        default:
+            break;
+    }
+
+    return *Result != HC_NONE;
+}
+
+HC_VALUES
+HcLowerer::LaneOp(
+    _In_ HC_IR_OP Op,
+    _In_ const std::vector<const HC_VALUES*>& Operands)
+{
+    HC_VALUES Results;
+    UINT Width = 0;
+
+    for (const HC_VALUES* Operand : Operands)
+        Width = std::max<UINT>(Width, (UINT)Operand->size());
+
+    Results.assign(Width, HC_NONE);
+    for (UINT Start = 0; Start < Width; Start += 4)
+    {
+        UINT Count = std::min<UINT>(4, Width - Start);
+        std::vector<UINT> Pending;
+
+        for (UINT Lane = 0; Lane < Count; Lane++)
+        {
+            UINT Args[3];
+            UINT Bits[3];
+            BOOL Constant = TRUE;
+            UINT Folded;
+
+            for (size_t Index = 0; Index < Operands.size(); Index++)
+            {
+                const HC_VALUES& Operand = *Operands[Index];
+
+                Args[Index] = Ir.Resolve(Operand.size() == 1 ? Operand[0] : Operand[Start + Lane]);
+                if (Ir.IsConst(Args[Index]))
+                    Bits[Index] = Ir.ConstBits(Args[Index]);
+                else
+                    Constant = FALSE;
+            }
+
+            if (Constant && HcFoldLane(Op, Bits, (UINT)Operands.size(), &Folded))
+            {
+                Results[Start + Lane] = Ir.Constant(Folded);
+                continue;
+            }
+
+            if (Simplify(Op, Args, (UINT)Operands.size(), &Folded))
+            {
+                Results[Start + Lane] = Folded;
+                continue;
+            }
+
+            Pending.push_back(Lane);
+        }
+
+        if (Pending.empty())
+            continue;
+
+        HC_IR_INST Inst;
+        UINT Id;
+
+        Inst.Op = Op;
+        Inst.Width = (UINT)Pending.size();
+        Inst.ArgCount = (UCHAR)Operands.size();
+        for (size_t Index = 0; Index < Operands.size(); Index++)
+        {
+            const HC_VALUES& Operand = *Operands[Index];
+
+            Inst.ArgWidth[Index] = (UCHAR)Pending.size();
+            for (UINT Lane : Pending)
+                Inst.Args.push_back(Operand.size() == 1 ? Operand[0] : Operand[Start + Lane]);
+        }
+
+        Id = Emit(Inst);
+        for (size_t Index = 0; Index < Pending.size(); Index++)
+            Results[Start + Pending[Index]] = Ir.Insts[Id].Result[Index];
+    }
+
+    return Results;
+}
+
+HC_VALUES
+HcLowerer::Lanes(
+    _In_ HC_IR_OP Op,
+    _In_ const HC_VALUES& A)
+{
+    return LaneOp(Op, { &A });
+}
+
+HC_VALUES
+HcLowerer::Lanes(
+    _In_ HC_IR_OP Op,
+    _In_ const HC_VALUES& A,
+    _In_ const HC_VALUES& B)
+{
+    return LaneOp(Op, { &A, &B });
+}
+
+HC_VALUES
+HcLowerer::Lanes(
+    _In_ HC_IR_OP Op,
+    _In_ const HC_VALUES& A,
+    _In_ const HC_VALUES& B,
+    _In_ const HC_VALUES& C)
+{
+    return LaneOp(Op, { &A, &B, &C });
+}
+
+UINT
+HcLowerer::Dot(
+    _In_ const HC_VALUES& A,
+    _In_ const HC_VALUES& B)
+{
+    HC_IR_INST Inst;
+    UINT Count = (UINT)std::max(A.size(), B.size());
+    BOOL Constant = TRUE;
+    float Sum = 0.0f;
+
+    if (Count == 1)
+        return Op2(HcIrMul, A[0], B[0]);
+
+    for (UINT Lane = 0; Lane < Count; Lane++)
+    {
+        UINT Left = A[A.size() == 1 ? 0 : Lane];
+        UINT Right = B[B.size() == 1 ? 0 : Lane];
+
+        if (!Ir.IsConst(Left) || !Ir.IsConst(Right))
+        {
+            Constant = FALSE;
+            break;
+        }
+        Sum = Lane == 0 ? HcBitsFloat(Ir.ConstBits(Left)) * HcBitsFloat(Ir.ConstBits(Right))
+                        : HcBitsFloat(Ir.ConstBits(Left)) * HcBitsFloat(Ir.ConstBits(Right)) + Sum;
+    }
+
+    if (Constant)
+        return Float(Sum);
+
+    Inst.Op = Count == 2 ? HcIrDp2 : Count == 3 ? HcIrDp3 : HcIrDp4;
+    Inst.Width = 1;
+    Inst.ArgCount = 2;
+    Inst.ArgWidth[0] = (UCHAR)Count;
+    Inst.ArgWidth[1] = (UCHAR)Count;
+    for (UINT Lane = 0; Lane < Count; Lane++)
+        Inst.Args.push_back(A[A.size() == 1 ? 0 : Lane]);
+    for (UINT Lane = 0; Lane < Count; Lane++)
+        Inst.Args.push_back(B[B.size() == 1 ? 0 : Lane]);
+    return Ir.Insts[Emit(Inst)].Result[0];
+}
+
+UINT
+HcLowerer::ResourceInst(
+    _In_ HC_IR_OP Op,
+    _In_ UINT Width,
+    _In_ UINT Resource,
+    _In_ UINT Sampler,
+    _In_ const std::vector<HC_VALUES>& Operands,
+    _Out_ HC_VALUES& Results)
+{
+    HC_IR_INST Inst;
+    UINT Id;
+
+    Inst.Op = Op;
+    Inst.Width = Width;
+    Inst.Resource = Resource;
+    Inst.Sampler = Sampler;
+    Inst.ArgCount = (UCHAR)Operands.size();
+    for (size_t Index = 0; Index < Operands.size(); Index++)
+    {
+        Inst.ArgWidth[Index] = (UCHAR)Operands[Index].size();
+        Inst.Args.insert(Inst.Args.end(), Operands[Index].begin(), Operands[Index].end());
+    }
+
+    if (Op >= HcIrStoreIndexable)
+        Inst.Flags |= HC_INST_SIDE_EFFECT;
+
+    Id = Emit(Inst);
+    Results.clear();
+    for (UINT Lane = 0; Lane < Width; Lane++)
+        Results.push_back(Ir.Insts[Id].Result[Lane]);
+    return Id;
+}
+
+/* Environment */
+
+HC_VALUES
+HcLowerer::Zeroes(
+    _In_ const HC_TYPE* Type)
+{
+    return HC_VALUES(HcComponentCount(Type), Ir.Constant(0));
+}
+
+HC_VALUES&
+HcLowerer::Storage(
+    _In_ HC_VARIABLE* Variable)
+{
+    auto Found = State.Env.find(Variable);
+
+    if (Found != State.Env.end())
+        return Found->second;
+
+    /* Statics start out with their initializer the first time they are touched */
+    HC_VALUES Initial = Zeroes(Variable->Type);
+
+    if (Variable->Init != nullptr && (Variable->Storage & HC_STORE_STATIC))
+        Initial = Expr(Variable->Init);
+
+    return State.Env[Variable] = Initial;
+}
+
+/* Joins the two states after a branch, making phis or selects for what differs */
+VOID
+HcLowerer::Merge(
+    _In_ UINT Node,
+    _In_ UINT Condition,
+    _In_ HC_STATE& Then,
+    _In_ HC_STATE& Else,
+    _In_ BOOL Flat)
+{
+    HC_ENV Joined;
+
+    if (!Then.Reachable && !Else.Reachable)
+    {
+        State = Then;
+        State.Reachable = FALSE;
+        return;
+    }
+
+    if (!Then.Reachable)
+    {
+        State = Else;
+        return;
+    }
+
+    if (!Else.Reachable)
+    {
+        State = Then;
+        return;
+    }
+
+    for (auto& Entry : Then.Env)
+    {
+        auto Other = Else.Env.find(Entry.first);
+        HC_VALUES Values;
+
+        if (Other == Else.Env.end())
+            continue;
+
+        Values = Entry.second;
+        for (size_t Index = 0; Index < Values.size() && Index < Other->second.size(); Index++)
+        {
+            UINT Left = Ir.Resolve(Entry.second[Index]);
+            UINT Right = Ir.Resolve(Other->second[Index]);
+
+            if (Left == Right)
+                continue;
+
+            if (Flat)
+            {
+                Values[Index] = Op3(HcIrMovc, Condition, Left, Right);
+            }
+            else
+            {
+                HC_IR_PHI Phi;
+
+                Phi.Result = Ir.NewValue(HcValuePhi);
+                Ir.Values[Phi.Result].Node = Node;
+                Phi.Inputs.push_back(Left);
+                Phi.Inputs.push_back(Right);
+                Ir.Nodes[Node].Phis.push_back(Phi);
+                Values[Index] = Phi.Result;
+            }
+        }
+
+        Joined[Entry.first] = Values;
+    }
+
+    State.Env = Joined;
+    State.Reachable = TRUE;
+}
+
+/* Conversions */
+
+UINT
+HcLowerer::ConvertScalar(
+    _In_ UINT Value,
+    _In_ HC_BASE From,
+    _In_ HC_BASE To)
+{
+    BOOL FromFloat = HcIsFloatBase(From);
+    BOOL ToFloat = HcIsFloatBase(To);
+
+    if (From == To)
+        return Value;
+
+    if (To == HcBaseBool)
+    {
+        if (FromFloat)
+            return Op2(HcIrNe, Value, Float(0.0f));
+        return Op2(HcIrINe, Value, Ir.Constant(0));
+    }
+
+    if (From == HcBaseBool)
+    {
+        if (ToFloat)
+            return Op2(HcIrAnd, Value, Ir.Constant(HC_FLOAT_ONE));
+        return Op2(HcIrAnd, Value, Ir.Constant(1));
+    }
+
+    if (FromFloat && ToFloat)
+        return Value;
+
+    if (FromFloat)
+        return Op1(HcIsSignedBase(To) ? HcIrFtoI : HcIrFtoU, Value);
+
+    if (ToFloat)
+        return Op1(HcIsSignedBase(From) ? HcIrItoF : HcIrUtoF, Value);
+
+    return Value;
+}
+
+HC_VALUES
+HcLowerer::Convert(
+    _In_ const HC_VALUES& Values,
+    _In_ const HC_TYPE* From,
+    _In_ const HC_TYPE* To)
+{
+    UINT Count = HcComponentCount(To);
+    HC_VALUES Result;
+    std::vector<std::pair<HC_BASE, HC_BASE>> Kinds;
+    BOOL Uniform = TRUE;
+
+    if (To->Shape == HcShapeObject || To->Shape == HcShapeVoid)
+        return Values;
+
+    for (UINT Index = 0; Index < Count; Index++)
+    {
+        UINT Source = Values.size() == 1 ? 0 : Index;
+        HC_BASE FromBase = HcComponentBase(From, Source);
+        HC_BASE ToBase = HcComponentBase(To, Index);
+
+        if (Source >= Values.size())
+            break;
+        Result.push_back(Values[Source]);
+        Kinds.emplace_back(FromBase, ToBase);
+        if (Kinds[0] != Kinds.back())
+            Uniform = FALSE;
+    }
+
+    /* Convert whole vectors at once so they stay one instruction */
+    if (Uniform && !Kinds.empty() && Kinds[0].first != Kinds[0].second)
+    {
+        HC_BASE FromBase = Kinds[0].first;
+        HC_BASE ToBase = Kinds[0].second;
+        BOOL FromFloat = HcIsFloatBase(FromBase);
+        BOOL ToFloat = HcIsFloatBase(ToBase);
+
+        if (ToBase == HcBaseBool)
+            return Lanes(FromFloat ? HcIrNe : HcIrINe, Result, HC_VALUES{ FromFloat ? Float(0.0f) : Ir.Constant(0) });
+        if (FromBase == HcBaseBool)
+            return Lanes(HcIrAnd, Result, HC_VALUES{ Ir.Constant(ToFloat ? HC_FLOAT_ONE : 1) });
+        if (FromFloat && !ToFloat)
+            return Lanes(HcIsSignedBase(ToBase) ? HcIrFtoI : HcIrFtoU, Result);
+        if (!FromFloat && ToFloat)
+            return Lanes(HcIsSignedBase(FromBase) ? HcIrItoF : HcIrUtoF, Result);
+        return Result;
+    }
+
+    for (UINT Index = 0; Index < Result.size(); Index++)
+        Result[Index] = ConvertScalar(Result[Index], Kinds[Index].first, Kinds[Index].second);
+    return Result;
+}
+
+/* Resources */
+
+UINT
+HcLowerer::ResourceOf(
+    _In_ HC_VARIABLE* Variable)
+{
+    auto Found = ResourceMap.find(Variable);
+    HC_IR_RESOURCE Resource;
+    const HC_TYPE* Type = Variable->Type;
+    UINT Count = 1;
+
+    if (Found != ResourceMap.end())
+        return Found->second;
+
+    while (Type->Shape == HcShapeArray)
+    {
+        Count *= Type->Count;
+        Type = Type->Element;
+    }
+
+    Resource.Variable = Variable;
+    Resource.Name = Variable->Name;
+    Resource.Object = Type->Object;
+    Resource.Inner = Type->Inner;
+    Resource.Count = Count;
+    Resource.Samples = Type->Samples;
+    Resource.Comparison = Type->Object == HcObjectSamplerComparison;
+
+    if (HcIsSamplerObject(Type->Object))
+    {
+        Resource.Type = D3D_SIT_SAMPLER;
+    }
+    else
+    {
+        static const struct
+        {
+            HC_OBJECT Object;
+            D3D_SHADER_INPUT_TYPE Type;
+            D3D_SRV_DIMENSION Dimension;
+        } Kinds[] = {
+            { HcObjectTexture, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE2D },
+            { HcObjectTexture1D, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE1D },
+            { HcObjectTexture1DArray, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE1DARRAY },
+            { HcObjectTexture2D, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE2D },
+            { HcObjectTexture2DArray, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE2DARRAY },
+            { HcObjectTexture2DMS, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE2DMS },
+            { HcObjectTexture2DMSArray, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE2DMSARRAY },
+            { HcObjectTexture3D, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURE3D },
+            { HcObjectTextureCube, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURECUBE },
+            { HcObjectTextureCubeArray, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_TEXTURECUBEARRAY },
+            { HcObjectBuffer, D3D_SIT_TEXTURE, D3D_SRV_DIMENSION_BUFFER },
+            { HcObjectStructuredBuffer, D3D_SIT_STRUCTURED, D3D_SRV_DIMENSION_BUFFER },
+            { HcObjectByteAddressBuffer, D3D_SIT_BYTEADDRESS, D3D_SRV_DIMENSION_BUFFER },
+            { HcObjectRWTexture1D, D3D_SIT_UAV_RWTYPED, D3D_SRV_DIMENSION_TEXTURE1D },
+            { HcObjectRWTexture1DArray, D3D_SIT_UAV_RWTYPED, D3D_SRV_DIMENSION_TEXTURE1DARRAY },
+            { HcObjectRWTexture2D, D3D_SIT_UAV_RWTYPED, D3D_SRV_DIMENSION_TEXTURE2D },
+            { HcObjectRWTexture2DArray, D3D_SIT_UAV_RWTYPED, D3D_SRV_DIMENSION_TEXTURE2DARRAY },
+            { HcObjectRWTexture3D, D3D_SIT_UAV_RWTYPED, D3D_SRV_DIMENSION_TEXTURE3D },
+            { HcObjectRWBuffer, D3D_SIT_UAV_RWTYPED, D3D_SRV_DIMENSION_BUFFER },
+            { HcObjectRWStructuredBuffer, D3D_SIT_UAV_RWSTRUCTURED, D3D_SRV_DIMENSION_BUFFER },
+            { HcObjectRWByteAddressBuffer, D3D_SIT_UAV_RWBYTEADDRESS, D3D_SRV_DIMENSION_BUFFER },
+            { HcObjectAppendStructuredBuffer, D3D_SIT_UAV_APPEND_STRUCTURED, D3D_SRV_DIMENSION_BUFFER },
+            { HcObjectConsumeStructuredBuffer, D3D_SIT_UAV_CONSUME_STRUCTURED, D3D_SRV_DIMENSION_BUFFER },
+        };
+
+        for (const auto& Kind : Kinds)
+        {
+            if (Kind.Object == Type->Object)
+            {
+                Resource.Type = Kind.Type;
+                Resource.Dimension = Kind.Dimension;
+                break;
+            }
+        }
+
+        if (Type->Inner != nullptr && HcIsNumeric(Type->Inner))
+        {
+            HC_BASE Base = Type->Inner->Base;
+
+            Resource.Components = HcComponentCount(Type->Inner);
+            Resource.ReturnType = HcIsSignedBase(Base)      ? D3D_RETURN_TYPE_SINT
+                                  : HcIsIntBase(Base)       ? D3D_RETURN_TYPE_UINT
+                                  : Base == HcBaseBool      ? D3D_RETURN_TYPE_UINT
+                                  : Base == HcBaseDouble    ? D3D_RETURN_TYPE_DOUBLE
+                                                            : D3D_RETURN_TYPE_FLOAT;
+            if (Type->Inner->Alias != nullptr && Type->Inner->Alias->compare(0, 6, "unorm ") == 0)
+                Resource.ReturnType = D3D_RETURN_TYPE_UNORM;
+            else if (Type->Inner->Alias != nullptr && Type->Inner->Alias->compare(0, 6, "snorm ") == 0)
+                Resource.ReturnType = D3D_RETURN_TYPE_SNORM;
+        }
+
+        if (Type->Inner != nullptr && (Resource.Type == D3D_SIT_STRUCTURED || Resource.Type == D3D_SIT_UAV_RWSTRUCTURED ||
+                                       Resource.Type == D3D_SIT_UAV_APPEND_STRUCTURED ||
+                                       Resource.Type == D3D_SIT_UAV_CONSUME_STRUCTURED))
+        {
+            Resource.Stride = HcComponentCount(Type->Inner) * 4;
+            Resource.ReturnType = D3D_RETURN_TYPE_MIXED;
+        }
+    }
+
+    Ir.Resources.push_back(Resource);
+    ResourceMap[Variable] = (UINT)Ir.Resources.size() - 1;
+    return (UINT)Ir.Resources.size() - 1;
+}
+
+UINT
+HcLowerer::ResourceIndex(
+    _In_ HC_EXPR* Object,
+    _Out_opt_ UINT* Element)
+{
+    HC_VALUES Values = Expr(Object);
+    UINT Value;
+
+    if (Element != nullptr)
+        *Element = 0;
+    if (Values.empty())
+        return HC_NONE;
+
+    Value = Ir.Resolve(Values[0]);
+    if (Ir.Values[Value].Kind != HcValueResource && Ir.Values[Value].Kind != HcValueSampler)
+        return HC_NONE;
+
+    if (Element != nullptr)
+        *Element = Ir.Values[Value].Offset;
+    return Ir.Values[Value].Bits;
+}
+
+/* Expressions */
+
+static const void*
+HcRootOf(
+    _In_ HC_EXPR* Expr)
+{
+    while (Expr->Kind == HcExprMember || Expr->Kind == HcExprSwizzle || Expr->Kind == HcExprIndex)
+        Expr = Expr->Args[0];
+
+    if (Expr->Kind == HcExprVariable)
+        return Expr->Variable;
+    return nullptr;
+}
+
+static UINT
+HcFieldStart(
+    _In_ const HC_STRUCT* Struct,
+    _In_ UINT Member)
+{
+    UINT Start = 0;
+
+    for (UINT Index = 0; Index < Member; Index++)
+        Start += HcComponentCount(Struct->Fields[Index].Type);
+    return Start;
+}
+
+/* Reads of constant buffer variables become buffer values or dynamic loads */
+BOOL
+HcLowerer::UniformAccess(
+    _In_ HC_EXPR* Access,
+    _Out_ HC_VALUES& Values)
+{
+    std::vector<HC_EXPR*> Path;
+    HC_EXPR* Walk = Access;
+    HC_VARIABLE* Variable;
+    const HC_TYPE* Type;
+    UINT BufferIndex = HC_NONE;
+    UINT Offset;
+    UINT Dynamic = HC_NONE;
+    UINT Stride = 0;
+    std::vector<UINT> Components;
+
+    Values.clear();
+    while (Walk->Kind == HcExprMember || Walk->Kind == HcExprSwizzle || Walk->Kind == HcExprIndex)
+    {
+        Path.push_back(Walk);
+        Walk = Walk->Args[0];
+    }
+
+    if (Walk->Kind != HcExprVariable || Walk->Variable->Buffer == nullptr)
+        return FALSE;
+
+    Variable = Walk->Variable;
+    for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
+    {
+        if (Program.Buffers[Index] == Variable->Buffer)
+            BufferIndex = Index;
+    }
+
+    /* Walk down the path keeping a byte offset and the components still selected */
+    Type = Variable->Type;
+    Offset = Variable->Offset;
+    for (UINT Index = 0; Index < HcComponentCount(Type); Index++)
+        Components.push_back(Index);
+
+    for (size_t Step = Path.size(); Step-- > 0;)
+    {
+        HC_EXPR* Node = Path[Step];
+
+        if (Node->Kind == HcExprMember)
+        {
+            UINT Start = HcFieldStart(Type->Struct, Node->Member);
+            UINT Count = HcComponentCount(Node->Type);
+            std::vector<UINT> Picked(Components.begin() + Start, Components.begin() + Start + Count);
+            UINT Base = HcBufferComponentOffset(Type, Start);
+
+            /* Keep offsets relative to the field so its own layout applies */
+            Offset += Base - HcBufferComponentOffset(Node->Type, 0);
+            Components.clear();
+            for (UINT Index = 0; Index < Count; Index++)
+                Components.push_back(Index);
+            (VOID)Picked;
+            Type = Node->Type;
+            continue;
+        }
+
+        if (Node->Kind == HcExprSwizzle)
+        {
+            std::vector<UINT> Picked;
+
+            for (UINT Index = 0; Index < Node->ComponentCount; Index++)
+                Picked.push_back(Components[Node->Components[Index]]);
+            Components = Picked;
+            continue;
+        }
+
+        /* Index */
+        {
+            HC_VALUES IndexValue = Expr(Node->Args[1]);
+            UINT Element = HC_NONE;
+
+            if (Ir.IsConst(IndexValue[0]))
+                Element = Ir.ConstBits(IndexValue[0]);
+
+            if (Type->Shape == HcShapeArray)
+            {
+                UINT ElementSize = (HcBufferSize(Type->Element) + 15) & ~15u;
+                UINT Count = HcComponentCount(Type->Element);
+
+                if (Element != HC_NONE)
+                {
+                    Offset += Element * ElementSize;
+                }
+                else
+                {
+                    if (Dynamic != HC_NONE)
+                    {
+                        UINT Scaled = Op2(HcIrIMul, IndexValue[0], Ir.Constant(ElementSize / 16));
+
+                        Dynamic = Op2(HcIrIAdd, Dynamic, Scaled);
+                    }
+                    else
+                    {
+                        Dynamic = IndexValue[0];
+                        Stride = ElementSize / 16;
+                        if (Stride != 1)
+                        {
+                            Dynamic = Op2(HcIrIMul, Dynamic, Ir.Constant(Stride));
+                            Stride = 1;
+                        }
+                    }
+                }
+
+                Components.clear();
+                for (UINT Index = 0; Index < Count; Index++)
+                    Components.push_back(Index);
+                Type = Type->Element;
+                continue;
+            }
+
+            if (Type->Shape == HcShapeMatrix)
+            {
+                std::vector<UINT> Picked;
+
+                if (Element == HC_NONE)
+                {
+                    /* Dynamic row of a matrix: rows are registers only when row major */
+                    if (!HcIsRowMajor(Type))
+                        return FALSE;
+                    Dynamic = Dynamic == HC_NONE ? IndexValue[0] : Op2(HcIrIAdd, Dynamic, IndexValue[0]);
+                    for (UINT Column = 0; Column < Type->Columns; Column++)
+                        Picked.push_back(Column);
+                    Components = Picked;
+                    Type = Program.Vector(Type->Base, Type->Columns);
+                    continue;
+                }
+
+                for (UINT Column = 0; Column < Type->Columns; Column++)
+                    Picked.push_back(Element * Type->Columns + Column);
+                {
+                    const HC_TYPE* Matrix = Type;
+                    std::vector<UINT> Offsets;
+
+                    for (UINT Pick : Picked)
+                        Offsets.push_back(HcBufferComponentOffset(Matrix, Pick));
+
+                    /* Materialize the row now since the matrix layout does not carry over */
+                    for (UINT Pick : Offsets)
+                    {
+                        UINT Value = Ir.NewValue(HcValueBuffer);
+
+                        Ir.Values[Value].Element = BufferIndex;
+                        Ir.Values[Value].Offset = Offset + Pick;
+                        Values.push_back(Value);
+                    }
+
+                    if (Step == 0 && Dynamic == HC_NONE)
+                    {
+                        HC_VALUES Row = Values;
+
+                        Values.clear();
+                        for (UINT Index = 0; Index < Node->Type->Columns; Index++)
+                            Values.push_back(Row[Index]);
+                        goto Finish;
+                    }
+
+                    if (Dynamic != HC_NONE)
+                        return FALSE;
+
+                    /* Continue with a swizzle on the row we just produced */
+                    HC_VALUES Row = Values;
+
+                    Values.clear();
+                    for (size_t Rest = Step; Rest-- > 0;)
+                    {
+                        HC_EXPR* After = Path[Rest];
+                        HC_VALUES Next;
+
+                        if (After->Kind == HcExprSwizzle)
+                        {
+                            for (UINT Index = 0; Index < After->ComponentCount; Index++)
+                                Next.push_back(Row[After->Components[Index]]);
+                        }
+                        else if (After->Kind == HcExprIndex)
+                        {
+                            HC_VALUES Inner = Expr(After->Args[1]);
+
+                            if (!Ir.IsConst(Inner[0]))
+                            {
+                                HC_VALUES Picked2;
+
+                                Picked2.push_back(Row[0]);
+                                for (UINT Index = 1; Index < Row.size(); Index++)
+                                {
+                                    UINT Match = Op2(HcIrIEq, Inner[0], Ir.Constant(Index));
+
+                                    Picked2[0] = Op3(HcIrMovc, Match, Row[Index], Picked2[0]);
+                                }
+                                Next = Picked2;
+                            }
+                            else
+                            {
+                                Next.push_back(Row[Ir.ConstBits(Inner[0])]);
+                            }
+                        }
+                        else
+                        {
+                            return FALSE;
+                        }
+                        Row = Next;
+                    }
+                    Values = Row;
+                    goto Finish;
+                }
+            }
+
+            /* Vector element */
+            if (Element != HC_NONE)
+            {
+                Components = std::vector<UINT>{ Components[Element] };
+                Type = Program.Scalar(Type->Base);
+                continue;
+            }
+
+            {
+                HC_VALUES Whole;
+
+                for (UINT Component : Components)
+                {
+                    UINT Value = Ir.NewValue(HcValueBuffer);
+
+                    Ir.Values[Value].Element = BufferIndex;
+                    Ir.Values[Value].Offset = Offset + HcBufferComponentOffset(Type, Component);
+                    Whole.push_back(Value);
+                }
+
+                if (Dynamic != HC_NONE)
+                    return FALSE;
+
+                UINT Picked = Whole[0];
+                for (UINT Index = 1; Index < Whole.size(); Index++)
+                    Picked = Op3(HcIrMovc, Op2(HcIrIEq, IndexValue[0], Ir.Constant(Index)), Whole[Index], Picked);
+                Values.push_back(Picked);
+                goto Finish;
+            }
+        }
+    }
+
+    for (UINT Component : Components)
+    {
+        UINT ByteOffset = Offset + HcBufferComponentOffset(Type, Component);
+
+        if (Dynamic == HC_NONE)
+        {
+            UINT Value = Ir.NewValue(HcValueBuffer);
+
+            Ir.Values[Value].Element = BufferIndex;
+            Ir.Values[Value].Offset = ByteOffset;
+            Values.push_back(Value);
+        }
+        else
+        {
+            HC_IR_INST Inst;
+            UINT Id;
+
+            Inst.Op = HcIrLoadCb;
+            Inst.Width = 1;
+            Inst.ArgCount = 1;
+            Inst.ArgWidth[0] = 1;
+            Inst.Args.push_back(Dynamic);
+            Inst.Aux = BufferIndex;
+            Inst.Aux2 = ByteOffset / 16;
+            Inst.Swizzle[0] = (UCHAR)((ByteOffset / 4) & 3);
+            Id = Emit(Inst);
+            Values.push_back(Ir.Insts[Id].Result[0]);
+        }
+    }
+
+Finish:
+    /* Bools live as 0 or 1 in memory and become masks here */
+    if (HcComponentBase(Access->Type, 0) == HcBaseBool && HcIsNumeric(Access->Type))
+        Values = Lanes(HcIrINe, Values, HC_VALUES{ Ir.Constant(0) });
+    else if (!HcIsNumeric(Access->Type))
+    {
+        for (UINT Index = 0; Index < Values.size(); Index++)
+        {
+            if (HcComponentBase(Access->Type, Index) == HcBaseBool)
+                Values[Index] = Op2(HcIrINe, Values[Index], Ir.Constant(0));
+        }
+    }
+
+    return TRUE;
+}
+
+BOOL
+HcLowerer::Place(
+    _In_ HC_EXPR* Target,
+    _Out_ HC_PLACE& Out)
+{
+    Out = HC_PLACE();
+    Out.Type = Target->Type;
+
+    switch (Target->Kind)
+    {
+        case HcExprVariable:
+        {
+            UINT Count = HcComponentCount(Target->Type);
+            std::vector<UINT> All;
+
+            Storage(Target->Variable);
+            Out.Root = Target->Variable;
+            for (UINT Index = 0; Index < Count; Index++)
+                All.push_back(Index);
+            Out.Choices.emplace_back(HC_NONE, All);
+            return TRUE;
+        }
+
+        case HcExprMember:
+        {
+            HC_PLACE Base;
+            UINT Start;
+            UINT Count = HcComponentCount(Target->Type);
+
+            if (!Place(Target->Args[0], Base))
+                return FALSE;
+
+            if (Base.Resource)
+            {
+                Out = Base;
+                Out.Type = Target->Type;
+                Out.ByteOffset += HcFieldStart(Target->Args[0]->Type->Struct, Target->Member) * 4;
+                return TRUE;
+            }
+
+            Start = HcFieldStart(Target->Args[0]->Type->Struct, Target->Member);
+            Out.Root = Base.Root;
+            for (auto& Choice : Base.Choices)
+                Out.Choices.emplace_back(Choice.first,
+                                         std::vector<UINT>(Choice.second.begin() + Start, Choice.second.begin() + Start + Count));
+            return TRUE;
+        }
+
+        case HcExprSwizzle:
+        {
+            HC_PLACE Base;
+
+            if (!Place(Target->Args[0], Base))
+                return FALSE;
+
+            if (Base.Resource)
+            {
+                Out = Base;
+                Out.Type = Target->Type;
+                for (UINT Index = 0; Index < Target->ComponentCount; Index++)
+                    Out.Swizzle.push_back(Target->Components[Index]);
+                return TRUE;
+            }
+
+            Out.Root = Base.Root;
+            for (auto& Choice : Base.Choices)
+            {
+                std::vector<UINT> Picked;
+
+                for (UINT Index = 0; Index < Target->ComponentCount; Index++)
+                    Picked.push_back(Choice.second[Target->Components[Index]]);
+                Out.Choices.emplace_back(Choice.first, Picked);
+            }
+            return TRUE;
+        }
+
+        case HcExprIndex:
+        {
+            HC_PLACE Base;
+            HC_VALUES Index;
+            const HC_TYPE* Container = Target->Args[0]->Type;
+            UINT Count = HcComponentCount(Target->Type);
+            UINT Limit;
+            UINT Step;
+
+            if (!Place(Target->Args[0], Base))
+                return FALSE;
+            Index = Expr(Target->Args[1]);
+
+            if (Container->Shape == HcShapeArray)
+            {
+                Limit = Container->Count;
+                Step = Count;
+            }
+            else if (Container->Shape == HcShapeMatrix)
+            {
+                Limit = Container->Rows;
+                Step = Container->Columns;
+            }
+            else
+            {
+                Limit = Container->Columns;
+                Step = 1;
+            }
+
+            Out.Root = Base.Root;
+            if (Ir.IsConst(Index[0]))
+            {
+                UINT Element = Ir.ConstBits(Index[0]);
+
+                if (Element >= Limit)
+                    Element = Limit - 1;
+                for (auto& Choice : Base.Choices)
+                    Out.Choices.emplace_back(Choice.first, std::vector<UINT>(Choice.second.begin() + Element * Step,
+                                                                             Choice.second.begin() + Element * Step + Count));
+                return TRUE;
+            }
+
+            for (auto& Choice : Base.Choices)
+            {
+                for (UINT Element = 0; Element < Limit; Element++)
+                {
+                    UINT Match = Op2(HcIrIEq, Index[0], Ir.Constant(Element));
+
+                    if (Choice.first != HC_NONE)
+                        Match = Op2(HcIrAnd, Match, Choice.first);
+                    Out.Choices.emplace_back(Match, std::vector<UINT>(Choice.second.begin() + Element * Step,
+                                                                      Choice.second.begin() + Element * Step + Count));
+                }
+            }
+            return TRUE;
+        }
+
+        case HcExprMethod:
+            if (Target->Intrinsic != HcMethodIndex)
+                return FALSE;
+            Out.Resource = TRUE;
+            Out.Object = Target->Args[0];
+            Out.Address = Expr(Target->Args[1]);
+            return TRUE;
+
+        default:
+            return FALSE;
+    }
+}
+
+HC_VALUES
+HcLowerer::ReadPlace(
+    _In_ const HC_PLACE& Where)
+{
+    HC_VALUES& Values = State.Env[Where.Root];
+    HC_VALUES Result;
+
+    if (Where.Choices.empty())
+        return Result;
+
+    for (UINT Component : Where.Choices.back().second)
+        Result.push_back(Values[Component]);
+
+    for (size_t Index = Where.Choices.size() - 1; Index-- > 0;)
+    {
+        const auto& Choice = Where.Choices[Index];
+
+        for (size_t Lane = 0; Lane < Result.size(); Lane++)
+        {
+            if (Choice.first == HC_NONE)
+                Result[Lane] = Values[Choice.second[Lane]];
+            else
+                Result[Lane] = Op3(HcIrMovc, Choice.first, Values[Choice.second[Lane]], Result[Lane]);
+        }
+    }
+
+    return Result;
+}
+
+VOID
+HcLowerer::WritePlace(
+    _In_ const HC_PLACE& Where,
+    _In_ const HC_VALUES& Values)
+{
+    if (Where.Resource)
+    {
+        UINT Element;
+        UINT Resource = ResourceIndex(Where.Object, &Element);
+        const HC_IR_RESOURCE* Info;
+        HC_VALUES Results;
+        HC_VALUES Data = Values;
+
+        if (Resource == HC_NONE)
+            return;
+
+        Info = &Ir.Resources[Resource];
+        if (Info->Type == D3D_SIT_UAV_RWSTRUCTURED)
+        {
+            HC_VALUES Index{ Where.Address[0] };
+            HC_VALUES Offset{ Ir.Constant(Where.ByteOffset) };
+
+            ResourceInst(HcIrStoreStructured, 0, Resource, HC_NONE, { Index, Offset, Data }, Results);
+            return;
+        }
+
+        if (!Where.Swizzle.empty())
+        {
+            /* Partial typed stores keep the other components as written by a full store of the element */
+            HC_VALUES Full(Info->Components, Ir.Constant(0));
+
+            for (size_t Index = 0; Index < Where.Swizzle.size() && Index < Data.size(); Index++)
+                Full[Where.Swizzle[Index]] = Data[Index];
+            Data = Full;
+        }
+
+        while (Data.size() < 4)
+            Data.push_back(Data.empty() ? Ir.Constant(0) : Data.back());
+        ResourceInst(HcIrStoreUavTyped, 0, Resource, HC_NONE, { Where.Address, Data }, Results);
+        return;
+    }
+
+    HC_VALUES& Storage = State.Env[Where.Root];
+
+    for (const auto& Choice : Where.Choices)
+    {
+        for (size_t Lane = 0; Lane < Choice.second.size() && Lane < Values.size(); Lane++)
+        {
+            UINT Component = Choice.second[Lane];
+
+            if (Choice.first == HC_NONE)
+                Storage[Component] = Values[Lane];
+            else
+                Storage[Component] = Op3(HcIrMovc, Choice.first, Values[Lane], Storage[Component]);
+        }
+    }
+}
+
+VOID
+HcLowerer::Store(
+    _In_ HC_EXPR* Target,
+    _In_ const HC_VALUES& Values)
+{
+    HC_PLACE Where;
+
+    if (Place(Target, Where))
+        WritePlace(Where, Values);
+}
+
+HC_VALUES
+HcLowerer::Select(
+    _In_ const HC_VALUES& Condition,
+    _In_ const HC_VALUES& Left,
+    _In_ const HC_VALUES& Right)
+{
+    return Lanes(HcIrMovc, Condition, Left, Right);
+}
+
+HC_VALUES
+HcLowerer::Expr(
+    _In_ HC_EXPR* Node)
+{
+    HC_VALUES Values;
+
+    switch (Node->Kind)
+    {
+        case HcExprConstant:
+            for (UINT Index = 0; Index < Node->Value.size(); Index++)
+            {
+                UINT Bits = Node->Value[Index].Uint;
+
+                if (HcComponentBase(Node->Type, Index) == HcBaseBool)
+                    Bits = Bits != 0 ? HC_TRUE : 0;
+                Values.push_back(Ir.Constant(Bits));
+            }
+            if (Values.empty())
+                Values.push_back(Ir.Constant(0));
+            return Values;
+
+        case HcExprVariable:
+        {
+            HC_VARIABLE* Variable = Node->Variable;
+            const HC_TYPE* Leaf = Variable->Type;
+
+            while (Leaf->Shape == HcShapeArray)
+                Leaf = Leaf->Element;
+
+            if (Leaf->Shape == HcShapeObject && Variable->Kind == HcVarGlobal)
+            {
+                UINT Value = Ir.NewValue(HcIsSamplerObject(Leaf->Object) ? HcValueSampler : HcValueResource);
+
+                Ir.Values[Value].Bits = ResourceOf(Variable);
+                return HC_VALUES{ Value };
+            }
+
+            if (Variable->HasConstant && (Variable->Storage & HC_STORE_CONST))
+            {
+                for (UINT Index = 0; Index < Variable->Constant.size(); Index++)
+                {
+                    UINT Bits = Variable->Constant[Index].Uint;
+
+                    if (HcComponentBase(Variable->Type, Index) == HcBaseBool)
+                        Bits = Bits != 0 ? HC_TRUE : 0;
+                    Values.push_back(Ir.Constant(Bits));
+                }
+                return Values;
+            }
+
+            if (Variable->Buffer != nullptr)
+            {
+                UniformAccess(Node, Values);
+                return Values;
+            }
+
+            return Storage(Variable);
+        }
+
+        case HcExprMember:
+        case HcExprSwizzle:
+        case HcExprIndex:
+        {
+            const void* Root = HcRootOf(Node);
+            HC_VALUES Base;
+
+            if (Root != nullptr && ((HC_VARIABLE*)Root)->Buffer != nullptr && !((HC_VARIABLE*)Root)->HasConstant)
+            {
+                if (UniformAccess(Node, Values))
+                    return Values;
+            }
+
+            /* Arrays of resources */
+            if (Node->Kind == HcExprIndex && Node->Args[0]->Type->Shape == HcShapeArray &&
+                HcComponentCount(Node->Type) == 1 && Node->Type->Shape == HcShapeObject)
+            {
+                HC_VALUES Handle = Expr(Node->Args[0]);
+                HC_VALUES Index = Expr(Node->Args[1]);
+                UINT Value = Ir.NewValue(Ir.Values[Ir.Resolve(Handle[0])].Kind);
+
+                Ir.Values[Value].Bits = Ir.Values[Ir.Resolve(Handle[0])].Bits;
+                Ir.Values[Value].Offset = Ir.IsConst(Index[0]) ? Ir.ConstBits(Index[0]) : 0;
+                return HC_VALUES{ Value };
+            }
+
+            Base = Expr(Node->Args[0]);
+            if (Node->Kind == HcExprMember)
+            {
+                UINT Start = HcFieldStart(Node->Args[0]->Type->Struct, Node->Member);
+
+                return HC_VALUES(Base.begin() + Start, Base.begin() + Start + HcComponentCount(Node->Type));
+            }
+
+            if (Node->Kind == HcExprSwizzle)
+            {
+                for (UINT Index = 0; Index < Node->ComponentCount; Index++)
+                    Values.push_back(Base[Node->Components[Index]]);
+                return Values;
+            }
+
+            {
+                const HC_TYPE* Container = Node->Args[0]->Type;
+                HC_VALUES Index = Expr(Node->Args[1]);
+                UINT Count = HcComponentCount(Node->Type);
+                UINT Limit = Container->Shape == HcShapeArray    ? Container->Count
+                             : Container->Shape == HcShapeMatrix ? Container->Rows
+                                                                 : Container->Columns;
+
+                if (Ir.IsConst(Index[0]))
+                {
+                    UINT Element = std::min(Ir.ConstBits(Index[0]), Limit - 1);
+
+                    return HC_VALUES(Base.begin() + Element * Count, Base.begin() + (Element + 1) * Count);
+                }
+
+                Values.assign(Base.begin(), Base.begin() + Count);
+                for (UINT Element = 1; Element < Limit; Element++)
+                {
+                    UINT Match = Op2(HcIrIEq, Index[0], Ir.Constant(Element));
+                    HC_VALUES Candidate(Base.begin() + Element * Count, Base.begin() + (Element + 1) * Count);
+
+                    Values = Select(HC_VALUES{ Match }, Candidate, Values);
+                }
+                return Values;
+            }
+        }
+
+        case HcExprCast:
+            return Convert(Expr(Node->Args[0]), Node->Args[0]->Type, Node->Type);
+
+        case HcExprConstruct:
+            for (HC_EXPR* Arg : Node->Args)
+            {
+                HC_VALUES Part = Expr(Arg);
+                UINT Start = (UINT)Values.size();
+
+                for (UINT Index = 0; Index < Part.size(); Index++)
+                {
+                    HC_BASE From = HcComponentBase(Arg->Type, Index);
+                    HC_BASE To = HcComponentBase(Node->Type, Start + Index);
+
+                    Values.push_back(ConvertScalar(Part[Index], From, To));
+                }
+            }
+            return Values;
+
+        case HcExprUnary:
+            return Unary(Node);
+
+        case HcExprBinary:
+            return Binary(Node);
+
+        case HcExprAssign:
+            return Assign(Node);
+
+        case HcExprConditional:
+        {
+            HC_VALUES Condition = Expr(Node->Args[0]);
+            HC_VALUES Left = Expr(Node->Args[1]);
+            HC_VALUES Right = Expr(Node->Args[2]);
+
+            return Select(Condition, Left, Right);
+        }
+
+        case HcExprComma:
+            Expr(Node->Args[0]);
+            return Expr(Node->Args[1]);
+
+        case HcExprCall:
+            return Call(Node);
+
+        case HcExprIntrinsic:
+            return Intrinsic(Node);
+
+        case HcExprMethod:
+            return Method(Node);
+
+        default:
+            return Zeroes(Node->Type);
+    }
+}
+
+HC_VALUES
+HcLowerer::BinaryValues(
+    _In_ HC_OP Op,
+    _In_ HC_BASE Base,
+    _In_ const HC_VALUES& Left,
+    _In_ const HC_VALUES& Right)
+{
+    BOOL IsFloat = HcIsFloatBase(Base);
+    BOOL Signed = HcIsSignedBase(Base);
+
+    switch (Op)
+    {
+        case HcOpAdd:
+            return Lanes(IsFloat ? HcIrAdd : HcIrIAdd, Left, Right);
+        case HcOpSub:
+            if (IsFloat)
+                return Lanes(HcIrAdd, Left, Lanes(HcIrNeg, Right));
+            return Lanes(HcIrIAdd, Left, Lanes(HcIrINeg, Right));
+        case HcOpMul:
+            return Lanes(IsFloat ? HcIrMul : HcIrIMul, Left, Right);
+        case HcOpDiv:
+            if (IsFloat)
+                return Lanes(HcIrDiv, Left, Right);
+            if (!Signed)
+                return Lanes(HcIrUDiv, Left, Right);
+            {
+                HC_VALUES Quotient = Lanes(HcIrUDiv, IntAbs(Left), IntAbs(Right));
+                HC_VALUES Sign = Lanes(HcIrILt, Lanes(HcIrXor, Left, Right), HC_VALUES{ Ir.Constant(0) });
+
+                return Select(Sign, Lanes(HcIrINeg, Quotient), Quotient);
+            }
+        case HcOpMod:
+            if (IsFloat)
+                return Fmod(Left, Right);
+            if (!Signed)
+                return Lanes(HcIrURem, Left, Right);
+            {
+                HC_VALUES Rest = Lanes(HcIrURem, IntAbs(Left), IntAbs(Right));
+                HC_VALUES Negative = Lanes(HcIrILt, Left, HC_VALUES{ Ir.Constant(0) });
+
+                return Select(Negative, Lanes(HcIrINeg, Rest), Rest);
+            }
+        case HcOpShl:
+            return Lanes(HcIrIShl, Left, Right);
+        case HcOpShr:
+            return Lanes(Signed ? HcIrIShr : HcIrUShr, Left, Right);
+        case HcOpBitAnd:
+        case HcOpLogicalAnd:
+            return Lanes(HcIrAnd, Left, Right);
+        case HcOpBitOr:
+        case HcOpLogicalOr:
+            return Lanes(HcIrOr, Left, Right);
+        case HcOpBitXor:
+            return Lanes(HcIrXor, Left, Right);
+        case HcOpLess:
+            return Lanes(IsFloat ? HcIrLt : Signed || Base == HcBaseBool ? HcIrILt : HcIrULt, Left, Right);
+        case HcOpGreater:
+            return Lanes(IsFloat ? HcIrLt : Signed || Base == HcBaseBool ? HcIrILt : HcIrULt, Right, Left);
+        case HcOpLessEqual:
+            return Lanes(IsFloat ? HcIrGe : Signed || Base == HcBaseBool ? HcIrIGe : HcIrUGe, Right, Left);
+        case HcOpGreaterEqual:
+            return Lanes(IsFloat ? HcIrGe : Signed || Base == HcBaseBool ? HcIrIGe : HcIrUGe, Left, Right);
+        case HcOpEqual:
+            return Lanes(IsFloat ? HcIrEq : HcIrIEq, Left, Right);
+        case HcOpNotEqual:
+            return Lanes(IsFloat ? HcIrNe : HcIrINe, Left, Right);
+        default:
+            return Left;
+    }
+}
+
+HC_VALUES
+HcLowerer::Binary(
+    _In_ HC_EXPR* Node)
+{
+    HC_VALUES Left = Expr(Node->Args[0]);
+    HC_VALUES Right = Expr(Node->Args[1]);
+    HC_BASE Base = Node->Args[0]->Type->Base;
+
+    return BinaryValues(Node->Op, Base, Left, Right);
+}
+
+HC_VALUES
+HcLowerer::IntAbs(
+    _In_ const HC_VALUES& Values)
+{
+    return Lanes(HcIrIMax, Values, Lanes(HcIrINeg, Values));
+}
+
+HC_VALUES
+HcLowerer::Fmod(
+    _In_ const HC_VALUES& Left,
+    _In_ const HC_VALUES& Right)
+{
+    HC_VALUES Quotient = Lanes(HcIrDiv, Left, Right);
+    HC_VALUES Positive = Lanes(HcIrGe, Quotient, Lanes(HcIrNeg, Quotient));
+    HC_VALUES Fraction = Lanes(HcIrFrc, Lanes(HcIrAbs, Quotient));
+
+    Fraction = Select(Positive, Fraction, Lanes(HcIrNeg, Fraction));
+    return Lanes(HcIrMul, Fraction, Right);
+}
+
+HC_VALUES
+HcLowerer::Unary(
+    _In_ HC_EXPR* Node)
+{
+    HC_VALUES Operand;
+    HC_VALUES Result;
+    HC_PLACE Where;
+    BOOL IsFloat = HcIsFloatBase(Node->Type->Base);
+
+    switch (Node->Op)
+    {
+        case HcOpNegate:
+            Operand = Expr(Node->Args[0]);
+            return Lanes(IsFloat ? HcIrNeg : HcIrINeg, Operand);
+        case HcOpNot:
+        case HcOpBitNot:
+            Operand = Expr(Node->Args[0]);
+            return Lanes(HcIrNot, Operand);
+        default:
+            break;
+    }
+
+    if (!Place(Node->Args[0], Where))
+        return Zeroes(Node->Type);
+
+    Operand = Where.Resource ? Expr(Node->Args[0]) : ReadPlace(Where);
+    if (IsFloat)
+    {
+        UINT Step = IsFloat ? Ir.Float(Node->Op == HcOpPreIncrement || Node->Op == HcOpPostIncrement ? 1.0f : -1.0f) : 0;
+
+        Result = Lanes(HcIrAdd, Operand, HC_VALUES{ Step });
+    }
+    else
+    {
+        UINT Step = Ir.Constant(Node->Op == HcOpPreIncrement || Node->Op == HcOpPostIncrement ? 1u : 0xFFFFFFFFu);
+
+        Result = Lanes(HcIrIAdd, Operand, HC_VALUES{ Step });
+    }
+
+    WritePlace(Where, Result);
+    if (Node->Op == HcOpPostIncrement || Node->Op == HcOpPostDecrement)
+        return Operand;
+    return Result;
+}
+
+HC_VALUES
+HcLowerer::Assign(
+    _In_ HC_EXPR* Node)
+{
+    HC_VALUES Value = Expr(Node->Args[1]);
+
+    Store(Node->Args[0], Value);
+    return Value;
+}
+
+HC_VALUES
+HcLowerer::Call(
+    _In_ HC_EXPR* Node)
+{
+    return Inline(Node->Function, Node->Args);
+}
+
+HC_VALUES
+HcLowerer::Inline(
+    _In_ HC_FUNCTION* Function,
+    _In_ std::vector<HC_EXPR*>& Args)
+{
+    HC_FRAME Frame;
+    HC_VALUES Result;
+    std::vector<HC_VALUES> Inputs;
+    const void* ReturnedKey;
+    const void* ValueKey;
+
+    if (Function->Body == nullptr)
+    {
+        Diag.Error(&Function->NameLocation, 3501, "'%s': function is declared but not defined", Function->Name.c_str());
+        Failed = TRUE;
+        return Zeroes(Function->ReturnType);
+    }
+
+    for (HC_FUNCTION* Active : CallStack)
+    {
+        if (Active == Function)
+        {
+            Diag.Error(&Function->NameLocation, 3500, "'%s': recursive functions are not allowed", Function->Name.c_str());
+            Failed = TRUE;
+            return Zeroes(Function->ReturnType);
+        }
+    }
+
+    /* Arguments are evaluated before the call */
+    for (size_t Index = 0; Index < Function->Parameters.size(); Index++)
+    {
+        HC_VARIABLE* Parameter = Function->Parameters[Index];
+
+        if ((Parameter->Storage & HC_STORE_IN) || !(Parameter->Storage & HC_STORE_OUT))
+        {
+            HC_VALUES Value = Expr(Args[Index]);
+
+            if ((Parameter->Storage & HC_STORE_OUT) && !HcSameType(Args[Index]->Type, Parameter->Type))
+                Value = Convert(Value, Args[Index]->Type, Parameter->Type);
+            Inputs.push_back(Value);
+        }
+        else
+        {
+            Inputs.push_back(Zeroes(Parameter->Type));
+        }
+    }
+
+    Keys.push_back(0);
+    ReturnedKey = &Keys.back();
+    Keys.push_back(0);
+    ValueKey = &Keys.back();
+
+    for (size_t Index = 0; Index < Function->Parameters.size(); Index++)
+        State.Env[Function->Parameters[Index]] = Inputs[Index];
+    State.Env[ReturnedKey] = HC_VALUES{ Ir.Constant(0) };
+    State.Env[ValueKey] = Zeroes(Function->ReturnType);
+
+    Frame.Function = Function;
+    Frame.ReturnedKey = ReturnedKey;
+    Frame.ValueKey = ValueKey;
+    Frame.LoopBase = (UINT)Loops.size();
+    Frames.push_back(Frame);
+    CallStack.push_back(Function);
+
+    Statement(Function->Body);
+
+    CallStack.pop_back();
+    Frames.pop_back();
+    State.Reachable = TRUE;
+
+    Result = State.Env[ValueKey];
+
+    /* Copy out parameters back to the caller's places */
+    for (size_t Index = 0; Index < Function->Parameters.size(); Index++)
+    {
+        HC_VARIABLE* Parameter = Function->Parameters[Index];
+
+        if (Parameter->Storage & HC_STORE_OUT)
+        {
+            HC_VALUES Value = State.Env[Parameter];
+
+            if (!HcSameType(Args[Index]->Type, Parameter->Type))
+                Value = Convert(Value, Parameter->Type, Args[Index]->Type);
+            Store(Args[Index], Value);
+        }
+    }
+
+    for (HC_VARIABLE* Parameter : Function->Parameters)
+        State.Env.erase(Parameter);
+    State.Env.erase(ReturnedKey);
+    State.Env.erase(ValueKey);
+    return Result;
+}
+
+HC_VALUES
+HcLowerer::Pow(
+    _In_ const HC_VALUES& Base,
+    _In_ const HC_VALUES& Exponent)
+{
+    BOOL Constant = TRUE;
+
+    for (UINT Value : Exponent)
+    {
+        if (!Ir.IsConst(Value))
+            Constant = FALSE;
+    }
+
+    /* Small whole exponents become multiplies */
+    if (Constant)
+    {
+        float First = HcBitsFloat(Ir.ConstBits(Exponent[0]));
+        BOOL Same = TRUE;
+
+        for (UINT Value : Exponent)
+        {
+            if (Ir.ConstBits(Value) != Ir.ConstBits(Exponent[0]))
+                Same = FALSE;
+        }
+
+        if (Same && First == 1.0f)
+            return Base;
+        if (Same && First == 2.0f)
+            return Lanes(HcIrMul, Base, Base);
+        if (Same && First == 3.0f)
+            return Lanes(HcIrMul, Lanes(HcIrMul, Base, Base), Base);
+        if (Same && First == 4.0f)
+        {
+            HC_VALUES Square = Lanes(HcIrMul, Base, Base);
+
+            return Lanes(HcIrMul, Square, Square);
+        }
+        if (Same && First == 0.5f)
+            return Lanes(HcIrSqrt, Base);
+    }
+
+    return Lanes(HcIrExp, Lanes(HcIrMul, Lanes(HcIrLog, Base), Exponent));
+}
+
+HC_VALUES
+HcLowerer::Arc(
+    _In_ HC_INTRINSIC Id,
+    _In_ const HC_VALUES& Values)
+{
+    HC_VALUES One{ Float(1.0f) };
+    HC_VALUES Magnitude = Lanes(HcIrAbs, Values);
+    HC_VALUES Root = Lanes(HcIrSqrt, Lanes(HcIrAdd, One, Lanes(HcIrNeg, Magnitude)));
+    HC_VALUES Poly;
+    HC_VALUES Negative;
+    HC_VALUES Result;
+
+    /* Polynomial approximation of acos on [0, 1], mirrored for negative inputs */
+    Poly = Lanes(HcIrMad, Magnitude, HC_VALUES{ Float(-0.0187292993f) }, HC_VALUES{ Float(0.0742610022f) });
+    Poly = Lanes(HcIrMad, Poly, Magnitude, HC_VALUES{ Float(-0.212114394f) });
+    Poly = Lanes(HcIrMad, Poly, Magnitude, HC_VALUES{ Float(1.57072878f) });
+    Result = Lanes(HcIrMul, Root, Poly);
+
+    Negative = Lanes(HcIrLt, Values, Lanes(HcIrNeg, Values));
+    if (Id == HcIntrinsicAcos)
+    {
+        HC_VALUES Mirror = Lanes(HcIrMad, Result, HC_VALUES{ Float(-2.0f) }, HC_VALUES{ Float(3.14159274f) });
+
+        Mirror = Lanes(HcIrAnd, Negative, Mirror);
+        return Lanes(HcIrAdd, Result, Mirror);
+    }
+
+    /* asin(x) = pi/2 - acos(|x|) with the sign of x */
+    Result = Lanes(HcIrAdd, HC_VALUES{ Float(1.57079637f) }, Lanes(HcIrNeg, Result));
+    return Select(Negative, Lanes(HcIrNeg, Result), Result);
+}
+
+HC_VALUES
+HcLowerer::Atan2(
+    _In_ const HC_VALUES& Y,
+    _In_ const HC_VALUES& X)
+{
+    HC_VALUES AbsX = Lanes(HcIrAbs, X);
+    HC_VALUES AbsY = Lanes(HcIrAbs, Y);
+    HC_VALUES Low = Lanes(HcIrMin, AbsX, AbsY);
+    HC_VALUES High = Lanes(HcIrMax, AbsX, AbsY);
+    HC_VALUES Ratio = Lanes(HcIrMul, Low, Lanes(HcIrDiv, HC_VALUES{ Float(1.0f) }, High));
+    HC_VALUES Square = Lanes(HcIrMul, Ratio, Ratio);
+    HC_VALUES Poly;
+    HC_VALUES Swap;
+    HC_VALUES Result;
+
+    Poly = Lanes(HcIrMad, Square, HC_VALUES{ Float(0.0208350997f) }, HC_VALUES{ Float(-0.0851330012f) });
+    Poly = Lanes(HcIrMad, Square, Poly, HC_VALUES{ Float(0.180141002f) });
+    Poly = Lanes(HcIrMad, Square, Poly, HC_VALUES{ Float(-0.330299497f) });
+    Poly = Lanes(HcIrMad, Square, Poly, HC_VALUES{ Float(0.999866009f) });
+    Result = Lanes(HcIrMul, Poly, Ratio);
+
+    Swap = Lanes(HcIrLt, AbsX, AbsY);
+    Result = Select(Swap, Lanes(HcIrMad, Result, HC_VALUES{ Float(-2.0f) }, HC_VALUES{ Float(1.57079637f) }),
+                    HC_VALUES{ Float(0.0f) });
+    Result = Lanes(HcIrAdd, Lanes(HcIrMul, Poly, Ratio), Result);
+
+    Swap = Lanes(HcIrLt, X, Lanes(HcIrNeg, X));
+    Result = Lanes(HcIrAdd, Result, Lanes(HcIrAnd, Swap, HC_VALUES{ Float(-3.14159274f) }));
+    Result = Lanes(HcIrAbs, Result);
+    {
+        HC_VALUES Flip = Lanes(HcIrLt, Y, Lanes(HcIrNeg, Y));
+
+        return Select(Flip, Lanes(HcIrNeg, Result), Result);
+    }
+}
+
+HC_VALUES
+HcLowerer::MulIntrinsic(
+    _In_ HC_EXPR* Node)
+{
+    const HC_TYPE* LeftType = Node->Args[0]->Type;
+    const HC_TYPE* RightType = Node->Args[1]->Type;
+    HC_VALUES Left = Expr(Node->Args[0]);
+    HC_VALUES Right = Expr(Node->Args[1]);
+    BOOL IsFloat = HcIsFloatBase(Node->Type->Base);
+    UINT Rows;
+    UINT Inner;
+    UINT Columns;
+    HC_VALUES Result;
+
+    if (HcComponentCount(LeftType) == 1 || HcComponentCount(RightType) == 1)
+        return Lanes(IsFloat ? HcIrMul : HcIrIMul, Left, Right);
+
+    Rows = LeftType->Shape == HcShapeVector ? 1 : LeftType->Rows;
+    Inner = LeftType->Columns;
+    Columns = RightType->Shape == HcShapeVector ? 1 : RightType->Columns;
+
+    auto LeftAt = [&](UINT Row, UINT K) -> UINT { return Left[Row * Inner + K]; };
+    auto RightAt = [&](UINT K, UINT Column) -> UINT { return Right[K * Columns + Column]; };
+
+    Result.assign(Rows * Columns, HC_NONE);
+
+    /* Columns of the right operand that sit in one register become dot products */
+    auto Contiguous = [&](const HC_VALUES& Lane) -> BOOL {
+        const HC_IR_VALUE& First = Ir.Values[Ir.Resolve(Lane[0])];
+
+        if (First.Kind != HcValueBuffer)
+            return FALSE;
+        for (UINT Index = 0; Index < Lane.size(); Index++)
+        {
+            const HC_IR_VALUE& Value = Ir.Values[Ir.Resolve(Lane[Index])];
+
+            if (Value.Kind != HcValueBuffer || Value.Element != First.Element ||
+                Value.Offset != First.Offset + Index * 4 || (First.Offset & 15) != 0)
+            {
+                return FALSE;
+            }
+        }
+        return TRUE;
+    };
+
+    if (IsFloat)
+    {
+        BOOL RightColumns = TRUE;
+        BOOL LeftRows = TRUE;
+
+        for (UINT Column = 0; Column < Columns && RightColumns; Column++)
+        {
+            HC_VALUES Lane;
+
+            for (UINT K = 0; K < Inner; K++)
+                Lane.push_back(RightAt(K, Column));
+            if (Inner < 2 || !Contiguous(Lane))
+                RightColumns = FALSE;
+        }
+
+        for (UINT Row = 0; Row < Rows && LeftRows; Row++)
+        {
+            HC_VALUES Lane;
+
+            for (UINT K = 0; K < Inner; K++)
+                Lane.push_back(LeftAt(Row, K));
+            if (Inner < 2 || !Contiguous(Lane))
+                LeftRows = FALSE;
+        }
+
+        if (RightColumns || (LeftRows && Columns == 1))
+        {
+            for (UINT Row = 0; Row < Rows; Row++)
+            {
+                for (UINT Column = 0; Column < Columns; Column++)
+                {
+                    HC_VALUES A;
+                    HC_VALUES B;
+
+                    for (UINT K = 0; K < Inner; K++)
+                    {
+                        A.push_back(LeftAt(Row, K));
+                        B.push_back(RightAt(K, Column));
+                    }
+                    Result[Row * Columns + Column] = Dot(A, B);
+                }
+            }
+            return Result;
+        }
+    }
+
+    /* Otherwise sum scaled rows of the right operand */
+    for (UINT Row = 0; Row < Rows; Row++)
+    {
+        HC_VALUES Sum;
+
+        for (UINT K = 0; K < Inner; K++)
+        {
+            HC_VALUES RowValues;
+            HC_VALUES Scale{ LeftAt(Row, K) };
+
+            for (UINT Column = 0; Column < Columns; Column++)
+                RowValues.push_back(RightAt(K, Column));
+
+            if (K == 0)
+                Sum = Lanes(IsFloat ? HcIrMul : HcIrIMul, Scale, RowValues);
+            else
+                Sum = Lanes(IsFloat ? HcIrMad : HcIrIMad, Scale, RowValues, Sum);
+        }
+
+        for (UINT Column = 0; Column < Columns; Column++)
+            Result[Row * Columns + Column] = Sum[Column];
+    }
+
+    return Result;
+}
+
+HC_VALUES
+HcLowerer::Intrinsic(
+    _In_ HC_EXPR* Node)
+{
+    std::vector<HC_VALUES> Args;
+    HC_BASE Base = Node->Args.empty() ? HcBaseFloat : Node->Args[0]->Type->Base;
+    BOOL IsFloat = HcIsFloatBase(Base);
+    BOOL Signed = HcIsSignedBase(Base);
+    HC_VALUES Result;
+
+    if (Node->Intrinsic == HcIntrinsicMul)
+        return MulIntrinsic(Node);
+
+    for (size_t Index = 0; Index < Node->Args.size(); Index++)
+    {
+        BOOL Output = (Node->Intrinsic == HcIntrinsicSinCos && Index > 0) ||
+                      ((Node->Intrinsic == HcIntrinsicModf || Node->Intrinsic == HcIntrinsicFrexp) && Index == 1);
+
+        if (Node->Intrinsic >= HcIntrinsicInterlockedAdd && Node->Intrinsic <= HcIntrinsicInterlockedXor)
+            Output = Index == 0 || Index + 1 == Node->Args.size();
+        Args.push_back(Output ? HC_VALUES() : Expr(Node->Args[Index]));
+    }
+
+    switch (Node->Intrinsic)
+    {
+        case HcIntrinsicAbs:
+            return IsFloat ? Lanes(HcIrAbs, Args[0]) : Signed ? IntAbs(Args[0]) : Args[0];
+        case HcIntrinsicSaturate:
+            return Lanes(HcIrSat, Args[0]);
+        case HcIntrinsicMin:
+            return Lanes(IsFloat ? HcIrMin : Signed ? HcIrIMin : HcIrUMin, Args[0], Args[1]);
+        case HcIntrinsicMax:
+            return Lanes(IsFloat ? HcIrMax : Signed ? HcIrIMax : HcIrUMax, Args[0], Args[1]);
+        case HcIntrinsicClamp:
+            if (IsFloat)
+                return Lanes(HcIrMin, Lanes(HcIrMax, Args[0], Args[1]), Args[2]);
+            return Lanes(Signed ? HcIrIMin : HcIrUMin, Lanes(Signed ? HcIrIMax : HcIrUMax, Args[0], Args[1]), Args[2]);
+        case HcIntrinsicMad:
+            return Lanes(IsFloat ? HcIrMad : HcIrIMad, Args[0], Args[1], Args[2]);
+        case HcIntrinsicFma:
+            return Lanes(HcIrMad, Args[0], Args[1], Args[2]);
+        case HcIntrinsicFloor:
+            return Lanes(HcIrRoundNi, Args[0]);
+        case HcIntrinsicCeil:
+            return Lanes(HcIrRoundPi, Args[0]);
+        case HcIntrinsicRound:
+            return Lanes(HcIrRoundNe, Args[0]);
+        case HcIntrinsicTrunc:
+            return Lanes(HcIrRoundZ, Args[0]);
+        case HcIntrinsicFrac:
+            return Lanes(HcIrFrc, Args[0]);
+        case HcIntrinsicSqrt:
+            return Lanes(HcIrSqrt, Args[0]);
+        case HcIntrinsicRsqrt:
+            return Lanes(HcIrRsq, Args[0]);
+        case HcIntrinsicRcp:
+            if (Model.Major >= 5)
+                return Lanes(HcIrRcp, Args[0]);
+            return Lanes(HcIrDiv, HC_VALUES{ Ir.Float(1.0f) }, Args[0]);
+        case HcIntrinsicExp2:
+            return Lanes(HcIrExp, Args[0]);
+        case HcIntrinsicLog2:
+            return Lanes(HcIrLog, Args[0]);
+        case HcIntrinsicExp:
+            return Lanes(HcIrExp, Lanes(HcIrMul, Args[0], HC_VALUES{ Ir.Float(1.44269502f) }));
+        case HcIntrinsicLog:
+            return Lanes(HcIrMul, Lanes(HcIrLog, Args[0]), HC_VALUES{ Ir.Float(0.693147182f) });
+        case HcIntrinsicLog10:
+            return Lanes(HcIrMul, Lanes(HcIrLog, Args[0]), HC_VALUES{ Ir.Float(0.30103001f) });
+        case HcIntrinsicPow:
+            return Pow(Args[0], Args[1]);
+        case HcIntrinsicSin:
+            return Lanes(HcIrSin, Args[0]);
+        case HcIntrinsicCos:
+            return Lanes(HcIrCos, Args[0]);
+        case HcIntrinsicTan:
+            return Lanes(HcIrDiv, Lanes(HcIrSin, Args[0]), Lanes(HcIrCos, Args[0]));
+        case HcIntrinsicSinh:
+        case HcIntrinsicCosh:
+        case HcIntrinsicTanh:
+        {
+            HC_VALUES Up = Lanes(HcIrExp, Lanes(HcIrMul, Args[0], HC_VALUES{ Ir.Float(1.44269502f) }));
+            HC_VALUES Down = Lanes(HcIrExp, Lanes(HcIrMul, Args[0], HC_VALUES{ Ir.Float(-1.44269502f) }));
+
+            if (Node->Intrinsic == HcIntrinsicSinh)
+                return Lanes(HcIrMul, Lanes(HcIrAdd, Up, Lanes(HcIrNeg, Down)), HC_VALUES{ Ir.Float(0.5f) });
+            if (Node->Intrinsic == HcIntrinsicCosh)
+                return Lanes(HcIrMul, Lanes(HcIrAdd, Up, Down), HC_VALUES{ Ir.Float(0.5f) });
+            return Lanes(HcIrDiv, Lanes(HcIrAdd, Up, Lanes(HcIrNeg, Down)), Lanes(HcIrAdd, Up, Down));
+        }
+        case HcIntrinsicAsin:
+        case HcIntrinsicAcos:
+            return Arc((HC_INTRINSIC)Node->Intrinsic, Args[0]);
+        case HcIntrinsicAtan:
+            return Atan2(Args[0], HC_VALUES(Args[0].size(), Ir.Float(1.0f)));
+        case HcIntrinsicAtan2:
+            return Atan2(Args[0], Args[1]);
+        case HcIntrinsicDdx:
+            return Lanes(HcIrDerivRtx, Args[0]);
+        case HcIntrinsicDdy:
+            return Lanes(HcIrDerivRty, Args[0]);
+        case HcIntrinsicDdxCoarse:
+            return Lanes(HcIrDerivRtxCoarse, Args[0]);
+        case HcIntrinsicDdyCoarse:
+            return Lanes(HcIrDerivRtyCoarse, Args[0]);
+        case HcIntrinsicDdxFine:
+            return Lanes(HcIrDerivRtxFine, Args[0]);
+        case HcIntrinsicDdyFine:
+            return Lanes(HcIrDerivRtyFine, Args[0]);
+        case HcIntrinsicFwidth:
+            return Lanes(HcIrAdd, Lanes(HcIrAbs, Lanes(HcIrDerivRtx, Args[0])), Lanes(HcIrAbs, Lanes(HcIrDerivRty, Args[0])));
+        case HcIntrinsicRadians:
+            return Lanes(HcIrMul, Args[0], HC_VALUES{ Ir.Float(0.0174532924f) });
+        case HcIntrinsicDegrees:
+            return Lanes(HcIrMul, Args[0], HC_VALUES{ Ir.Float(57.2957802f) });
+        case HcIntrinsicLerp:
+            return Lanes(HcIrMad, Args[2], Lanes(HcIrAdd, Args[1], Lanes(HcIrNeg, Args[0])), Args[0]);
+        case HcIntrinsicStep:
+            return Lanes(HcIrAnd, Lanes(HcIrGe, Args[1], Args[0]), HC_VALUES{ Ir.Constant(HC_FLOAT_ONE) });
+        case HcIntrinsicSmoothStep:
+        {
+            HC_VALUES Range = Lanes(HcIrAdd, Args[1], Lanes(HcIrNeg, Args[0]));
+            HC_VALUES T = Lanes(HcIrSat, Lanes(HcIrMul, Lanes(HcIrAdd, Args[2], Lanes(HcIrNeg, Args[0])),
+                                               Lanes(HcIrDiv, HC_VALUES{ Ir.Float(1.0f) }, Range)));
+            HC_VALUES Shape = Lanes(HcIrMad, T, HC_VALUES{ Ir.Float(-2.0f) }, HC_VALUES{ Ir.Float(3.0f) });
+
+            return Lanes(HcIrMul, Lanes(HcIrMul, T, T), Shape);
+        }
+        case HcIntrinsicFmod:
+            return Fmod(Args[0], Args[1]);
+        case HcIntrinsicLdexp:
+            return Lanes(HcIrMul, Args[0], Lanes(HcIrExp, Args[1]));
+        case HcIntrinsicSign:
+            if (IsFloat)
+            {
+                HC_VALUES Zero{ Ir.Float(0.0f) };
+                HC_VALUES Above = Lanes(HcIrLt, Zero, Args[0]);
+                HC_VALUES Below = Lanes(HcIrLt, Args[0], Zero);
+
+                return Lanes(HcIrIAdd, Lanes(HcIrINeg, Above), Below);
+            }
+            {
+                HC_VALUES Zero{ Ir.Constant(0) };
+                HC_VALUES Above = Lanes(HcIrILt, Zero, Args[0]);
+                HC_VALUES Below = Lanes(HcIrILt, Args[0], Zero);
+
+                return Lanes(HcIrIAdd, Lanes(HcIrINeg, Above), Below);
+            }
+        case HcIntrinsicIsNan:
+            return Lanes(HcIrNe, Args[0], Args[0]);
+        case HcIntrinsicIsInf:
+            return Lanes(HcIrEq, Lanes(HcIrAbs, Args[0]), HC_VALUES{ Ir.Constant(0x7F800000u) });
+        case HcIntrinsicIsFinite:
+            return Lanes(HcIrLt, Lanes(HcIrAbs, Args[0]), HC_VALUES{ Ir.Constant(0x7F800000u) });
+        case HcIntrinsicAny:
+        case HcIntrinsicAll:
+        {
+            HC_VALUES Test = IsFloat ? Lanes(HcIrNe, Args[0], HC_VALUES{ Ir.Float(0.0f) })
+                                   : Lanes(HcIrINe, Args[0], HC_VALUES{ Ir.Constant(0) });
+            UINT Value = Test[0];
+
+            for (size_t Index = 1; Index < Test.size(); Index++)
+                Value = Op2(Node->Intrinsic == HcIntrinsicAny ? HcIrOr : HcIrAnd, Value, Test[Index]);
+            return HC_VALUES{ Value };
+        }
+        case HcIntrinsicDot:
+            if (IsFloat)
+                return HC_VALUES{ Dot(Args[0], Args[1]) };
+            {
+                UINT Sum = Op2(HcIrIMul, Args[0][0], Args[1][0]);
+
+                for (size_t Index = 1; Index < Args[0].size(); Index++)
+                    Sum = Op3(HcIrIMad, Args[0][Index], Args[1][Index], Sum);
+                return HC_VALUES{ Sum };
+            }
+        case HcIntrinsicLength:
+            if (Args[0].size() == 1)
+                return Lanes(HcIrAbs, Args[0]);
+            return HC_VALUES{ Op1(HcIrSqrt, Dot(Args[0], Args[0])) };
+        case HcIntrinsicDistance:
+        {
+            HC_VALUES Delta = Lanes(HcIrAdd, Args[0], Lanes(HcIrNeg, Args[1]));
+
+            if (Delta.size() == 1)
+                return Lanes(HcIrAbs, Delta);
+            return HC_VALUES{ Op1(HcIrSqrt, Dot(Delta, Delta)) };
+        }
+        case HcIntrinsicNormalize:
+        {
+            UINT Scale = Op1(HcIrRsq, Dot(Args[0], Args[0]));
+
+            return Lanes(HcIrMul, Args[0], HC_VALUES{ Scale });
+        }
+        case HcIntrinsicCross:
+        {
+            HC_VALUES A1{ Args[0][2], Args[0][0], Args[0][1] };
+            HC_VALUES B1{ Args[1][1], Args[1][2], Args[1][0] };
+            HC_VALUES A2{ Args[0][1], Args[0][2], Args[0][0] };
+            HC_VALUES B2{ Args[1][2], Args[1][0], Args[1][1] };
+            HC_VALUES First = Lanes(HcIrMul, A1, B1);
+
+            return Lanes(HcIrMad, A2, B2, Lanes(HcIrNeg, First));
+        }
+        case HcIntrinsicReflect:
+        {
+            UINT Scale = Dot(Args[0], Args[1]);
+
+            Scale = Op2(HcIrAdd, Scale, Scale);
+            return Lanes(HcIrMad, Lanes(HcIrNeg, HC_VALUES{ Scale }), Args[1], Args[0]);
+        }
+        case HcIntrinsicRefract:
+        {
+            UINT Cosine = Dot(Args[0], Args[1]);
+            UINT Eta = Args[2][0];
+            UINT K = Op3(HcIrMad, Op1(HcIrNeg, Cosine), Cosine, Float(1.0f));
+            UINT Term;
+            HC_VALUES Ray;
+
+            K = Op3(HcIrMad, Op1(HcIrNeg, Op2(HcIrMul, Eta, Eta)), K, Float(1.0f));
+            Term = Op3(HcIrMad, Eta, Cosine, Op1(HcIrSqrt, K));
+            Ray = Lanes(HcIrMad, HC_VALUES{ Eta }, Args[0], Lanes(HcIrMul, HC_VALUES{ Op1(HcIrNeg, Term) }, Args[1]));
+            return Lanes(HcIrAnd, HC_VALUES{ Op2(HcIrGe, K, Float(0.0f)) }, Ray);
+        }
+        case HcIntrinsicFaceForward:
+        {
+            UINT Facing = Op2(HcIrLt, Dot(Args[1], Args[2]), Float(0.0f));
+
+            return Select(HC_VALUES{ Facing }, Args[0], Lanes(HcIrNeg, Args[0]));
+        }
+        case HcIntrinsicTranspose:
+        {
+            const HC_TYPE* Type = Node->Args[0]->Type;
+
+            if (Type->Shape != HcShapeMatrix)
+                return Args[0];
+            for (UINT Column = 0; Column < Type->Columns; Column++)
+            {
+                for (UINT Row = 0; Row < Type->Rows; Row++)
+                    Result.push_back(Args[0][Row * Type->Columns + Column]);
+            }
+            return Result;
+        }
+        case HcIntrinsicDeterminant:
+        {
+            const HC_TYPE* Type = Node->Args[0]->Type;
+            const HC_VALUES& M = Args[0];
+            UINT N = Type->Rows;
+
+            if (N == 1)
+                return HC_VALUES{ M[0] };
+            if (N == 2)
+                return HC_VALUES{ Op3(HcIrMad, M[0], M[3], Op1(HcIrNeg, Op2(HcIrMul, M[1], M[2]))) };
+            if (N == 3)
+            {
+                UINT A = Op3(HcIrMad, M[4], M[8], Op1(HcIrNeg, Op2(HcIrMul, M[5], M[7])));
+                UINT B = Op3(HcIrMad, M[3], M[8], Op1(HcIrNeg, Op2(HcIrMul, M[5], M[6])));
+                UINT C = Op3(HcIrMad, M[3], M[7], Op1(HcIrNeg, Op2(HcIrMul, M[4], M[6])));
+                UINT Sum = Op2(HcIrMul, M[0], A);
+
+                Sum = Op3(HcIrMad, Op1(HcIrNeg, M[1]), B, Sum);
+                return HC_VALUES{ Op3(HcIrMad, M[2], C, Sum) };
+            }
+            {
+                UINT Sum = HC_NONE;
+
+                for (UINT Column = 0; Column < 4; Column++)
+                {
+                    UINT Minor[9];
+                    UINT Count = 0;
+                    UINT A;
+                    UINT B;
+                    UINT C;
+                    UINT Cofactor;
+
+                    for (UINT Row = 1; Row < 4; Row++)
+                    {
+                        for (UINT Other = 0; Other < 4; Other++)
+                        {
+                            if (Other != Column)
+                                Minor[Count++] = M[Row * 4 + Other];
+                        }
+                    }
+
+                    A = Op3(HcIrMad, Minor[4], Minor[8], Op1(HcIrNeg, Op2(HcIrMul, Minor[5], Minor[7])));
+                    B = Op3(HcIrMad, Minor[3], Minor[8], Op1(HcIrNeg, Op2(HcIrMul, Minor[5], Minor[6])));
+                    C = Op3(HcIrMad, Minor[3], Minor[7], Op1(HcIrNeg, Op2(HcIrMul, Minor[4], Minor[6])));
+                    Cofactor = Op2(HcIrMul, Minor[0], A);
+                    Cofactor = Op3(HcIrMad, Op1(HcIrNeg, Minor[1]), B, Cofactor);
+                    Cofactor = Op3(HcIrMad, Minor[2], C, Cofactor);
+                    if (Column & 1)
+                        Cofactor = Op1(HcIrNeg, Cofactor);
+                    Sum = Sum == HC_NONE ? Op2(HcIrMul, M[Column], Cofactor) : Op3(HcIrMad, M[Column], Cofactor, Sum);
+                }
+                return HC_VALUES{ Sum };
+            }
+        }
+        case HcIntrinsicAsFloat:
+        case HcIntrinsicAsInt:
+        case HcIntrinsicAsUint:
+            return Args[0];
+        case HcIntrinsicCountBits:
+            return Lanes(HcIrCountBits, Args[0]);
+        case HcIntrinsicFirstBitHigh:
+            return Lanes(Signed ? HcIrFirstBitShi : HcIrFirstBitHi, Args[0]);
+        case HcIntrinsicFirstBitLow:
+            return Lanes(HcIrFirstBitLo, Args[0]);
+        case HcIntrinsicReverseBits:
+            return Lanes(HcIrBfRev, Args[0]);
+        case HcIntrinsicF32ToF16:
+            return Lanes(HcIrF32ToF16, Args[0]);
+        case HcIntrinsicF16ToF32:
+            return Lanes(HcIrF16ToF32, Args[0]);
+        case HcIntrinsicClip:
+        {
+            HC_VALUES Negative = Lanes(HcIrLt, Args[0], HC_VALUES{ Ir.Float(0.0f) });
+            UINT Any = Negative[0];
+            HC_VALUES Ignored;
+
+            for (size_t Index = 1; Index < Negative.size(); Index++)
+                Any = Op2(HcIrOr, Any, Negative[Index]);
+            ResourceInst(HcIrDiscard, 0, HC_NONE, HC_NONE, { HC_VALUES{ Any } }, Ignored);
+            return HC_VALUES();
+        }
+        case HcIntrinsicSinCos:
+            Store(Node->Args[1], Lanes(HcIrSin, Args[0]));
+            Store(Node->Args[2], Lanes(HcIrCos, Args[0]));
+            return HC_VALUES();
+        case HcIntrinsicModf:
+        {
+            HC_VALUES Whole = IsFloat ? Lanes(HcIrRoundZ, Args[0]) : Args[0];
+
+            Store(Node->Args[1], Whole);
+            if (!IsFloat)
+                return HC_VALUES(Args[0].size(), Ir.Constant(0));
+            return Lanes(HcIrAdd, Args[0], Lanes(HcIrNeg, Whole));
+        }
+        case HcIntrinsicFrexp:
+        {
+            HC_VALUES Exponent = Lanes(HcIrAnd, Args[0], HC_VALUES{ Ir.Constant(0x7F800000u) });
+            HC_VALUES Mantissa;
+            HC_VALUES Nonzero = Lanes(HcIrNe, Args[0], HC_VALUES{ Ir.Float(0.0f) });
+
+            Exponent = Lanes(HcIrIAdd, Lanes(HcIrUShr, Exponent, HC_VALUES{ Ir.Constant(23) }), HC_VALUES{ Ir.Constant((UINT)-126) });
+            Exponent = Lanes(HcIrAnd, Nonzero, Lanes(HcIrItoF, Exponent));
+            Store(Node->Args[1], Exponent);
+            Mantissa = Lanes(HcIrOr, Lanes(HcIrAnd, Args[0], HC_VALUES{ Ir.Constant(0x807FFFFFu) }),
+                             HC_VALUES{ Ir.Constant(0x3F000000u) });
+            return Lanes(HcIrAnd, Nonzero, Mantissa);
+        }
+        case HcIntrinsicLit:
+        {
+            UINT Diffuse = Args[0][0];
+            UINT Specular = Args[1][0];
+            UINT Power = Args[2][0];
+            UINT Lit = Op2(HcIrMax, Diffuse, Float(0.0f));
+            UINT Spec = Op1(HcIrExp, Op2(HcIrMul, Op1(HcIrLog, Op2(HcIrMax, Specular, Float(0.0f))), Power));
+            UINT Mask = Op2(HcIrAnd, Op2(HcIrLt, Float(0.0f), Diffuse), Op2(HcIrLt, Float(0.0f), Specular));
+
+            return HC_VALUES{ Float(1.0f), Lit, Op2(HcIrAnd, Mask, Spec), Float(1.0f) };
+        }
+        case HcIntrinsicDst:
+            return HC_VALUES{ Float(1.0f), Op2(HcIrMul, Args[0][1], Args[1][1]), Args[0][2], Args[1][3] };
+        case HcIntrinsicD3DColorToUbyte4:
+        {
+            HC_VALUES Swapped{ Args[0][2], Args[0][1], Args[0][0], Args[0][3] };
+
+            return Lanes(HcIrFtoI, Lanes(HcIrMul, Swapped, HC_VALUES{ Ir.Float(255.001953f) }));
+        }
+        case HcIntrinsicAllMemoryBarrier:
+        case HcIntrinsicAllMemoryBarrierWithGroupSync:
+        case HcIntrinsicDeviceMemoryBarrier:
+        case HcIntrinsicDeviceMemoryBarrierWithGroupSync:
+        case HcIntrinsicGroupMemoryBarrier:
+        case HcIntrinsicGroupMemoryBarrierWithGroupSync:
+        {
+            HC_IR_INST Inst;
+
+            Inst.Op = HcIrSync;
+            Inst.Width = 0;
+            Inst.Aux = Node->Intrinsic;
+            Inst.Flags = HC_INST_SIDE_EFFECT;
+            Emit(Inst);
+            return HC_VALUES();
+        }
+        default:
+            Diag.Error(&Node->Location, 4500, "intrinsic is not supported by this compiler yet");
+            Failed = TRUE;
+            return Zeroes(Node->Type);
+    }
+}
+
+HC_VALUES
+HcLowerer::Method(
+    _In_ HC_EXPR* Node)
+{
+    UINT Element;
+    UINT Resource = ResourceIndex(Node->Args[0], &Element);
+    UINT Sampler = HC_NONE;
+    std::vector<HC_VALUES> Args;
+    HC_VALUES Results;
+    HC_IR_RESOURCE* Info;
+    UINT Coordinates;
+    UINT Count;
+    UINT Id;
+    BOOL HasOffset = FALSE;
+    INT Offsets[3] = {};
+
+    if (Resource == HC_NONE)
+    {
+        Diag.Error(&Node->Location, 4500, "resource objects must be global variables");
+        Failed = TRUE;
+        return Zeroes(Node->Type);
+    }
+
+    Info = &Ir.Resources[Resource];
+    Coordinates = HcObjectCoordinates(Info->Object);
+    Count = Node->Type != nullptr && Node->Type->Shape != HcShapeVoid ? HcComponentCount(Node->Type) : 0;
+
+    for (size_t Index = 1; Index < Node->Args.size(); Index++)
+    {
+        HC_EXPR* Arg = Node->Args[Index];
+
+        if (Arg->Type->Shape == HcShapeObject)
+        {
+            Sampler = ResourceIndex(Arg, nullptr);
+            continue;
+        }
+        if (Arg->LValue && Node->Intrinsic == HcMethodGetDimensions)
+        {
+            Args.push_back(HC_VALUES());
+            continue;
+        }
+        Args.push_back(Expr(Arg));
+    }
+
+    auto TakeOffset = [&](size_t Position) {
+        if (Args.size() > Position)
+        {
+            HasOffset = TRUE;
+            for (size_t Lane = 0; Lane < Args[Position].size() && Lane < 3; Lane++)
+            {
+                if (!Ir.IsConst(Args[Position][Lane]))
+                {
+                    Diag.Error(&Node->Location, 4000, "texture offsets must be literal values");
+                    Failed = TRUE;
+                    return;
+                }
+                Offsets[Lane] = (INT)Ir.ConstBits(Args[Position][Lane]);
+            }
+            Args.resize(Position);
+        }
+    };
+
+    auto Finish = [&](HC_IR_OP Op, UINT Width) -> HC_VALUES {
+        HC_IR_INST Inst;
+        UINT Inst2;
+        HC_VALUES Out;
+
+        Inst.Op = Op;
+        Inst.Width = Width;
+        Inst.Resource = Resource;
+        Inst.Sampler = Sampler;
+        Inst.Offsets[0] = Offsets[0];
+        Inst.Offsets[1] = Offsets[1];
+        Inst.Offsets[2] = Offsets[2];
+        Inst.ArgCount = (UCHAR)Args.size();
+        for (size_t Index = 0; Index < Args.size(); Index++)
+        {
+            Inst.ArgWidth[Index] = (UCHAR)Args[Index].size();
+            Inst.Args.insert(Inst.Args.end(), Args[Index].begin(), Args[Index].end());
+        }
+        if (Op >= HcIrStoreIndexable)
+            Inst.Flags |= HC_INST_SIDE_EFFECT;
+        Inst2 = Emit(Inst);
+        for (UINT Lane = 0; Lane < Width; Lane++)
+            Out.push_back(Ir.Insts[Inst2].Result[Lane]);
+        return Out;
+    };
+
+    /* Evaluating the arguments may have grown the resource table */
+    Info = &Ir.Resources[Resource];
+    Info->Used = TRUE;
+    if (Sampler != HC_NONE)
+        Ir.Resources[Sampler].Used = TRUE;
+    (VOID)Element;
+    (VOID)HasOffset;
+
+    switch (Node->Intrinsic)
+    {
+        case HcMethodSample:
+            TakeOffset(1);
+            Results = Finish(HcIrSample, 4);
+            break;
+        case HcMethodSampleBias:
+            TakeOffset(2);
+            Results = Finish(HcIrSampleB, 4);
+            break;
+        case HcMethodSampleLevel:
+            TakeOffset(2);
+            Results = Finish(HcIrSampleL, 4);
+            break;
+        case HcMethodSampleGrad:
+            TakeOffset(3);
+            Results = Finish(HcIrSampleD, 4);
+            break;
+        case HcMethodSampleCmp:
+            TakeOffset(2);
+            Results = Finish(HcIrSampleC, 1);
+            return Results;
+        case HcMethodSampleCmpLevelZero:
+            TakeOffset(2);
+            Results = Finish(HcIrSampleCLz, 1);
+            return Results;
+        case HcMethodGather:
+        case HcMethodGatherRed:
+            TakeOffset(1);
+            Results = Finish(HcIrGather4, 4);
+            return Results;
+        case HcMethodCalculateLevelOfDetail:
+        case HcMethodCalculateLevelOfDetailUnclamped:
+        {
+            HC_VALUES Lod = Finish(HcIrLod, 2);
+
+            return HC_VALUES{ Lod[Node->Intrinsic == HcMethodCalculateLevelOfDetail ? 0 : 1] };
+        }
+        case HcMethodLoad:
+        case HcMethodIndex:
+            if (Info->Type == D3D_SIT_TEXTURE && Info->Dimension != D3D_SRV_DIMENSION_BUFFER)
+            {
+                BOOL Multisample = Info->Object == HcObjectTexture2DMS || Info->Object == HcObjectTexture2DMSArray;
+                HC_VALUES Address = Args[0];
+
+                if (Node->Intrinsic == HcMethodIndex)
+                {
+                    /* tex[uv] reads mip 0 */
+                    Address.push_back(Ir.Constant(0));
+                    Args[0] = Address;
+                }
+
+                if (Multisample)
+                {
+                    TakeOffset(2);
+                    while (Args[0].size() < 4)
+                        Args[0].push_back(Ir.Constant(0));
+                    Results = Finish(HcIrLdMs, 4);
+                    break;
+                }
+
+                TakeOffset(1);
+                {
+                    HC_VALUES Full;
+                    UINT Mip = Args[0].back();
+
+                    for (UINT Lane = 0; Lane < Coordinates; Lane++)
+                        Full.push_back(Args[0][Lane]);
+                    while (Full.size() < 3)
+                        Full.push_back(Mip);
+                    Full.push_back(Mip);
+                    Args[0] = Full;
+                }
+                Results = Finish(HcIrLd, 4);
+                break;
+            }
+            if (Info->Type == D3D_SIT_TEXTURE)
+            {
+                Args[0] = HC_VALUES(4, Args[0][0]);
+                Results = Finish(HcIrLd, 4);
+                break;
+            }
+            if (Info->Type == D3D_SIT_BYTEADDRESS || Info->Type == D3D_SIT_UAV_RWBYTEADDRESS)
+            {
+                Results = Finish(HcIrLdRaw, 1);
+                return Results;
+            }
+            if (Info->Type == D3D_SIT_STRUCTURED || Info->Type == D3D_SIT_UAV_RWSTRUCTURED)
+            {
+                HC_VALUES Index = Args[0];
+                UINT Width = std::max<UINT>(1, Count);
+                HC_VALUES All;
+
+                for (UINT Start = 0; Start < Width; Start += 4)
+                {
+                    UINT Chunk = std::min<UINT>(4, Width - Start);
+                    HC_VALUES Part;
+
+                    Args.clear();
+                    Args.push_back(Index);
+                    Args.push_back(HC_VALUES{ Ir.Constant(Start * 4) });
+                    Part = Finish(HcIrLdStructured, Chunk);
+                    All.insert(All.end(), Part.begin(), Part.end());
+                }
+                return All;
+            }
+            if (Info->Type == D3D_SIT_UAV_RWTYPED)
+            {
+                HC_VALUES Address = Args[0];
+
+                while (Address.size() < 4)
+                    Address.push_back(Address.back());
+                Args[0] = Address;
+                Results = Finish(HcIrLdUavTyped, 4);
+                break;
+            }
+            Results = Finish(HcIrLd, 4);
+            break;
+
+        case HcMethodLoad2:
+        case HcMethodLoad3:
+        case HcMethodLoad4:
+            Results = Finish(HcIrLdRaw, 2 + (Node->Intrinsic - HcMethodLoad2));
+            return Results;
+
+        case HcMethodStore:
+        case HcMethodStore2:
+        case HcMethodStore3:
+        case HcMethodStore4:
+            Finish(HcIrStoreRaw, 0);
+            return HC_VALUES();
+
+        case HcMethodIncrementCounter:
+            Results = Finish(HcIrAllocCounter, 1);
+            Info = &Ir.Resources[Resource];
+            Info->Counter = TRUE;
+            return Results;
+
+        case HcMethodDecrementCounter:
+            Results = Finish(HcIrConsumeCounter, 1);
+            Info = &Ir.Resources[Resource];
+            Info->Counter = TRUE;
+            return Results;
+
+        case HcMethodAppend:
+        {
+            HC_VALUES Data = Args[0];
+            HC_VALUES Slot;
+            UINT Width = (UINT)Data.size();
+
+            Args.clear();
+            Slot = Finish(HcIrAllocCounter, 1);
+            for (UINT Start = 0; Start < Width; Start += 4)
+            {
+                HC_VALUES Part(Data.begin() + Start, Data.begin() + std::min<UINT>(Width, Start + 4));
+
+                Args.clear();
+                Args.push_back(Slot);
+                Args.push_back(HC_VALUES{ Ir.Constant(Start * 4) });
+                Args.push_back(Part);
+                Finish(HcIrStoreStructured, 0);
+            }
+            return HC_VALUES();
+        }
+
+        case HcMethodConsume:
+        {
+            HC_VALUES Slot;
+            HC_VALUES All;
+
+            Args.clear();
+            Slot = Finish(HcIrConsumeCounter, 1);
+            for (UINT Start = 0; Start < Count; Start += 4)
+            {
+                Args.clear();
+                Args.push_back(Slot);
+                Args.push_back(HC_VALUES{ Ir.Constant(Start * 4) });
+                HC_VALUES Part = Finish(HcIrLdStructured, std::min<UINT>(4, Count - Start));
+                All.insert(All.end(), Part.begin(), Part.end());
+            }
+            return All;
+        }
+
+        case HcMethodGetDimensions:
+        {
+            HC_VALUES Info4;
+            std::vector<HC_EXPR*> Outputs;
+            UINT Mip = Ir.Constant(0);
+            BOOL HasMip = FALSE;
+
+            for (size_t Index = 1; Index < Node->Args.size(); Index++)
+            {
+                if (Node->Args[Index]->LValue)
+                    Outputs.push_back(Node->Args[Index]);
+                else if (!Args.empty() && !Args[0].empty())
+                {
+                    Mip = Args[0][0];
+                    HasMip = TRUE;
+                }
+            }
+            (VOID)HasMip;
+
+            if (Info->Dimension == D3D_SRV_DIMENSION_BUFFER)
+            {
+                Args.clear();
+                Info4 = Finish(HcIrBufInfo, 1);
+                if (Info->Type == D3D_SIT_STRUCTURED || Info->Type == D3D_SIT_UAV_RWSTRUCTURED)
+                {
+                    if (!Outputs.empty())
+                        Store(Outputs[0], HC_VALUES{ Info4[0] });
+                    if (Outputs.size() > 1)
+                        Store(Outputs[1], HC_VALUES{ Ir.Constant(Info->Stride) });
+                    return HC_VALUES();
+                }
+                if (!Outputs.empty())
+                {
+                    HC_VALUES Value{ Info4[0] };
+
+                    if (HcIsFloatBase(Outputs[0]->Type->Base))
+                        Value = Lanes(HcIrUtoF, Value);
+                    Store(Outputs[0], Value);
+                }
+                return HC_VALUES();
+            }
+
+            Args.clear();
+            Args.push_back(HC_VALUES{ Mip });
+            Info4 = Finish(HcIrResInfo, 4);
+            Ir.Insts.back().Aux = 0;
+            for (size_t Index = 0; Index < Outputs.size(); Index++)
+            {
+                /* Width, height, depth or slices, then the mip count in .w */
+                UINT Lane = (UINT)Index;
+                UINT Dimensions = Coordinates;
+                HC_VALUES Value;
+
+                if (Index + 1 == Outputs.size() && Index >= Dimensions)
+                    Lane = 3;
+                Value.push_back(Info4[Lane]);
+                if (HcIsFloatBase(Outputs[Index]->Type->Base))
+                    Ir.Insts[Ir.Values[Info4[0]].Inst].Aux = 0;
+                else
+                    Ir.Insts[Ir.Values[Info4[0]].Inst].Aux = 1;
+                Store(Outputs[Index], Value);
+            }
+            return HC_VALUES();
+        }
+
+        default:
+            if (Node->Intrinsic >= HcMethodInterlockedAdd && Node->Intrinsic <= HcMethodInterlockedXor)
+            {
+                Diag.Error(&Node->Location, 4500, "buffer atomics are not supported by this compiler yet");
+                Failed = TRUE;
+                return HC_VALUES();
+            }
+            Diag.Error(&Node->Location, 4500, "method is not supported by this compiler yet");
+            Failed = TRUE;
+            return Zeroes(Node->Type);
+    }
+
+    (VOID)Id;
+    if (Count == 0)
+        return HC_VALUES();
+    Results.resize(std::min<size_t>(Results.size(), Count));
+    while (Results.size() < Count)
+        Results.push_back(Results.back());
+    return Results;
+}
+
+/* Analysis */
+
+BOOL
+HcLowerer::ExprHeavy(
+    _In_opt_ HC_EXPR* Node)
+{
+    if (Node == nullptr)
+        return FALSE;
+
+    if (Node->Kind == HcExprMethod)
+        return TRUE;
+    if (Node->Kind == HcExprIntrinsic)
+    {
+        if (Node->Intrinsic == HcIntrinsicClip || (Node->Intrinsic >= HcIntrinsicAllMemoryBarrier))
+            return TRUE;
+    }
+    if (Node->Kind == HcExprCall && Node->Function != nullptr)
+    {
+        for (HC_FUNCTION* Active : CallStack)
+        {
+            if (Active == Node->Function)
+                return TRUE;
+        }
+        CallStack.push_back(Node->Function);
+        BOOL Heavy = HasHeavyWork(Node->Function->Body);
+        CallStack.pop_back();
+        if (Heavy)
+            return TRUE;
+    }
+
+    for (HC_EXPR* Arg : Node->Args)
+    {
+        if (ExprHeavy(Arg))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* Texture reads, side effects and loops keep an if as a real branch */
+BOOL
+HcLowerer::HasHeavyWork(
+    _In_opt_ HC_STMT* Stmt)
+{
+    if (Stmt == nullptr)
+        return FALSE;
+
+    switch (Stmt->Kind)
+    {
+        case HcStmtFor:
+        case HcStmtWhile:
+        case HcStmtDo:
+        case HcStmtDiscard:
+        case HcStmtSwitch:
+        case HcStmtBreak:
+        case HcStmtContinue:
+            return TRUE;
+        case HcStmtExpr:
+        case HcStmtReturn:
+            return ExprHeavy(Stmt->Expr);
+        case HcStmtDecl:
+            for (HC_VARIABLE* Variable : Stmt->Variables)
+            {
+                if (ExprHeavy(Variable->Init))
+                    return TRUE;
+            }
+            return FALSE;
+        case HcStmtBlock:
+            for (HC_STMT* Inner : Stmt->List)
+            {
+                if (HasHeavyWork(Inner))
+                    return TRUE;
+            }
+            return FALSE;
+        case HcStmtIf:
+            return ExprHeavy(Stmt->Condition) || HasHeavyWork(Stmt->Body) || HasHeavyWork(Stmt->Else);
+        default:
+            return FALSE;
+    }
+}
+
+BOOL
+HcLowerer::HasLoopExit(
+    _In_opt_ HC_STMT* Stmt,
+    _In_ BOOL Nested)
+{
+    if (Stmt == nullptr)
+        return FALSE;
+
+    switch (Stmt->Kind)
+    {
+        case HcStmtBreak:
+        case HcStmtContinue:
+            return !Nested;
+        case HcStmtBlock:
+            for (HC_STMT* Inner : Stmt->List)
+            {
+                if (HasLoopExit(Inner, Nested))
+                    return TRUE;
+            }
+            return FALSE;
+        case HcStmtIf:
+            return HasLoopExit(Stmt->Body, Nested) || HasLoopExit(Stmt->Else, Nested);
+        default:
+            return FALSE;
+    }
+}
+
+BOOL
+HcLowerer::HasReturn(
+    _In_opt_ HC_STMT* Stmt)
+{
+    if (Stmt == nullptr)
+        return FALSE;
+
+    switch (Stmt->Kind)
+    {
+        case HcStmtReturn:
+            return TRUE;
+        case HcStmtBlock:
+            for (HC_STMT* Inner : Stmt->List)
+            {
+                if (HasReturn(Inner))
+                    return TRUE;
+            }
+            return FALSE;
+        case HcStmtIf:
+            return HasReturn(Stmt->Body) || HasReturn(Stmt->Else);
+        case HcStmtFor:
+        case HcStmtWhile:
+        case HcStmtDo:
+        case HcStmtSwitch:
+            return HasReturn(Stmt->Body);
+        default:
+            return FALSE;
+    }
+}
+
+VOID
+HcLowerer::CollectAssignedExpr(
+    _In_opt_ HC_EXPR* Node,
+    _Inout_ std::set<const void*>& Found)
+{
+    if (Node == nullptr)
+        return;
+
+    if (Node->Kind == HcExprAssign || (Node->Kind == HcExprUnary && Node->Op >= HcOpPreIncrement))
+    {
+        const void* Root = HcRootOf(Node->Args[0]);
+
+        if (Root != nullptr)
+            Found.insert(Root);
+    }
+
+    if (Node->Kind == HcExprCall && Node->Function != nullptr)
+    {
+        for (size_t Index = 0; Index < Node->Function->Parameters.size() && Index < Node->Args.size(); Index++)
+        {
+            if (Node->Function->Parameters[Index]->Storage & HC_STORE_OUT)
+            {
+                const void* Root = HcRootOf(Node->Args[Index]);
+
+                if (Root != nullptr)
+                    Found.insert(Root);
+            }
+        }
+
+        BOOL Active = FALSE;
+        for (HC_FUNCTION* Function : CallStack)
+        {
+            if (Function == Node->Function)
+                Active = TRUE;
+        }
+        if (!Active)
+        {
+            CallStack.push_back(Node->Function);
+            CollectAssigned(Node->Function->Body, Found);
+            CallStack.pop_back();
+        }
+    }
+
+    if (Node->Kind == HcExprIntrinsic || Node->Kind == HcExprMethod)
+    {
+        for (HC_EXPR* Arg : Node->Args)
+        {
+            if (Arg->LValue && Arg->Type->Shape != HcShapeObject)
+            {
+                const void* Root = HcRootOf(Arg);
+
+                if (Root != nullptr)
+                    Found.insert(Root);
+            }
+        }
+    }
+
+    for (HC_EXPR* Arg : Node->Args)
+        CollectAssignedExpr(Arg, Found);
+}
+
+VOID
+HcLowerer::CollectAssigned(
+    _In_opt_ HC_STMT* Stmt,
+    _Inout_ std::set<const void*>& Found)
+{
+    if (Stmt == nullptr)
+        return;
+
+    CollectAssignedExpr(Stmt->Expr, Found);
+    CollectAssignedExpr(Stmt->Condition, Found);
+    CollectAssignedExpr(Stmt->Step, Found);
+    CollectAssigned(Stmt->Init, Found);
+    CollectAssigned(Stmt->Body, Found);
+    CollectAssigned(Stmt->Else, Found);
+    for (HC_STMT* Inner : Stmt->List)
+        CollectAssigned(Inner, Found);
+    for (HC_VARIABLE* Variable : Stmt->Variables)
+    {
+        CollectAssignedExpr(Variable->Init, Found);
+        Found.insert(Variable);
+    }
+}
+
+/* Statements */
+
+UINT
+HcLowerer::ReturnedValue(VOID)
+{
+    if (Frames.empty())
+        return Ir.Constant(0);
+    return State.Env[Frames.back().ReturnedKey][0];
+}
+
+VOID
+HcLowerer::Statements(
+    _In_ const std::vector<HC_STMT*>& List,
+    _In_ size_t First)
+{
+    for (size_t Index = First; Index < List.size(); Index++)
+    {
+        UINT Returned;
+
+        if (!State.Reachable || Failed)
+            return;
+
+        Returned = Ir.Resolve(ReturnedValue());
+        if (Ir.IsConst(Returned))
+        {
+            if (Ir.ConstBits(Returned) != 0)
+                return;
+            Statement(List[Index]);
+            continue;
+        }
+
+        /* Once a return may have happened the rest only runs when it did not */
+        {
+            BOOL Heavy = FALSE;
+            std::vector<HC_STMT*> Rest(List.begin() + Index, List.end());
+
+            for (HC_STMT* Stmt : Rest)
+            {
+                if (HasHeavyWork(Stmt))
+                    Heavy = TRUE;
+            }
+
+            Conditional(
+                Returned, !Heavy, [&]() {}, [&]() { Statements(List, Index); });
+        }
+        return;
+    }
+}
+
+VOID
+HcLowerer::Statement(
+    _In_ HC_STMT* Stmt)
+{
+    if (Stmt == nullptr || !State.Reachable || Failed)
+        return;
+
+    switch (Stmt->Kind)
+    {
+        case HcStmtEmpty:
+            return;
+
+        case HcStmtExpr:
+            Expr(Stmt->Expr);
+            return;
+
+        case HcStmtDecl:
+            for (HC_VARIABLE* Variable : Stmt->Variables)
+            {
+                if (Variable->Storage & HC_STORE_STATIC)
+                {
+                    Storage(Variable);
+                    continue;
+                }
+
+                if (Variable->Init != nullptr)
+                    State.Env[Variable] = Expr(Variable->Init);
+                else
+                    State.Env[Variable] = Zeroes(Variable->Type);
+            }
+            return;
+
+        case HcStmtBlock:
+            Statements(Stmt->List, 0);
+            return;
+
+        case HcStmtIf:
+            IfStatement(Stmt);
+            return;
+
+        case HcStmtFor:
+        case HcStmtWhile:
+        case HcStmtDo:
+            Loop(Stmt);
+            return;
+
+        case HcStmtBreak:
+            Break();
+            return;
+
+        case HcStmtContinue:
+            Continue();
+            return;
+
+        case HcStmtReturn:
+            Return(Stmt);
+            return;
+
+        case HcStmtDiscard:
+        {
+            HC_VALUES Ignored;
+
+            ResourceInst(HcIrDiscard, 0, HC_NONE, HC_NONE, { HC_VALUES{ Ir.Constant(HC_TRUE) } }, Ignored);
+            return;
+        }
+
+        case HcStmtSwitch:
+            Switch(Stmt);
+            return;
+    }
+}
+
+VOID
+HcLowerer::Return(
+    _In_ HC_STMT* Stmt)
+{
+    /* Copied because evaluating the value may inline calls that grow the frame list */
+    HC_FRAME Frame = Frames.back();
+
+    if (Stmt->Expr != nullptr)
+    {
+        HC_VALUES Value = Expr(Stmt->Expr);
+
+        if (!State.Reachable)
+            return;
+        if (Frame.Function->ReturnType->Shape != HcShapeVoid)
+            State.Env[Frame.ValueKey] = Value;
+    }
+
+    State.Env[Frame.ReturnedKey] = HC_VALUES{ Ir.Constant(HC_TRUE) };
+
+    /* A return inside a loop leaves the loop; the flag guards what follows */
+    if (Loops.size() > Frame.LoopBase)
+        Break();
+}
+
+VOID
+HcLowerer::Conditional(
+    _In_ UINT Condition,
+    _In_ BOOL Flat,
+    _In_ const std::function<VOID()>& Then,
+    _In_ const std::function<VOID()>& Else)
+{
+    HC_STATE Saved = State;
+    HC_STATE ThenState;
+    HC_STATE ElseState;
+    UINT Node;
+    UINT Outer = Block;
+
+    Condition = Ir.Resolve(Condition);
+    if (Ir.IsConst(Condition))
+    {
+        if (Ir.ConstBits(Condition) != 0)
+            Then();
+        else
+            Else();
+        return;
+    }
+
+    if (Flat)
+    {
+        Then();
+        ThenState = State;
+        State = Saved;
+        Else();
+        ElseState = State;
+        Merge(HC_NONE, Condition, ThenState, ElseState, TRUE);
+        return;
+    }
+
+    Node = Ir.NewNode(HcNodeIf);
+    Ir.Nodes[Node].Condition = Condition;
+    Ir.Nodes[Node].Then = Ir.NewBlock();
+    Ir.Nodes[Node].Else = Ir.NewBlock();
+    Ir.Append(Outer, Node);
+
+    Block = Ir.Nodes[Node].Then;
+    PushCse();
+    Then();
+    PopCse();
+    ThenState = State;
+
+    State = Saved;
+    Block = Ir.Nodes[Node].Else;
+    PushCse();
+    Else();
+    PopCse();
+    ElseState = State;
+
+    Block = Outer;
+    Merge(Node, Condition, ThenState, ElseState, FALSE);
+}
+
+VOID
+HcLowerer::IfStatement(
+    _In_ HC_STMT* Stmt)
+{
+    UINT Condition = Expr(Stmt->Condition)[0];
+    BOOL Flat;
+
+    if (!State.Reachable)
+        return;
+
+    Condition = Ir.Resolve(Condition);
+    if (Ir.IsConst(Condition))
+    {
+        Statement(Ir.ConstBits(Condition) != 0 ? Stmt->Body : Stmt->Else);
+        return;
+    }
+
+    if (!Loops.empty() && Loops.back()->Unrolling && (HasLoopExit(Stmt->Body, FALSE) || HasLoopExit(Stmt->Else, FALSE)))
+    {
+        Loops.back()->Failed = TRUE;
+        State.Reachable = FALSE;
+        return;
+    }
+
+    /* if (c) break; and if (c) continue; are single instructions */
+    if (Stmt->Else == nullptr && !Loops.empty())
+    {
+        HC_STMT* Body = Stmt->Body;
+
+        while (Body != nullptr && Body->Kind == HcStmtBlock && Body->List.size() == 1)
+            Body = Body->List[0];
+
+        if (Body != nullptr && (Body->Kind == HcStmtBreak || Body->Kind == HcStmtContinue))
+        {
+            HC_LOOP* Context = Loops.back();
+            UINT Node = Ir.NewNode(Body->Kind == HcStmtBreak ? HcNodeBreakIf : HcNodeContinueIf);
+            HC_VALUES Snapshot;
+
+            if (Body->Kind == HcStmtContinue && Context->Statement->Kind == HcStmtFor && Context->Statement->Step != nullptr)
+            {
+                /* The step has to run before continuing; keep it a branch */
+            }
+            else
+            {
+                for (auto& Carried : Context->Carried)
+                    Snapshot.push_back(State.Env[Carried.first][Carried.second]);
+
+                Ir.Nodes[Node].Condition = Condition;
+                Ir.Nodes[Node].Loop = Context->Node;
+                if (Body->Kind == HcStmtBreak)
+                {
+                    Ir.Nodes[Node].Edge = (UINT)Context->Exits.size();
+                    Context->Exits.push_back(Snapshot);
+                }
+                else
+                {
+                    Ir.Nodes[Node].Edge = (UINT)Context->BackEdges.size();
+                    Context->BackEdges.push_back(Snapshot);
+                }
+                Ir.Append(Block, Node);
+                return;
+            }
+        }
+    }
+
+    Flat = !(Stmt->Attributes & HC_ATTR_BRANCH) && !HasHeavyWork(Stmt->Body) && !HasHeavyWork(Stmt->Else);
+    if (Stmt->Attributes & HC_ATTR_FLATTEN)
+        Flat = !HasLoopExit(Stmt->Body, FALSE) && !HasLoopExit(Stmt->Else, FALSE);
+
+    Conditional(
+        Condition, Flat, [&]() { Statement(Stmt->Body); }, [&]() { Statement(Stmt->Else); });
+}
+
+VOID
+HcLowerer::Break(VOID)
+{
+    HC_LOOP* Context;
+    UINT Node;
+    HC_VALUES Snapshot;
+
+    if (Loops.empty())
+        return;
+
+    Context = Loops.back();
+    if (Context->Unrolling)
+    {
+        Context->Broke = TRUE;
+        State.Reachable = FALSE;
+        return;
+    }
+
+    for (auto& Carried : Context->Carried)
+        Snapshot.push_back(State.Env[Carried.first][Carried.second]);
+
+    Node = Ir.NewNode(HcNodeBreak);
+    Ir.Nodes[Node].Loop = Context->Node;
+    Ir.Nodes[Node].Edge = (UINT)Context->Exits.size();
+    Context->Exits.push_back(Snapshot);
+    Ir.Append(Block, Node);
+    State.Reachable = FALSE;
+}
+
+VOID
+HcLowerer::Continue(VOID)
+{
+    HC_LOOP* Context;
+    UINT Node;
+    HC_VALUES Snapshot;
+
+    if (Loops.empty())
+        return;
+
+    Context = Loops.back();
+    if (Context->Statement->Kind == HcStmtFor && Context->Statement->Step != nullptr)
+        Expr(Context->Statement->Step);
+
+    if (Context->Unrolling)
+    {
+        State.Reachable = FALSE;
+        return;
+    }
+
+    for (auto& Carried : Context->Carried)
+        Snapshot.push_back(State.Env[Carried.first][Carried.second]);
+
+    Node = Ir.NewNode(HcNodeContinue);
+    Ir.Nodes[Node].Loop = Context->Node;
+    Ir.Nodes[Node].Edge = (UINT)Context->BackEdges.size();
+    Context->BackEdges.push_back(Snapshot);
+    Ir.Append(Block, Node);
+    State.Reachable = FALSE;
+}
+
+/* One trip through the body: condition, statements and step */
+VOID
+HcLowerer::LoopBody(
+    _In_ HC_STMT* Stmt,
+    _Inout_ HC_LOOP& Context)
+{
+    if (Stmt->Kind != HcStmtDo && Stmt->Condition != nullptr)
+    {
+        UINT Condition = Ir.Resolve(Expr(Stmt->Condition)[0]);
+
+        if (Ir.IsConst(Condition))
+        {
+            if (Ir.ConstBits(Condition) == 0)
+            {
+                if (Context.Unrolling)
+                {
+                    Context.Broke = TRUE;
+                    State.Reachable = FALSE;
+                }
+                else
+                {
+                    Break();
+                }
+                return;
+            }
+        }
+        else if (Context.Unrolling)
+        {
+            Context.Failed = TRUE;
+            State.Reachable = FALSE;
+            return;
+        }
+        else
+        {
+            UINT Node = Ir.NewNode(HcNodeBreakIf);
+            HC_VALUES Snapshot;
+
+            for (auto& Carried : Context.Carried)
+                Snapshot.push_back(State.Env[Carried.first][Carried.second]);
+            Ir.Nodes[Node].Condition = Condition;
+            Ir.Nodes[Node].OnZero = TRUE;
+            Ir.Nodes[Node].Loop = Context.Node;
+            Ir.Nodes[Node].Edge = (UINT)Context.Exits.size();
+            Context.Exits.push_back(Snapshot);
+            Ir.Append(Block, Node);
+        }
+    }
+
+    Statement(Stmt->Body);
+    if (Context.Failed || Context.Broke)
+        return;
+
+    if (!State.Reachable)
+    {
+        /* Ended in continue: the next trip starts from the merged back edges */
+        return;
+    }
+
+    if (Stmt->Kind == HcStmtFor && Stmt->Step != nullptr)
+        Expr(Stmt->Step);
+
+    if (Stmt->Kind == HcStmtDo)
+    {
+        UINT Condition = Ir.Resolve(Expr(Stmt->Condition)[0]);
+
+        if (Ir.IsConst(Condition))
+        {
+            if (Ir.ConstBits(Condition) == 0)
+            {
+                if (Context.Unrolling)
+                {
+                    Context.Broke = TRUE;
+                    State.Reachable = FALSE;
+                }
+                else
+                {
+                    Break();
+                }
+            }
+            return;
+        }
+
+        if (Context.Unrolling)
+        {
+            Context.Failed = TRUE;
+            State.Reachable = FALSE;
+            return;
+        }
+
+        UINT Node = Ir.NewNode(HcNodeBreakIf);
+        HC_VALUES Snapshot;
+
+        for (auto& Carried : Context.Carried)
+            Snapshot.push_back(State.Env[Carried.first][Carried.second]);
+        Ir.Nodes[Node].Condition = Condition;
+        Ir.Nodes[Node].OnZero = TRUE;
+        Ir.Nodes[Node].Loop = Context.Node;
+        Ir.Nodes[Node].Edge = (UINT)Context.Exits.size();
+        Context.Exits.push_back(Snapshot);
+        Ir.Append(Block, Node);
+    }
+}
+
+BOOL
+HcLowerer::TryUnroll(
+    _In_ HC_STMT* Stmt)
+{
+    HC_STATE Saved = State;
+    UINT InstMark = (UINT)Ir.Insts.size();
+    UINT ValueMark = (UINT)Ir.Values.size();
+    UINT NodeMark = (UINT)Ir.Nodes.size();
+    UINT BlockMark = (UINT)Ir.Blocks.size();
+    size_t BlockLength = Ir.Blocks[Block].Nodes.size();
+    size_t ResourceMark = Ir.Resources.size();
+    HC_LOOP Context;
+    UINT Trips = 0;
+
+    Context.Unrolling = TRUE;
+    Context.Statement = Stmt;
+    Loops.push_back(&Context);
+
+    for (;;)
+    {
+        Context.Broke = FALSE;
+        LoopBody(Stmt, Context);
+        if (Context.Failed)
+            break;
+
+        State.Reachable = TRUE;
+        if (Context.Broke)
+            break;
+        if (++Trips > HC_UNROLL_LIMIT || Ir.Insts.size() - InstMark > HC_UNROLL_INSTRUCTIONS)
+        {
+            Context.Failed = TRUE;
+            break;
+        }
+    }
+
+    Loops.pop_back();
+    if (!Context.Failed)
+    {
+        State.Reachable = TRUE;
+        return TRUE;
+    }
+
+    /* Roll everything back and build a real loop instead */
+    for (UINT Index = InstMark; Index < Ir.Insts.size(); Index++)
+        Ir.Insts[Index].Dead = TRUE;
+    Ir.Insts.resize(InstMark);
+    Ir.Values.resize(ValueMark);
+    Ir.Replaced.resize(ValueMark);
+    Ir.Nodes.resize(NodeMark);
+    Ir.Blocks.resize(BlockMark);
+    Ir.Blocks[Block].Nodes.resize(BlockLength);
+    Ir.Resources.resize(ResourceMark);
+    for (auto Entry = ResourceMap.begin(); Entry != ResourceMap.end();)
+    {
+        if (Entry->second >= ResourceMark)
+            Entry = ResourceMap.erase(Entry);
+        else
+            ++Entry;
+    }
+    for (auto Entry = Ir.ConstantMap.begin(); Entry != Ir.ConstantMap.end();)
+    {
+        if (Entry->second >= ValueMark)
+            Entry = Ir.ConstantMap.erase(Entry);
+        else
+            ++Entry;
+    }
+    for (auto& Level : Cse)
+    {
+        for (auto Entry = Level.begin(); Entry != Level.end();)
+        {
+            if (Entry->second >= InstMark)
+                Entry = Level.erase(Entry);
+            else
+                ++Entry;
+        }
+    }
+    State = Saved;
+    return FALSE;
+}
+
+VOID
+HcLowerer::Loop(
+    _In_ HC_STMT* Stmt)
+{
+    HC_LOOP Context;
+    std::set<const void*> Assigned;
+    UINT Node;
+    UINT Outer = Block;
+    HC_ENV Entry;
+
+    if (Stmt->Kind == HcStmtFor && Stmt->Init != nullptr)
+        Statement(Stmt->Init);
+
+    if (!(Stmt->Attributes & HC_ATTR_LOOP) && TryUnroll(Stmt))
+        return;
+
+    CollectAssigned(Stmt->Body, Assigned);
+    CollectAssignedExpr(Stmt->Condition, Assigned);
+    CollectAssignedExpr(Stmt->Step, Assigned);
+    if (!Frames.empty() && HasReturn(Stmt->Body))
+    {
+        Assigned.insert(Frames.back().ReturnedKey);
+        Assigned.insert(Frames.back().ValueKey);
+    }
+
+    Node = Ir.NewNode(HcNodeLoop);
+    Ir.Nodes[Node].Body = Ir.NewBlock();
+    Ir.Append(Outer, Node);
+
+    Context.Node = Node;
+    Context.Statement = Stmt;
+
+    /* Header phis for everything the body may change */
+    for (auto& Variable : State.Env)
+    {
+        if (Assigned.count(Variable.first) == 0)
+            continue;
+
+        for (UINT Index = 0; Index < Variable.second.size(); Index++)
+        {
+            HC_IR_PHI Phi;
+
+            Phi.Result = Ir.NewValue(HcValuePhi);
+            Ir.Values[Phi.Result].Node = Node;
+            Phi.Inputs.push_back(Ir.Resolve(Variable.second[Index]));
+            Ir.Nodes[Node].Phis.push_back(Phi);
+            Context.Carried.emplace_back(Variable.first, Index);
+            Variable.second[Index] = Phi.Result;
+        }
+    }
+
+    Entry = State.Env;
+    Loops.push_back(&Context);
+    Block = Ir.Nodes[Node].Body;
+    PushCse();
+
+    LoopBody(Stmt, Context);
+    if (State.Reachable)
+    {
+        HC_VALUES Snapshot;
+
+        for (auto& Carried : Context.Carried)
+            Snapshot.push_back(State.Env[Carried.first][Carried.second]);
+        Context.BackEdges.push_back(Snapshot);
+    }
+
+    PopCse();
+    Loops.pop_back();
+    Block = Outer;
+
+    for (size_t Index = 0; Index < Context.Carried.size(); Index++)
+    {
+        for (const HC_VALUES& Edge : Context.BackEdges)
+            Ir.Nodes[Node].Phis[Index].Inputs.push_back(Edge[Index]);
+    }
+    Ir.Nodes[Node].BackEdges = (UINT)Context.BackEdges.size();
+    Ir.Nodes[Node].Exits = (UINT)Context.Exits.size();
+
+    /* After the loop each carried value is what it was at the exits */
+    State.Env = Entry;
+    State.Reachable = !Context.Exits.empty();
+    for (size_t Index = 0; Index < Context.Carried.size(); Index++)
+    {
+        UINT Value = HC_NONE;
+        BOOL Same = TRUE;
+
+        for (const HC_VALUES& Exit : Context.Exits)
+        {
+            if (Value == HC_NONE)
+                Value = Exit[Index];
+            else if (Ir.Resolve(Value) != Ir.Resolve(Exit[Index]))
+                Same = FALSE;
+        }
+
+        if (Value == HC_NONE)
+            continue;
+
+        if (!Same)
+        {
+            HC_IR_PHI Phi;
+
+            Phi.Result = Ir.NewValue(HcValuePhi);
+            Ir.Values[Phi.Result].Node = Node;
+            for (const HC_VALUES& Exit : Context.Exits)
+                Phi.Inputs.push_back(Exit[Index]);
+            Ir.Nodes[Node].ExitPhis.push_back(Phi);
+            Value = Phi.Result;
+        }
+
+        State.Env[Context.Carried[Index].first][Context.Carried[Index].second] = Value;
+    }
+
+    /* A return in an inner loop has to leave the outer loops too */
+    if (!Frames.empty() && Loops.size() > Frames.back().LoopBase && HasReturn(Stmt->Body))
+    {
+        UINT Returned = Ir.Resolve(ReturnedValue());
+
+        if (!Ir.IsConst(Returned) || Ir.ConstBits(Returned) != 0)
+        {
+            HC_LOOP* Parent = Loops.back();
+            UINT Exit = Ir.NewNode(HcNodeBreakIf);
+            HC_VALUES Snapshot;
+
+            for (auto& Carried : Parent->Carried)
+                Snapshot.push_back(State.Env[Carried.first][Carried.second]);
+            Ir.Nodes[Exit].Condition = Returned;
+            Ir.Nodes[Exit].Loop = Parent->Node;
+            Ir.Nodes[Exit].Edge = (UINT)Parent->Exits.size();
+            Parent->Exits.push_back(Snapshot);
+            Ir.Append(Block, Exit);
+        }
+    }
+}
+
+VOID
+HcLowerer::Switch(
+    _In_ HC_STMT* Stmt)
+{
+    UINT Selector = Expr(Stmt->Condition)[0];
+    std::vector<HC_STMT*>& Body = Stmt->Body->List;
+    HC_LOOP Context;
+    UINT Node;
+    UINT Outer = Block;
+
+    /* Lowered as a loop that runs once so break leaves it */
+    Node = Ir.NewNode(HcNodeLoop);
+    Ir.Nodes[Node].Body = Ir.NewBlock();
+
+    std::set<const void*> Assigned;
+    CollectAssigned(Stmt->Body, Assigned);
+    if (!Frames.empty() && HasReturn(Stmt->Body))
+    {
+        Assigned.insert(Frames.back().ReturnedKey);
+        Assigned.insert(Frames.back().ValueKey);
+    }
+
+    Ir.Append(Outer, Node);
+    Context.Node = Node;
+    Context.Statement = Stmt;
+    for (auto& Variable : State.Env)
+    {
+        if (Assigned.count(Variable.first) == 0)
+            continue;
+        for (UINT Index = 0; Index < Variable.second.size(); Index++)
+        {
+            HC_IR_PHI Phi;
+
+            Phi.Result = Ir.NewValue(HcValuePhi);
+            Ir.Values[Phi.Result].Node = Node;
+            Phi.Inputs.push_back(Ir.Resolve(Variable.second[Index]));
+            Ir.Nodes[Node].Phis.push_back(Phi);
+            Context.Carried.emplace_back(Variable.first, Index);
+            Variable.second[Index] = Phi.Result;
+        }
+    }
+
+    HC_ENV Entry = State.Env;
+    Loops.push_back(&Context);
+    Block = Ir.Nodes[Node].Body;
+    PushCse();
+
+    /* Each case runs when it matches or when the previous one fell through */
+    {
+        UINT Matched = Ir.Constant(0);
+        UINT DefaultCase = HC_NONE;
+
+        for (UINT Index = 0; Index < Stmt->Cases.size(); Index++)
+        {
+            if (Stmt->Cases[Index].Default)
+                DefaultCase = Index;
+        }
+
+        UINT NoneMatched = Ir.Constant(HC_TRUE);
+        for (const HC_CASE& Case : Stmt->Cases)
+        {
+            if (!Case.Default)
+                NoneMatched = Op2(HcIrAnd, NoneMatched, Op2(HcIrINe, Selector, Ir.Constant((UINT)Case.Value)));
+        }
+
+        for (UINT Index = 0; Index < Stmt->Cases.size(); Index++)
+        {
+            const HC_CASE& Case = Stmt->Cases[Index];
+            UINT End = Index + 1 < Stmt->Cases.size() ? Stmt->Cases[Index + 1].First : (UINT)Body.size();
+            UINT Hit = Case.Default ? NoneMatched : Op2(HcIrIEq, Selector, Ir.Constant((UINT)Case.Value));
+
+            Matched = Op2(HcIrOr, Matched, Hit);
+            if (Case.First == End)
+                continue;
+
+            std::vector<HC_STMT*> Part(Body.begin() + Case.First, Body.begin() + End);
+            UINT Condition = Matched;
+
+            if (!State.Reachable)
+                State.Reachable = TRUE;
+            Conditional(
+                Condition, FALSE, [&]() { Statements(Part, 0); }, [&]() {});
+            (VOID)DefaultCase;
+        }
+    }
+
+    if (State.Reachable)
+        Break();
+
+    PopCse();
+    Loops.pop_back();
+    Block = Outer;
+
+    for (size_t Index = 0; Index < Context.Carried.size(); Index++)
+    {
+        for (const HC_VALUES& Edge : Context.BackEdges)
+            Ir.Nodes[Node].Phis[Index].Inputs.push_back(Edge[Index]);
+    }
+    Ir.Nodes[Node].BackEdges = (UINT)Context.BackEdges.size();
+    Ir.Nodes[Node].Exits = (UINT)Context.Exits.size();
+
+    State.Env = Entry;
+    State.Reachable = TRUE;
+    for (size_t Index = 0; Index < Context.Carried.size(); Index++)
+    {
+        UINT Value = HC_NONE;
+        BOOL Same = TRUE;
+
+        for (const HC_VALUES& Exit : Context.Exits)
+        {
+            if (Value == HC_NONE)
+                Value = Exit[Index];
+            else if (Ir.Resolve(Value) != Ir.Resolve(Exit[Index]))
+                Same = FALSE;
+        }
+
+        if (Value == HC_NONE)
+            continue;
+
+        if (!Same)
+        {
+            HC_IR_PHI Phi;
+
+            Phi.Result = Ir.NewValue(HcValuePhi);
+            Ir.Values[Phi.Result].Node = Node;
+            for (const HC_VALUES& Exit : Context.Exits)
+                Phi.Inputs.push_back(Exit[Index]);
+            Ir.Nodes[Node].ExitPhis.push_back(Phi);
+            Value = Phi.Result;
+        }
+
+        State.Env[Context.Carried[Index].first][Context.Carried[Index].second] = Value;
+    }
+}
+
+/* Signatures */
+
+static D3D_NAME
+HcSystemValue(
+    _In_ const std::string& Name)
+{
+    static const struct
+    {
+        PCSTR Name;
+        D3D_NAME Value;
+    } Names[] = {
+        { "SV_POSITION", D3D_NAME_POSITION },
+        { "SV_CLIPDISTANCE", D3D_NAME_CLIP_DISTANCE },
+        { "SV_CULLDISTANCE", D3D_NAME_CULL_DISTANCE },
+        { "SV_RENDERTARGETARRAYINDEX", D3D_NAME_RENDER_TARGET_ARRAY_INDEX },
+        { "SV_VIEWPORTARRAYINDEX", D3D_NAME_VIEWPORT_ARRAY_INDEX },
+        { "SV_VERTEXID", D3D_NAME_VERTEX_ID },
+        { "SV_PRIMITIVEID", D3D_NAME_PRIMITIVE_ID },
+        { "SV_INSTANCEID", D3D_NAME_INSTANCE_ID },
+        { "SV_ISFRONTFACE", D3D_NAME_IS_FRONT_FACE },
+        { "SV_SAMPLEINDEX", D3D_NAME_SAMPLE_INDEX },
+        { "SV_TARGET", D3D_NAME_TARGET },
+        { "SV_DEPTH", D3D_NAME_DEPTH },
+        { "SV_COVERAGE", D3D_NAME_COVERAGE },
+        { "SV_DEPTHGREATEREQUAL", D3D_NAME_DEPTH_GREATER_EQUAL },
+        { "SV_DEPTHLESSEQUAL", D3D_NAME_DEPTH_LESS_EQUAL },
+        { "SV_STENCILREF", D3D_NAME_STENCIL_REF },
+        { "SV_INNERCOVERAGE", D3D_NAME_INNER_COVERAGE },
+    };
+    std::string Upper = Name;
+
+    for (CHAR& Letter : Upper)
+        Letter = (CHAR)toupper((UCHAR)Letter);
+
+    for (const auto& Entry : Names)
+    {
+        if (Upper == Entry.Name)
+            return Entry.Value;
+    }
+
+    return D3D_NAME_UNDEFINED;
+}
+
+static BOOL
+HcIsComputeSystemValue(
+    _In_ const std::string& Name)
+{
+    std::string Upper = Name;
+
+    for (CHAR& Letter : Upper)
+        Letter = (CHAR)toupper((UCHAR)Letter);
+    return Upper == "SV_DISPATCHTHREADID" || Upper == "SV_GROUPID" || Upper == "SV_GROUPTHREADID" ||
+           Upper == "SV_GROUPINDEX" || Upper == "SV_GSINSTANCEID" || Upper == "SV_OUTPUTCONTROLPOINTID" ||
+           Upper == "SV_DOMAINLOCATION";
+}
+
+BOOL
+HcLowerer::MakeElement(
+    _In_ const HC_TYPE* Type,
+    _In_ const std::string& Name,
+    _In_ UINT Index,
+    _In_ UINT Storage,
+    _In_ BOOL Output,
+    _In_ const HC_LOCATION& Location,
+    _Inout_ HC_VALUES& Values)
+{
+    HC_IR_ELEMENT Element;
+    std::vector<HC_IR_ELEMENT>& List = Output ? Ir.Outputs : Ir.Inputs;
+    UINT Id = (UINT)List.size();
+    HC_BASE Base = Type->Base;
+
+    Element.Name = Name;
+    Element.Index = Index;
+    Element.Output = Output;
+    Element.Components = HcComponentCount(Type);
+    Element.Location = Location;
+    Element.SystemValue = HcSystemValue(Name);
+    /* Vertex inputs only know the IDs the input assembler generates */
+    if (Model.Stage == 'v' && !Output && Element.SystemValue != D3D_NAME_VERTEX_ID &&
+        Element.SystemValue != D3D_NAME_INSTANCE_ID)
+    {
+        Element.SystemValue = D3D_NAME_UNDEFINED;
+    }
+    Element.Interpolation = Storage & HC_STORE_INTERPOLATION;
+    Element.Special = HcIsComputeSystemValue(Name);
+    Element.ComponentType = HcIsSignedBase(Base)                 ? D3D_REGISTER_COMPONENT_SINT32
+                            : HcIsIntBase(Base) || Base == HcBaseBool ? D3D_REGISTER_COMPONENT_UINT32
+                                                                 : D3D_REGISTER_COMPONENT_FLOAT32;
+    if (Base == HcBaseMin16Float || Base == HcBaseHalf)
+        Element.MinPrecision = Base == HcBaseHalf ? D3D_MIN_PRECISION_DEFAULT : D3D_MIN_PRECISION_FLOAT_16;
+    if (Base == HcBaseMin10Float)
+        Element.MinPrecision = D3D_MIN_PRECISION_FLOAT_2_8;
+    if (Base == HcBaseMin16Int)
+        Element.MinPrecision = D3D_MIN_PRECISION_SINT_16;
+    if (Base == HcBaseMin16Uint)
+        Element.MinPrecision = D3D_MIN_PRECISION_UINT_16;
+
+    /* Pixel shader outputs other than targets and the depth registers are special */
+    if (Output && Model.Stage == 'p' &&
+        (Element.SystemValue == D3D_NAME_DEPTH || Element.SystemValue == D3D_NAME_COVERAGE ||
+         Element.SystemValue == D3D_NAME_DEPTH_GREATER_EQUAL || Element.SystemValue == D3D_NAME_DEPTH_LESS_EQUAL ||
+         Element.SystemValue == D3D_NAME_STENCIL_REF))
+    {
+        Element.Special = FALSE;
+    }
+
+    List.push_back(Element);
+    for (UINT Component = 0; Component < Element.Components; Component++)
+    {
+        if (Output)
+        {
+            OutputSlots.emplace_back(Id, Component);
+            continue;
+        }
+
+        UINT Value = Ir.NewValue(HcValueInput);
+
+        Ir.Values[Value].Element = Id;
+        Ir.Values[Value].Offset = Component;
+        Ir.Values[Value].Float = !HcIsIntBase(Base) && Base != HcBaseBool;
+        if (Base == HcBaseBool)
+            Value = Op2(HcIrINe, Value, Ir.Constant(0));
+        Values.push_back(Value);
+    }
+
+    return TRUE;
+}
+
+/* Flattens a parameter into signature elements, structs by member semantics */
+BOOL
+HcLowerer::AddElements(
+    _In_ const HC_TYPE* Type,
+    _In_ const HC_SEMANTIC& Semantic,
+    _In_ UINT Storage,
+    _In_ BOOL Output,
+    _In_ const HC_LOCATION& Location,
+    _Inout_ HC_VALUES& Values,
+    _Inout_ UINT& NextIndex,
+    _In_ BOOL Inherit)
+{
+    if (Type->Shape == HcShapeStruct)
+    {
+        for (const HC_FIELD& Field : Type->Struct->Fields)
+        {
+            HC_SEMANTIC FieldSemantic = Field.Semantic;
+            UINT Index = FieldSemantic.Index;
+
+            if (Inherit || FieldSemantic.Text.empty())
+            {
+                if (Semantic.Text.empty() && FieldSemantic.Text.empty())
+                {
+                    if (Field.Type->Shape == HcShapeStruct)
+                    {
+                        if (!AddElements(Field.Type, FieldSemantic, Storage | Field.Storage, Output, Field.Location,
+                                         Values, Index, FALSE))
+                            return FALSE;
+                        continue;
+                    }
+
+                    Diag.Error(&Field.Location, 3502, "'%s': input parameter '%s' missing semantics",
+                               Frames.empty() ? "" : Frames[0].Function->Name.c_str(), Field.Name.c_str());
+                    Failed = TRUE;
+                    return FALSE;
+                }
+                if (!Semantic.Text.empty())
+                {
+                    FieldSemantic = Semantic;
+                    FieldSemantic.Index = NextIndex;
+                }
+            }
+
+            Index = FieldSemantic.Index;
+            if (!AddElements(Field.Type, FieldSemantic, Storage | Field.Storage, Output, Field.Location, Values,
+                             Index, !Semantic.Text.empty() && (Inherit || Field.Semantic.Text.empty())))
+            {
+                return FALSE;
+            }
+            if (!Semantic.Text.empty())
+                NextIndex = Index;
+        }
+        return TRUE;
+    }
+
+    if (Semantic.Text.empty())
+        return FALSE;
+
+    if (Type->Shape == HcShapeArray)
+    {
+        UINT Index = Semantic.Index;
+
+        for (UINT Element = 0; Element < Type->Count; Element++)
+        {
+            HC_SEMANTIC Item = Semantic;
+
+            Item.Index = Index;
+            if (!AddElements(Type->Element, Item, Storage, Output, Location, Values, Index, TRUE))
+                return FALSE;
+            if (Type->Element->Shape != HcShapeStruct)
+                Index++;
+        }
+        NextIndex = Index;
+        return TRUE;
+    }
+
+    if (Type->Shape == HcShapeMatrix)
+    {
+        HC_VALUES Rows;
+        BOOL RowMajor = HcIsRowMajor(Type);
+        UINT Vectors = RowMajor ? Type->Rows : Type->Columns;
+        UINT Length = RowMajor ? Type->Columns : Type->Rows;
+        std::vector<HC_VALUES> Parts;
+
+        for (UINT Vector = 0; Vector < Vectors; Vector++)
+        {
+            HC_VALUES Part;
+
+            MakeElement(Program.Vector(Type->Base, Length), Semantic.Name, Semantic.Index + Vector, Storage, Output,
+                        Location, Part);
+            Parts.push_back(Part);
+        }
+
+        if (!Output)
+        {
+            for (UINT Row = 0; Row < Type->Rows; Row++)
+            {
+                for (UINT Column = 0; Column < Type->Columns; Column++)
+                    Values.push_back(RowMajor ? Parts[Row][Column] : Parts[Column][Row]);
+            }
+        }
+        else
+        {
+            /* Output slots were appended vector by vector; reorder to row major component order */
+            size_t Base = OutputSlots.size() - Vectors * Length;
+            std::vector<std::pair<UINT, UINT>> Slots(OutputSlots.begin() + Base, OutputSlots.end());
+
+            OutputSlots.resize(Base);
+            for (UINT Row = 0; Row < Type->Rows; Row++)
+            {
+                for (UINT Column = 0; Column < Type->Columns; Column++)
+                    OutputSlots.push_back(RowMajor ? Slots[Row * Length + Column] : Slots[Column * Length + Row]);
+            }
+        }
+
+        NextIndex = Semantic.Index + Vectors;
+        return TRUE;
+    }
+
+    MakeElement(Type, Semantic.Name, Semantic.Index, Storage, Output, Location, Values);
+    NextIndex = Semantic.Index + 1;
+    return TRUE;
+}
+
+BOOL
+HcLowerer::Run(
+    _In_ HC_FUNCTION* Entry)
+{
+    HC_FRAME Frame;
+    std::vector<std::pair<HC_VARIABLE*, UINT>> OutputParameters;
+    HC_VALUES Result;
+
+    Ir.Entry = Ir.NewBlock();
+    Block = Ir.Entry;
+    PushCse();
+
+    Keys.push_back(0);
+    Frame.Function = Entry;
+    Frame.ReturnedKey = &Keys.back();
+    Keys.push_back(0);
+    Frame.ValueKey = &Keys.back();
+    Frames.push_back(Frame);
+    CallStack.push_back(Entry);
+
+    /* Inputs */
+    for (HC_VARIABLE* Parameter : Entry->Parameters)
+    {
+        HC_VALUES Values;
+        UINT Index = Parameter->Semantic.Index;
+
+        if (Parameter->Type->Shape == HcShapeObject)
+            continue;
+
+        if ((Parameter->Storage & HC_STORE_IN) || !(Parameter->Storage & HC_STORE_OUT))
+        {
+            if (Parameter->Storage & HC_STORE_UNIFORM)
+            {
+                Diag.Error(&Parameter->Location, 4500, "uniform entry point parameters are not supported yet");
+                Failed = TRUE;
+                break;
+            }
+
+            if (!AddElements(Parameter->Type, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location, Values,
+                             Index, FALSE))
+            {
+                if (!Failed)
+                {
+                    Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics",
+                               Entry->Name.c_str(), Parameter->Name.c_str());
+                    Failed = TRUE;
+                }
+                break;
+            }
+            State.Env[Parameter] = Values;
+        }
+        else
+        {
+            State.Env[Parameter] = Zeroes(Parameter->Type);
+        }
+    }
+
+    State.Env[Frame.ReturnedKey] = HC_VALUES{ Ir.Constant(0) };
+    State.Env[Frame.ValueKey] = Zeroes(Entry->ReturnType);
+
+    if (!Failed)
+        Statement(Entry->Body);
+
+    if (Failed)
+        return FALSE;
+
+    State.Reachable = TRUE;
+    Result = State.Env[Frame.ValueKey];
+
+    /* Outputs: the return value first, then out parameters */
+    if (Entry->ReturnType->Shape != HcShapeVoid)
+    {
+        HC_VALUES Ignored;
+        UINT Index = Entry->Semantic.Index;
+        size_t First = OutputSlots.size();
+
+        if (!AddElements(Entry->ReturnType, Entry->Semantic, 0, TRUE, Entry->NameLocation, Ignored, Index, FALSE))
+        {
+            HC_LOCATION Where = Entry->NameLocation;
+
+            Diag.Error(&Where, 3503, "'%s': function return value missing semantics", Entry->Name.c_str());
+            return FALSE;
+        }
+
+        for (size_t Slot = First; Slot < OutputSlots.size() && Slot - First < Result.size(); Slot++)
+        {
+            HC_IR_OUTPUT Write;
+
+            Write.Element = OutputSlots[Slot].first;
+            Write.Component = OutputSlots[Slot].second;
+            Write.Value = Ir.Resolve(Result[Slot - First]);
+            Ir.Writes.push_back(Write);
+        }
+    }
+
+    for (HC_VARIABLE* Parameter : Entry->Parameters)
+    {
+        HC_VALUES Ignored;
+        HC_VALUES Values;
+        UINT Index = Parameter->Semantic.Index;
+        size_t First = OutputSlots.size();
+
+        if (!(Parameter->Storage & HC_STORE_OUT))
+            continue;
+
+        if (!AddElements(Parameter->Type, Parameter->Semantic, Parameter->Storage, TRUE, Parameter->Location, Ignored,
+                         Index, FALSE))
+        {
+            Diag.Error(&Parameter->Location, 3502, "'%s': output parameter '%s' missing semantics", Entry->Name.c_str(),
+                       Parameter->Name.c_str());
+            return FALSE;
+        }
+
+        Values = State.Env[Parameter];
+        for (size_t Slot = First; Slot < OutputSlots.size() && Slot - First < Values.size(); Slot++)
+        {
+            HC_IR_OUTPUT Write;
+
+            Write.Element = OutputSlots[Slot].first;
+            Write.Component = OutputSlots[Slot].second;
+            Write.Value = Ir.Resolve(Values[Slot - First]);
+            Ir.Writes.push_back(Write);
+        }
+    }
+
+    return !Failed;
+}
+
+BOOL
+HcLowerProgram(
+    _Inout_ HcProgram& Program,
+    _In_ HC_FUNCTION* Entry,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag,
+    _Out_ HcIr& Ir)
+{
+    HcLowerer Lowerer(Program, Target, Diag, Ir);
+
+    return Lowerer.Run(Entry);
+}

@@ -1,0 +1,358 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Scalar SSA intermediate form with structured control flow
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#pragma once
+
+#include "hlsl.hpp"
+
+#define HC_NONE 0xFFFFFFFFu
+
+/* Operations; lane ops work on each component independently */
+enum HC_IR_OP
+{
+    /* Float lane ops */
+    HcIrMov,
+    HcIrAdd,
+    HcIrMul,
+    HcIrMad,
+    HcIrDiv,
+    HcIrMin,
+    HcIrMax,
+    HcIrNeg,
+    HcIrAbs,
+    HcIrSat,
+    HcIrFrc,
+    HcIrRoundNi,
+    HcIrRoundPi,
+    HcIrRoundNe,
+    HcIrRoundZ,
+    HcIrSqrt,
+    HcIrRsq,
+    HcIrRcp,
+    HcIrExp,
+    HcIrLog,
+    HcIrSin,
+    HcIrCos,
+    HcIrDerivRtx,
+    HcIrDerivRty,
+    HcIrDerivRtxCoarse,
+    HcIrDerivRtyCoarse,
+    HcIrDerivRtxFine,
+    HcIrDerivRtyFine,
+    HcIrEq,
+    HcIrNe,
+    HcIrLt,
+    HcIrGe,
+    /* Integer lane ops */
+    HcIrIAdd,
+    HcIrIMul,
+    HcIrIMad,
+    HcIrINeg,
+    HcIrIMin,
+    HcIrIMax,
+    HcIrUMin,
+    HcIrUMax,
+    HcIrUDiv,
+    HcIrURem,
+    HcIrIShl,
+    HcIrIShr,
+    HcIrUShr,
+    HcIrAnd,
+    HcIrOr,
+    HcIrXor,
+    HcIrNot,
+    HcIrIEq,
+    HcIrINe,
+    HcIrILt,
+    HcIrIGe,
+    HcIrULt,
+    HcIrUGe,
+    HcIrFtoI,
+    HcIrFtoU,
+    HcIrItoF,
+    HcIrUtoF,
+    HcIrF32ToF16,
+    HcIrF16ToF32,
+    HcIrCountBits,
+    HcIrFirstBitHi,
+    HcIrFirstBitShi,
+    HcIrFirstBitLo,
+    HcIrBfRev,
+    HcIrMovc,
+    HcIrLaneOpLast = HcIrMovc,
+    /* Reductions: one result from vector operands */
+    HcIrDp2,
+    HcIrDp3,
+    HcIrDp4,
+    /* Resources */
+    HcIrSample,
+    HcIrSampleL,
+    HcIrSampleB,
+    HcIrSampleD,
+    HcIrSampleC,
+    HcIrSampleCLz,
+    HcIrLd,
+    HcIrLdMs,
+    HcIrLdUavTyped,
+    HcIrLdRaw,
+    HcIrLdStructured,
+    HcIrGather4,
+    HcIrGather4C,
+    HcIrLod,
+    HcIrResInfo,
+    HcIrBufInfo,
+    HcIrSampleInfo,
+    HcIrSamplePos,
+    HcIrLoadCb,
+    HcIrLoadIcb,
+    HcIrLoadIndexable,
+    /* Instructions with side effects */
+    HcIrStoreIndexable,
+    HcIrStoreUavTyped,
+    HcIrStoreRaw,
+    HcIrStoreStructured,
+    HcIrAtomic,
+    HcIrImmAtomic,
+    HcIrAllocCounter,
+    HcIrConsumeCounter,
+    HcIrSync,
+    HcIrDiscard,
+    HcIrEmit,
+    HcIrCut,
+};
+
+/* Flags on HC_IR_INST::Flags */
+#define HC_INST_SIDE_EFFECT 0x0001
+#define HC_INST_DISCARD_ZERO 0x0002
+#define HC_INST_PRECISE 0x0004
+
+enum HC_VALUE_KIND
+{
+    HcValueConst,
+    HcValueInst,
+    HcValueInput,
+    HcValueBuffer,
+    HcValuePhi,
+    HcValueUndef,
+    HcValueResource,
+    HcValueSampler,
+};
+
+struct HC_IR_VALUE
+{
+    HC_VALUE_KIND Kind = HcValueUndef;
+    /* Constants: the register bits; resources and samplers: the table index */
+    UINT Bits = 0;
+    UINT Inst = HC_NONE;
+    UINT Lane = 0;
+    /* Inputs: signature element and component; buffers: buffer index and byte offset */
+    UINT Element = 0;
+    UINT Offset = 0;
+    /* Phis: the node that owns the phi */
+    UINT Node = HC_NONE;
+    /* Inputs that are a system value generated per invocation, like SV_PrimitiveID */
+    BOOL Float = TRUE;
+};
+
+struct HC_IR_INST
+{
+    HC_IR_OP Op = HcIrMov;
+    UINT Width = 1;
+    UINT Result[4] = { HC_NONE, HC_NONE, HC_NONE, HC_NONE };
+    /* Operand lanes, one operand after the other */
+    std::vector<UINT> Args;
+    UCHAR ArgWidth[8] = {};
+    UCHAR ArgCount = 0;
+    UINT Resource = HC_NONE;
+    UINT Sampler = HC_NONE;
+    INT Offsets[3] = {};
+    UINT Flags = 0;
+    /* Op specific: atomic op, buffer slot, gather channel, resinfo kind */
+    UINT Aux = 0;
+    UINT Aux2 = 0;
+    /* Swizzle of the result lanes for loads that read whole registers */
+    UCHAR Swizzle[4] = { 0, 1, 2, 3 };
+    /* Source modifiers per argument lane, filled by code generation */
+    std::vector<UCHAR> Mods;
+    BOOL Saturate = FALSE;
+    BOOL Dead = FALSE;
+};
+
+/* Source modifier bits on HC_IR_INST::Mods */
+#define HC_MOD_NEG 0x01
+#define HC_MOD_ABS 0x02
+
+enum HC_NODE_KIND
+{
+    HcNodeInst,
+    HcNodeIf,
+    HcNodeLoop,
+    HcNodeBreak,
+    HcNodeContinue,
+    HcNodeBreakIf,
+    HcNodeContinueIf,
+    HcNodeReturn,
+};
+
+struct HC_IR_PHI
+{
+    UINT Result = HC_NONE;
+    std::vector<UINT> Inputs;
+};
+
+struct HC_IR_NODE
+{
+    HC_NODE_KIND Kind = HcNodeInst;
+    UINT Inst = HC_NONE;
+    UINT Condition = HC_NONE;
+    /* Branch or break when the condition is zero instead of nonzero */
+    BOOL OnZero = FALSE;
+    UINT Then = HC_NONE;
+    UINT Else = HC_NONE;
+    UINT Body = HC_NONE;
+    /* If: merge phis with inputs (then, else). Loop: header phis with inputs (entry, back edges...) */
+    std::vector<HC_IR_PHI> Phis;
+    /* Loop exit phis, one input per break in order */
+    std::vector<HC_IR_PHI> ExitPhis;
+    /* Break and continue: the loop and which edge they are */
+    UINT Loop = HC_NONE;
+    UINT Edge = 0;
+    /* Loops: number of back edges and exits */
+    UINT BackEdges = 0;
+    UINT Exits = 0;
+};
+
+struct HC_IR_BLOCK
+{
+    std::vector<UINT> Nodes;
+};
+
+/* A signature element before registers are packed */
+struct HC_IR_ELEMENT
+{
+    std::string Name;
+    UINT Index = 0;
+    D3D_NAME SystemValue = D3D_NAME_UNDEFINED;
+    D3D_REGISTER_COMPONENT_TYPE ComponentType = D3D_REGISTER_COMPONENT_FLOAT32;
+    D3D_MIN_PRECISION MinPrecision = D3D_MIN_PRECISION_DEFAULT;
+    UINT Components = 4;
+    UINT Interpolation = 0;
+    BOOL Output = FALSE;
+    /* Filled by packing */
+    UINT Register = 0;
+    UINT FirstComponent = 0;
+    /* Components the shader reads (inputs) or writes (outputs) */
+    UINT UsedMask = 0;
+    /* Special registers such as oDepth or vCoverage have no signature register */
+    BOOL Special = FALSE;
+    HC_LOCATION Location;
+};
+
+/* A texture, buffer, sampler or UAV binding */
+struct HC_IR_RESOURCE
+{
+    HC_VARIABLE* Variable = nullptr;
+    std::string Name;
+    D3D_SHADER_INPUT_TYPE Type = D3D_SIT_TEXTURE;
+    D3D_SRV_DIMENSION Dimension = D3D_SRV_DIMENSION_UNKNOWN;
+    D3D_RESOURCE_RETURN_TYPE ReturnType = D3D_RETURN_TYPE_FLOAT;
+    UINT Components = 4;
+    UINT Samples = 0;
+    UINT Stride = 0;
+    UINT Slot = 0;
+    UINT Count = 1;
+    UINT Space = 0;
+    BOOL Used = FALSE;
+    BOOL Comparison = FALSE;
+    BOOL Counter = FALSE;
+    BOOL GloballyCoherent = FALSE;
+    HC_OBJECT Object = HcObjectNone;
+    const HC_TYPE* Inner = nullptr;
+};
+
+/* A value written to an output component when the shader returns */
+struct HC_IR_OUTPUT
+{
+    UINT Element = 0;
+    UINT Component = 0;
+    UINT Value = HC_NONE;
+};
+
+class HcIr
+{
+public:
+    UINT Constant(_In_ UINT Bits);
+    UINT Float(_In_ float Value);
+    UINT NewValue(_In_ HC_VALUE_KIND Kind);
+    UINT NewInst(_In_ HC_IR_OP Op, _In_ UINT Width);
+    UINT NewBlock(VOID);
+    UINT NewNode(_In_ HC_NODE_KIND Kind);
+    VOID Append(_In_ UINT Block, _In_ UINT Node) { Blocks[Block].Nodes.push_back(Node); }
+
+    /* Follows replacements made by phi simplification */
+    UINT Resolve(_In_ UINT Value) const;
+    BOOL IsConst(_In_ UINT Value) const { return Values[Resolve(Value)].Kind == HcValueConst; }
+    UINT ConstBits(_In_ UINT Value) const { return Values[Resolve(Value)].Bits; }
+
+    UINT ArgStart(_In_ const HC_IR_INST& Inst, _In_ UINT Operand) const;
+
+    std::vector<HC_IR_VALUE> Values;
+    std::vector<UINT> Replaced;
+    std::vector<HC_IR_INST> Insts;
+    std::vector<HC_IR_NODE> Nodes;
+    std::vector<HC_IR_BLOCK> Blocks;
+    UINT Entry = HC_NONE;
+
+    std::vector<HC_IR_ELEMENT> Inputs;
+    std::vector<HC_IR_ELEMENT> Outputs;
+    std::vector<HC_IR_OUTPUT> Writes;
+    std::vector<HC_IR_RESOURCE> Resources;
+    /* Immediate constant buffer contents */
+    std::vector<UINT> ImmediateConstants;
+    /* Indexable temps: component count and register count per array */
+    std::vector<std::pair<UINT, UINT>> Indexables;
+
+    std::unordered_map<UINT, UINT> ConstantMap;
+};
+
+/* Stage and model being compiled */
+struct HC_TARGET
+{
+    CHAR Stage = 'p';
+    UINT Major = 4;
+    UINT Minor = 0;
+    BOOL Level9 = FALSE;
+    UINT Flags1 = 0;
+    UINT Flags2 = 0;
+};
+
+/* Lowers the entry point to IR; FALSE with errors in Diag on failure */
+BOOL
+HcLowerProgram(
+    _Inout_ HcProgram& Program,
+    _In_ HC_FUNCTION* Entry,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag,
+    _Out_ HcIr& Ir);
+
+/* Removes unused values and simplifies the IR in place */
+VOID
+HcOptimize(
+    _Inout_ HcIr& Ir,
+    _In_ const HC_TARGET& Target);
+
+BOOL
+HcIsLaneOp(
+    _In_ HC_IR_OP Op);
+
+/* Folds a lane op whose operands are all constants */
+BOOL
+HcFoldLane(
+    _In_ HC_IR_OP Op,
+    _In_reads_(Count) const UINT* Args,
+    _In_ UINT Count,
+    _Out_ UINT* Result);
