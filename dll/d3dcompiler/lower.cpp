@@ -7010,6 +7010,20 @@ HcLowerer::IcbRead(
     UINT Row;
     auto Found = IcbRows.find(Root);
 
+    /* Shader models 1 to 3 have no immediate constant buffer: pick the element with selects */
+    if (Model.LegacyMajor != 0)
+    {
+        for (UINT Lane = 0; Lane < Count; Lane++)
+        {
+            UINT Picked = Whole[Lane];
+
+            for (UINT Element = 1; Element < Limit; Element++)
+                Picked = Op3(HcIrMovc, Op2(HcIrIEq, Index, Ir.Constant(Element)), Whole[Element * Count + Lane], Picked);
+            Values.push_back(Picked);
+        }
+        return Values;
+    }
+
     if (Found == IcbRows.end())
     {
         Row = (UINT)Ir.ImmediateConstants.size() / 4;

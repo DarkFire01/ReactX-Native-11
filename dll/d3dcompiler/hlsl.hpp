@@ -425,6 +425,8 @@ struct HC_FRONT_OPTIONS
     /* 'v', 'p', 'g', 'h', 'd', 'c' */
     CHAR Stage = 'p';
     BOOL Level9 = FALSE;
+    /* Shader model 1 to 3 targets */
+    UINT LegacyMajor = 0;
 };
 
 /* Everything the parser collected, owning all nodes */

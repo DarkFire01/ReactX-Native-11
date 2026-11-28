@@ -500,7 +500,8 @@ HcParser::MakeBinary(
         return MakeError(Location);
     }
 
-    if ((Op == HcOpDiv || Op == HcOpMod) && HcIsSignedBase(Common->Base))
+    /* Shader models 1 to 3 divide integers as floats and say nothing */
+    if ((Op == HcOpDiv || Op == HcOpMod) && HcIsSignedBase(Common->Base) && Program.Options.LegacyMajor == 0)
     {
         Diag.Warning(&Location, 3556, Op == HcOpDiv ? "integer divides may be much slower, try using uints if possible."
                                                     : "integer modulus may be much slower, try using uints if possible.");

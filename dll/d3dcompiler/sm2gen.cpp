@@ -3868,6 +3868,7 @@ HcFloatOpOf(
         { HcIrINe, HcIrNe, FALSE },   { HcIrILt, HcIrLt, FALSE },   { HcIrIGe, HcIrGe, FALSE },
         { HcIrULt, HcIrLt, TRUE },    { HcIrUGe, HcIrGe, TRUE },    { HcIrItoF, HcIrMov, FALSE },
         { HcIrUtoF, HcIrMov, TRUE },  { HcIrFtoI, HcIrRoundZ, FALSE }, { HcIrFtoU, HcIrRoundNi, FALSE },
+        { HcIrUDiv, HcIrUDiv, TRUE },  { HcIrURem, HcIrURem, TRUE },
     };
 
     for (const auto& Entry : Ops)
@@ -3882,6 +3883,92 @@ HcFloatOpOf(
     *Float = Op;
     *Unsigned = FALSE;
     return FALSE;
+}
+
+/* Unsigned division and remainder of integers held as floats; half a step keeps frc off the integer edges:
+   a % b = round(frc((a + 0.5) / b) * b - 0.5) and a / b = round((a - a % b) / b) */
+static VOID
+HcFloatDivisions(
+    _Inout_ HcIr& Ir)
+{
+    for (UINT Block = 0; Block < Ir.Blocks.size(); Block++)
+    {
+        for (size_t Position = 0; Position < Ir.Blocks[Block].Nodes.size(); Position++)
+        {
+            UINT Node = Ir.Blocks[Block].Nodes[Position];
+            std::vector<UINT> Made;
+            UINT Id;
+
+            if (Ir.Nodes[Node].Kind != HcNodeInst)
+                continue;
+            Id = Ir.Nodes[Node].Inst;
+            if (Ir.Insts[Id].Dead || (Ir.Insts[Id].Op != HcIrUDiv && Ir.Insts[Id].Op != HcIrURem))
+                continue;
+
+            auto Op = [&](HC_IR_OP Kind, UINT Left, UINT Right) -> UINT {
+                UINT Inst = Ir.NewInst(Kind, 1);
+                UINT Value = Ir.NewValue(HcValueInst);
+                UINT Step = Ir.NewNode(HcNodeInst);
+
+                Ir.Insts[Inst].Args = { Left };
+                Ir.Insts[Inst].ArgWidth[0] = 1;
+                Ir.Insts[Inst].ArgCount = 1;
+                if (Right != HC_NONE)
+                {
+                    Ir.Insts[Inst].Args.push_back(Right);
+                    Ir.Insts[Inst].ArgWidth[1] = 1;
+                    Ir.Insts[Inst].ArgCount = 2;
+                }
+                Ir.Insts[Inst].Result[0] = Value;
+                Ir.Insts[Inst].Site = Ir.Insts[Id].Site;
+                Ir.Values[Value].Inst = Inst;
+                Ir.Nodes[Step].Inst = Inst;
+                Made.push_back(Step);
+                return Value;
+            };
+
+            for (UINT Lane = 0; Lane < Ir.Insts[Id].Width; Lane++)
+            {
+                const HC_IR_INST Inst = Ir.Insts[Id];
+                UINT Left = Inst.Args[Ir.ArgStart(Inst, 0) + (Inst.ArgWidth[0] == 1 ? 0 : Lane)];
+                UINT Right = Inst.Args[Ir.ArgStart(Inst, 1) + (Inst.ArgWidth[1] == 1 ? 0 : Lane)];
+                UINT Half = Op(HcIrAdd, Left, Ir.Float(0.5f));
+                UINT Part = Op(HcIrMul, Op(HcIrFrc, Op(HcIrDiv, Half, Right), HC_NONE), Right);
+                UINT Rest = Op(HcIrRoundNe, Op(HcIrAdd, Part, Ir.Float(-0.5f)), HC_NONE);
+                UINT Result = Rest;
+
+                if (Inst.Op == HcIrUDiv)
+                    Result = Op(HcIrRoundNe, Op(HcIrDiv, Op(HcIrAdd, Left, Op(HcIrNeg, Rest, HC_NONE)), Right), HC_NONE);
+                if (Inst.Result[Lane] != HC_NONE)
+                    Ir.Replaced[Inst.Result[Lane]] = Result;
+            }
+            Ir.Insts[Id].Dead = TRUE;
+            Ir.Blocks[Block].Nodes.insert(Ir.Blocks[Block].Nodes.begin() + Position, Made.begin(), Made.end());
+            Position += Made.size();
+        }
+    }
+
+    /* Readers take the new values directly */
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        for (UINT& Arg : Inst.Args)
+            Arg = Ir.Resolve(Arg);
+    }
+    for (HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            Node.Condition = Ir.Resolve(Node.Condition);
+        for (auto* List : { &Node.Phis, &Node.ExitPhis })
+        {
+            for (HC_IR_PHI& Phi : *List)
+            {
+                for (UINT& Input : Phi.Inputs)
+                    Input = Ir.Resolve(Input);
+            }
+        }
+    }
+    for (HC_IR_OUTPUT& Write : Ir.Writes)
+        Write.Value = Ir.Resolve(Write.Value);
 }
 
 /* Shader models 1 to 3 have no integers: integer ops become float ops and the constants they read float values */
@@ -4018,6 +4105,8 @@ HcFloatIntegers(
             }
         }
     }
+
+    HcFloatDivisions(Ir);
 }
 
 /* Vertex shaders add the runtime half pixel offset scaled by w to the position */

@@ -276,6 +276,7 @@ HcCompileShader(
     Program.Options.Major = Target.Major;
     Program.Options.Minor = Target.Minor;
     Program.Options.Stage = Target.Stage;
+    Program.Options.LegacyMajor = Target.LegacyMajor;
 
     hr = Pp.Initialize(Input);
     if (SUCCEEDED(hr))
