@@ -20,6 +20,9 @@
 
 #define HC_FX9_NO_INDEX 0xFFFFFFFFu
 
+/* D3DERR_INVALIDCALL, what the reference returns for a shader model 4 profile */
+#define HC_FX9_E_INVALIDCALL ((HRESULT)0x8876086CL)
+
 /* What the second step compiles for a record */
 enum HC_FX9_JOB
 {
@@ -29,6 +32,8 @@ enum HC_FX9_JOB
     HcFx9JobName,
     HcFx9JobIndexed,
     HcFx9JobExpression,
+    /* A shader array index past its end, reported when the records compile */
+    HcFx9JobBounds,
 };
 
 struct HC_FX9_RECORD
@@ -45,6 +50,9 @@ struct HC_FX9_RECORD
     /* Stage a shader variable wants, 0 for any */
     CHAR Stage = 0;
     HC_LOCATION Location;
+    /* Shader array index past the end and the last valid one */
+    UINT Index = 0;
+    UINT Last = 0;
     std::vector<BYTE> Data;
 };
 
@@ -82,6 +90,19 @@ struct HC_FX9_RHS
     UINT Kind = HC_FX9_RECORD_CODE;
     std::string Text;
     CHAR Stage = 0;
+    UINT Index = 0;
+    UINT Last = 0;
+    /* The reference silently leaves out a number given to a sampler state */
+    BOOL Dropped = FALSE;
+};
+
+/* What the type check sees of a right hand side */
+struct HC_FX9_SHAPE
+{
+    UINT Type = HC_FX9_TYPE_INT;
+    UINT DimA = 1;
+    UINT DimB = 1;
+    UINT Elements = 0;
 };
 
 /* A parameter, from an HLSL global or an effect shader declaration */
@@ -108,7 +129,7 @@ public:
     }
 
     BOOL Initialize(VOID);
-    BOOL Compile(VOID);
+    HRESULT Compile(VOID);
     HRESULT Write(_Outptr_ ID3DBlob** Blob);
 
     UINT Techniques = 0;
@@ -129,13 +150,14 @@ private:
                   _In_ UINT Where2, _Inout_ std::vector<UINT>& States, _Out_ UINT* Count);
     BOOL EvaluateRhs(_In_ const HC_FX9_STATE* State, _In_ UINT Number, _In_ const HC_FX_ASSIGN& Assign,
                      _Out_ HC_FX9_RHS& Rhs);
+    BOOL Shape(_In_ const HC_FX9_STATE* State, _In_ const HC_FX_ASSIGN& Assign, _Out_ HC_FX9_SHAPE* Out);
+    BOOL TypeCheck(_In_ const HC_FX9_STATE* State, _In_ const HC_FX9_SHAPE& Rhs, _In_ const HC_FX_ASSIGN& Assign);
     BOOL Constant(_In_ const HC_FX9_STATE* State, _In_ const HC_FX_VALUE* Value, _Inout_ std::vector<HC_SCALAR>& Out,
                   _Inout_ std::vector<HC_BASE>& Bases);
     const HC_FX9_SOURCE_PARAM* FindParameter(_In_ const std::string& Name) const;
     BOOL UsesParameter(_In_ const HC_FX_VALUE* Value) const;
-    BOOL CompileRecord(_Inout_ HC_FX9_RECORD& Record);
-    BOOL CompileShader(_In_ const HC_FX_VALUE* Value, _In_ UINT TableFlags, _In_ CHAR Stage,
-                       _Out_ std::vector<BYTE>& Code);
+    HRESULT CompileRecord(_Inout_ HC_FX9_RECORD& Record);
+    HRESULT CompileShader(_In_ const HC_FX_VALUE* Value, _In_ UINT TableFlags, _Out_ std::vector<BYTE>& Code);
     BOOL CompileExpression(_In_ const HC_FX_VALUE* Value, _In_ UINT TableFlags, _Out_ std::vector<BYTE>& Code);
 
     HcDiagnostics& Diag;
@@ -361,7 +383,7 @@ HcFx9Builder::PutType(
         for (const HC_FIELD& Field : Leaf->Struct->Fields)
         {
             if (!PutType(Field.Type, &Field.Name, Field.Semantic.Text.empty() ? nullptr : &Field.Semantic.Text, TRUE,
-                         Location, Names))
+                         Field.Location, Names))
                 return FALSE;
         }
         return TRUE;
@@ -831,7 +853,7 @@ HcFx9Builder::Constant(
         case HcFxValueList:
             for (const HC_FX_VALUE* Item : Value->Args)
             {
-                if (Item->Kind == HcFxValueList || !Constant(State, Item, Out, Bases))
+                if (!Constant(State, Item, Out, Bases))
                     return FALSE;
             }
             return TRUE;
@@ -880,6 +902,169 @@ HcFx9Convert(
     else
         Out.Int = Float ? (INT)Value.Float : From == HcBaseBool ? (Value.Uint != 0) : Value.Int;
     return Out.Uint;
+}
+
+/* Type and dimensions of a right hand side before it is evaluated */
+BOOL
+HcFx9Builder::Shape(
+    _In_ const HC_FX9_STATE* State,
+    _In_ const HC_FX_ASSIGN& Assign,
+    _Out_ HC_FX9_SHAPE* Out)
+{
+    const HC_FX_VALUE* Value = Assign.Value;
+
+    *Out = HC_FX9_SHAPE();
+    switch (Value->Kind)
+    {
+        case HcFxValueCompile:
+            Out->Type = !Value->Name.empty() && Value->Name[0] == 'v' ? HC_FX9_TYPE_VERTEXSHADER : HC_FX9_TYPE_PIXELSHADER;
+            return TRUE;
+
+        case HcFxValueNumber:
+            Out->Type = HcIsFloatBase(Value->Base) ? HC_FX9_TYPE_FLOAT : HC_FX9_TYPE_INT;
+            return TRUE;
+
+        /* Nested lists flatten like HLSL initializers */
+        case HcFxValueList:
+        {
+            std::vector<const HC_FX_VALUE*> Pending(Value->Args.rbegin(), Value->Args.rend());
+
+            Out->DimA = 0;
+            while (!Pending.empty())
+            {
+                const HC_FX_VALUE* Item = Pending.back();
+
+                Pending.pop_back();
+                if (Item->Kind == HcFxValueList)
+                {
+                    Pending.insert(Pending.end(), Item->Args.rbegin(), Item->Args.rend());
+                    continue;
+                }
+                if (Item->Kind != HcFxValueNumber && Item->Kind != HcFxValueName && Item->Kind != HcFxValueUnary)
+                {
+                    Diag.Error(&Assign.Location, 0, "ID3DXEffectCompiler: Initializers must be numeric scalars");
+                    return FALSE;
+                }
+                Out->DimA++;
+            }
+            Out->Type = State->Type == HcFx9StateFloat || State->Type == HcFx9StateDword ? HC_FX9_TYPE_FLOAT
+                                                                                           : HC_FX9_TYPE_INT;
+            return TRUE;
+        }
+
+        case HcFxValueName:
+        case HcFxValueIndex:
+        {
+            const HC_FX9_SOURCE_PARAM* Param = FindParameter(Value->Name);
+            UINT Class;
+
+            if (Param == nullptr || Param->Kind == MAXUINT || !Value->Swizzle.empty())
+                break;
+            Out->Type = Param->Kind;
+            if (Param->Kind == HC_FX9_TYPE_VOID)
+            {
+                Diag.Error(&Assign.Location, 0, "ID3DXEffectCompiler: Assignment cannot be a structure");
+                return FALSE;
+            }
+            if (Param->Leaf != nullptr && Param->Kind <= HC_FX9_TYPE_FLOAT)
+                HcFx9Dimensions(Param->Leaf, &Class, &Out->DimA, &Out->DimB);
+            Out->Elements = Value->Kind == HcFxValueIndex ? 0 : Param->Elements;
+            return TRUE;
+        }
+
+        default:
+            break;
+    }
+
+    /* Enum names, NULL and expressions are numbers */
+    Out->Type = HC_FX9_TYPE_INT;
+    if (UsesParameter(Value) && State->Type == HcFx9StateFloat)
+        Out->Type = HC_FX9_TYPE_FLOAT;
+    return TRUE;
+}
+
+/* Objects must go to a state of their own kind, numbers to the other states */
+BOOL
+HcFx9Builder::TypeCheck(
+    _In_ const HC_FX9_STATE* State,
+    _In_ const HC_FX9_SHAPE& Rhs,
+    _In_ const HC_FX_ASSIGN& Assign)
+{
+    PCSTR Message = nullptr;
+    BOOL Single = Rhs.DimA == 1 && Rhs.DimB == 1;
+    BOOL Numeric = Rhs.Type >= HC_FX9_TYPE_BOOL && Rhs.Type <= HC_FX9_TYPE_FLOAT;
+    UINT Call = HC_FX9_CODE_CLASS(State->Code);
+
+    switch (State->Type)
+    {
+        case HcFx9StateTexture:
+        case HcFx9StateSampler:
+        case HcFx9StatePixelShader:
+        case HcFx9StateVertexShader:
+        {
+            BOOL Kind;
+
+            if (Rhs.Elements != 0)
+            {
+                Message = "ID3DXEffectCompiler: State '%s' cannot be assigned an array or structure";
+                break;
+            }
+            if (State->Type == HcFx9StateTexture)
+            {
+                Kind = HcFx9IsTexture(Rhs.Type);
+                Message = "ID3DXEffectCompiler: State '%s' was not assigned a texture type";
+            }
+            else if (State->Type == HcFx9StateSampler)
+            {
+                Kind = HcFx9IsSampler(Rhs.Type);
+                Message = "ID3DXEffectCompiler: State '%s' was not assigned a sampler type";
+            }
+            else
+            {
+                Kind = Rhs.Type == (State->Type == HcFx9StatePixelShader ? HC_FX9_TYPE_PIXELSHADER : HC_FX9_TYPE_VERTEXSHADER);
+                Message = "ID3DXEffectCompiler: State '%s' was assigned an incompatible type";
+            }
+            if (Single && (Kind || Rhs.Type == HC_FX9_TYPE_INT))
+                Message = nullptr;
+            break;
+        }
+
+        case HcFx9StateDword:
+            if (Rhs.DimB != 1 || (Rhs.Type == HC_FX9_TYPE_FLOAT ? Rhs.DimA != 1 && Rhs.DimA != 4
+                                                                  : Rhs.Type > HC_FX9_TYPE_INT || Rhs.DimA != 1))
+                Message = "ID3DXEffectCompiler: State '%s' must be assigned a numeric scalar or a 4-float vector";
+            break;
+
+        case HcFx9StateFloat:
+            if (Call != HC_FX9_CALL_VERTEX_CONSTANT && Call != HC_FX9_CALL_PIXEL_CONSTANT && State->Rows == 1)
+            {
+                if (State->Columns == 1 && (!Single || Rhs.Elements != 0))
+                {
+                    Message = "ID3DXEffectCompiler: State '%s' must be assigned a scalar";
+                    break;
+                }
+                if ((State->Columns == 3 || State->Columns == 4) &&
+                    !(Rhs.DimB == 1 && (Rhs.DimA == 3 || Rhs.DimA == 4) && Rhs.Elements == 0) &&
+                    !(Rhs.Type == HC_FX9_TYPE_INT && Single))
+                {
+                    Message = "ID3DXEffectCompiler: State '%s' must be assigned a 3-vector or a 4-vector or a uint scalar";
+                    break;
+                }
+            }
+            if (!Numeric)
+                Message = "ID3DXEffectCompiler: State '%s' must be assigned a numeric value";
+            break;
+
+        default:
+            if (!Numeric)
+                Message = "ID3DXEffectCompiler: State '%s' must be assigned a numeric value";
+            break;
+    }
+
+    if (Message == nullptr)
+        return TRUE;
+    Diag.Error(&Assign.Location, 0, Message, State->Name);
+    return FALSE;
 }
 
 BOOL
@@ -936,15 +1121,14 @@ HcFx9Builder::EvaluateRhs(
                     {
                         UINT At = HcIsFloatBase(Index->Base) ? (UINT)(INT)(Index->Number.Float + 0.00001f) : Index->Number.Uint;
 
-                        if (At >= (Elements != 0 ? Elements : 1))
-                        {
-                            Diag.Error(&Assign.Location, 0,
-                                       "ID3DXEffectCompiler::CompileEffect: Shader arrays index %d out of bounds [0, %d]", At,
-                                       (Elements != 0 ? Elements : 1) - 1);
-                            return FALSE;
-                        }
                         Rhs.Job = HcFx9JobName;
                         Rhs.Text = HcFormat("%s[%u]", Param->Name.c_str(), At);
+                        if (At >= (Elements != 0 ? Elements : 1))
+                        {
+                            Rhs.Job = HcFx9JobBounds;
+                            Rhs.Index = At;
+                            Rhs.Last = (Elements != 0 ? Elements : 1) - 1;
+                        }
                     }
                     else
                     {
@@ -959,13 +1143,13 @@ HcFx9Builder::EvaluateRhs(
                     Rhs.Text = Param->Name;
                     Rhs.Elements = 0;
                 }
-                if (Rhs.Job == HcFx9JobName)
+                if (Rhs.Job == HcFx9JobName || Rhs.Job == HcFx9JobBounds)
                     Rhs.Kind = HC_FX9_RECORD_NAME;
                 return TRUE;
             }
 
             /* Numeric parameters are read through an expression */
-            Rhs.Type = Kind == HC_FX9_TYPE_VOID ? HC_FX9_TYPE_FLOAT : Kind;
+            Rhs.Type = Kind;
             HcFx9Dimensions(Leaf, &Rhs.Class, &Rhs.DimA, &Rhs.DimB);
             Rhs.Class = Columns ? HC_FX9_CLASS_MATRIX_COLUMNS : HC_FX9_CLASS_MATRIX_ROWS;
             Rhs.Elements = Value->Kind == HcFxValueIndex ? 0 : Elements;
@@ -997,7 +1181,14 @@ HcFx9Builder::EvaluateRhs(
 
         if (ObjectState)
         {
-            if (Scalars.size() != 1 || Scalars[0].Uint != 0)
+            BOOL Null = Value->Kind == HcFxValueName && _stricmp(Value->Name.c_str(), "NULL") == 0;
+
+            if (!Null && State->Type == HcFx9StateSampler)
+            {
+                Rhs.Dropped = TRUE;
+                return TRUE;
+            }
+            if (!Null)
             {
                 Diag.Error(&Assign.Location, 0, "ID3DXEffectCompiler: Error in type checking");
                 return FALSE;
@@ -1010,22 +1201,6 @@ HcFx9Builder::EvaluateRhs(
             To = HC_FX9_TYPE_BOOL;
         else
             To = HC_FX9_TYPE_INT;
-
-        if (Scalars.size() > 1)
-        {
-            if (State->Type == HcFx9StateDword && (!State->Color || Scalars.size() != 4))
-            {
-                Diag.Error(&Assign.Location, 0,
-                           "ID3DXEffectCompiler: State '%s' must be assigned a numeric scalar or a 4-float vector",
-                           State->Name);
-                return FALSE;
-            }
-            if (State->Type == HcFx9StateFloat && State->Rows * State->Columns == 1)
-            {
-                Diag.Error(&Assign.Location, 0, "ID3DXEffectCompiler: State '%s' must be assigned a scalar", State->Name);
-                return FALSE;
-            }
-        }
 
         Rhs.Type = To;
         Rhs.DimA = (UINT)Scalars.size();
@@ -1118,8 +1293,25 @@ HcFx9Builder::PutBlock(
                 Ok = FALSE;
                 continue;
             }
+            if (Index < 16 && _stricmp(Entry.State->Name, "DMAPOFFSET") == 0)
+            {
+                Diag.Error(&Where, 0,
+                           "ID3DXEffectCompiler: DMAPOFFSET sampler state can only be used with D3DDMAPSAMPLER (i.e. sampler index 256)");
+                Ok = FALSE;
+                continue;
+            }
         }
         Entry.Index = Index;
+
+        {
+            HC_FX9_SHAPE Rhs;
+
+            if (!Shape(Entry.State, Assign, &Rhs) || !TypeCheck(Entry.State, Rhs, Assign))
+            {
+                Ok = FALSE;
+                continue;
+            }
+        }
 
         /* FILTER sets the three filters, MIPLODBIAS is MIPMAPLODBIAS */
         if (_stricmp(Entry.State->Name, "FILTER") == 0)
@@ -1164,6 +1356,8 @@ HcFx9Builder::PutBlock(
             Ok = FALSE;
             continue;
         }
+        if (Rhs.Dropped)
+            continue;
 
         ValueAt = Offset();
         if (Rhs.Constant)
@@ -1192,6 +1386,8 @@ HcFx9Builder::PutBlock(
             Record.Value = Entry.Assign->Value;
             Record.Text = Rhs.Text;
             Record.Stage = Rhs.Stage;
+            Record.Index = Rhs.Index;
+            Record.Last = Rhs.Last;
             Record.Inline = TRUE;
             Record.Location = Entry.Assign->Location;
             PassRecords->push_back(Record);
@@ -1308,11 +1504,10 @@ HcFx9Builder::Initialize(VOID)
 }
 
 /* Finds the entry point and compiles it for the profile a compile value names */
-BOOL
+HRESULT
 HcFx9Builder::CompileShader(
     _In_ const HC_FX_VALUE* Value,
     _In_ UINT TableFlags,
-    _In_ CHAR Stage,
     _Out_ std::vector<BYTE>& Code)
 {
     HC_TARGET Target;
@@ -1322,15 +1517,28 @@ HcFx9Builder::CompileShader(
     size_t Arg = 0;
     HRESULT hr;
 
-    UNREFERENCED_PARAMETER(Stage);
     Code.clear();
-    if (Value->Kind != HcFxValueCompile)
-        return FALSE;
+    if (Value->Kind != HcFxValueCompile || !HcParseShaderTarget(Value->Name.c_str(), &Target))
+        return E_FAIL;
 
-    if (!HcParseShaderTarget(Value->Name.c_str(), &Target) || Target.LegacyMajor == 0)
+    if (Target.LegacyMajor == 0)
     {
-        Diag.Error(&Value->Location, 3041, "unsupported compiler target '%s'", Value->Name.c_str());
-        return FALSE;
+        Diag.Error(nullptr, 3506, "Only 3_x and earlier targets are supported on this compiler.");
+        return HC_FX9_E_INVALIDCALL;
+    }
+
+    /* ps_1_x only compiles as ps_2_0, and only when asked to */
+    if (Target.LegacyMajor == 1 && Target.Stage == 'p')
+    {
+        if (!(Flags1 & D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY))
+        {
+            Diag.Error(nullptr, 3539, "ps_1_x is no longer supported; use /Gec in fxc to automatically upgrade to ps_2_0");
+            Diag.Error(nullptr, 3539, "Alternately, fxc's /LD option allows use of the old compiler DLL\n");
+            return E_NOTIMPL;
+        }
+        Diag.Warning(nullptr, 3561, "ps_1_x is no longer supported; using ps_2_0");
+        Target.LegacyMajor = 2;
+        Target.Upgraded = TRUE;
     }
 
     for (HC_FUNCTION* Function : Program.Functions)
@@ -1351,7 +1559,7 @@ HcFx9Builder::CompileShader(
     {
         Diag.Error(&Value->Location, 3013, "'%s': no matching %u parameter function", Value->Entry.c_str(),
                    (UINT)Value->CallArgs.size());
-        return FALSE;
+        return E_FAIL;
     }
 
     for (const HC_VARIABLE* Parameter : Entry->Parameters)
@@ -1364,7 +1572,7 @@ HcFx9Builder::CompileShader(
         if (!Value->ArgConstant[Arg])
         {
             Diag.Error(&Value->CallArgs[Arg]->Location, 3011, "value cannot be used as a uniform input");
-            return FALSE;
+            return E_FAIL;
         }
         for (UINT Index = 0; Index < Count; Index++)
         {
@@ -1392,11 +1600,11 @@ HcFx9Builder::CompileShader(
     Target.LegacyTableFlags = TableFlags;
     hr = HcBuildShader(Pp, Program, Entry, Target, Diag, &Blob);
     if (FAILED(hr))
-        return FALSE;
+        return hr;
 
     Code.assign((const BYTE*)Blob->GetBufferPointer(), (const BYTE*)Blob->GetBufferPointer() + Blob->GetBufferSize());
     Blob->Release();
-    return TRUE;
+    return S_OK;
 }
 
 BOOL
@@ -1423,44 +1631,42 @@ HcFx9Builder::CompileExpression(
     return HcFx9CompileExpression(Value, Inputs, TableFlags, Diag, Code, &Components);
 }
 
-BOOL
+HRESULT
 HcFx9Builder::CompileRecord(
     _Inout_ HC_FX9_RECORD& Record)
 {
+    static const CHAR Expression[] = "ID3DXEffectCompiler::CompileEffect: There was an error compiling expression";
+    HRESULT hr;
+
     switch (Record.Job)
     {
         case HcFx9JobString:
-            Record.Data.assign(Record.Text.begin(), Record.Text.end());
-            Record.Data.push_back(0);
-            return TRUE;
-
         case HcFx9JobName:
             Record.Data.assign(Record.Text.begin(), Record.Text.end());
             Record.Data.push_back(0);
-            return TRUE;
+            return S_OK;
 
         case HcFx9JobShader:
             if (Record.Value->Kind == HcFxValueName && (Record.Value->Name == "NULL" || Record.Value->Name == "null"))
-                return TRUE;
+                return S_OK;
             if (Record.Value->Kind == HcFxValueNumber && Record.Value->Number.Uint == 0)
-                return TRUE;
-            if (!CompileShader(Record.Value, Record.Inline ? Flags1 | HC_FX9_INLINE_TABLE_FLAG : Flags1, Record.Stage,
-                               Record.Data))
+                return S_OK;
+            hr = CompileShader(Record.Value, Record.Inline ? Flags1 | HC_FX9_INLINE_TABLE_FLAG : Flags1, Record.Data);
+            if (FAILED(hr))
             {
-                Diag.Error(&Record.Location, 0,
-                           Record.Inline ? "ID3DXEffectCompiler::CompileEffect: There was an error compiling expression"
+                Diag.Error(&Record.Value->Location, 0, "%s",
+                           Record.Inline ? Expression
                                          : "ID3DXEffectCompiler::CompileEffect: There was an error compiling HLL shader parameter");
-                return FALSE;
             }
-            return TRUE;
+            return hr;
 
         case HcFx9JobExpression:
             if (!CompileExpression(Record.Value, Flags1 | D3DCOMPILE_NO_PRESHADER | HC_FX9_INLINE_TABLE_FLAG, Record.Data))
             {
-                Diag.Error(&Record.Location, 0, "ID3DXEffectCompiler::CompileEffect: There was an error compiling expression");
-                return FALSE;
+                Diag.Error(&Record.Value->Location, 0, "%s", Expression);
+                return E_FAIL;
             }
-            return TRUE;
+            return S_OK;
 
         case HcFx9JobIndexed:
         {
@@ -1469,64 +1675,75 @@ HcFx9Builder::CompileRecord(
 
             if (!CompileExpression(Record.Value->Args[0], Flags1 | D3DCOMPILE_NO_PRESHADER, Code))
             {
-                Diag.Error(&Record.Location, 0, "ID3DXEffectCompiler::CompileEffect: There was an error compiling expression");
-                return FALSE;
+                Diag.Error(&Record.Value->Location, 0, "%s", Expression);
+                return E_FAIL;
             }
             Record.Data.assign(4 + Padded, 0);
             memcpy(Record.Data.data(), &Padded, sizeof(Padded));
             memcpy(Record.Data.data() + 4, Record.Text.c_str(), Record.Text.size());
             Record.Data.insert(Record.Data.end(), Code.begin(), Code.end());
-            return TRUE;
+            return S_OK;
+        }
+
+        case HcFx9JobBounds:
+        {
+            HC_LOCATION Where = Record.Value->Location;
+
+            Where.EndLine = Where.Line;
+            Where.EndColumn = Where.Column;
+            Diag.Error(&Where, 0, "ID3DXEffectCompiler::CompileEffect: Shader arrays index %d out of bounds [0, %d]",
+                       Record.Index, Record.Last);
+            return E_FAIL;
         }
 
         default:
-            return TRUE;
+            return S_OK;
     }
 }
 
 /* Objects in the order the reference walks its prepended lists, then the assignments newest first */
-BOOL
+HRESULT
 HcFx9Builder::Compile(VOID)
 {
-    for (size_t Index = ParamOwners.size(); Index-- > 0;)
-    {
-        HC_FX9_OWNER& Owner = ParamOwners[Index];
+    HRESULT hr;
 
-        for (HC_FX9_RECORD& Record : Owner.Own)
+    for (auto Owner = ParamOwners.rbegin(); Owner != ParamOwners.rend(); ++Owner)
+    {
+        for (HC_FX9_RECORD& Record : Owner->Own)
         {
-            if (!CompileRecord(Record))
-                return FALSE;
+            hr = CompileRecord(Record);
+            if (FAILED(hr))
+                return hr;
         }
-        for (size_t Annotation = Owner.Annotations.size(); Annotation-- > 0;)
+        for (auto Group = Owner->Annotations.rbegin(); Group != Owner->Annotations.rend(); ++Group)
         {
-            for (HC_FX9_RECORD& Record : Owner.Annotations[Annotation])
+            for (HC_FX9_RECORD& Record : *Group)
                 CompileRecord(Record);
         }
     }
-    for (size_t Index = TechniqueOwners.size(); Index-- > 0;)
+    for (auto Owner = TechniqueOwners.rbegin(); Owner != TechniqueOwners.rend(); ++Owner)
     {
-        HC_FX9_OWNER& Owner = TechniqueOwners[Index];
-
-        for (size_t Annotation = Owner.Annotations.size(); Annotation-- > 0;)
+        for (auto Group = Owner->Annotations.rbegin(); Group != Owner->Annotations.rend(); ++Group)
         {
-            for (HC_FX9_RECORD& Record : Owner.Annotations[Annotation])
+            for (HC_FX9_RECORD& Record : *Group)
                 CompileRecord(Record);
         }
-        for (size_t Pass = Owner.Passes.size(); Pass-- > 0;)
+        for (auto Pass = Owner->Passes.rbegin(); Pass != Owner->Passes.rend(); ++Pass)
         {
-            for (size_t Annotation = Owner.Passes[Pass].size(); Annotation-- > 0;)
+            for (auto Group = Pass->rbegin(); Group != Pass->rend(); ++Group)
             {
-                for (HC_FX9_RECORD& Record : Owner.Passes[Pass][Annotation])
+                for (HC_FX9_RECORD& Record : *Group)
                     CompileRecord(Record);
             }
         }
     }
-    for (size_t Index = Assigns.size(); Index-- > 0;)
+    for (auto Record = Assigns.rbegin(); Record != Assigns.rend(); ++Record)
     {
-        if (!CompileRecord(Assigns[Index]))
-            return FALSE;
+        hr = CompileRecord(*Record);
+        if (FAILED(hr))
+            return hr;
     }
-    return TRUE;
+    return S_OK;
 }
 
 static VOID
@@ -1621,6 +1838,7 @@ HcCompileEffect9(
     HcProgram Program;
     ID3DBlob* Blob = nullptr;
     std::string SourceName = HcCompileSourceName(pSrcData, pSourceName);
+    BOOL Joined = FALSE;
     HRESULT hr;
 
     HcSetLegacyLayout(TRUE);
@@ -1660,17 +1878,24 @@ HcCompileEffect9(
         }
         else if (Builder.Techniques == 0)
         {
+            /* The compile step reports into the same log without clearing it first, so it all comes twice */
+            Diag.AddRaw(Diag.GetText());
             Diag.Error(nullptr, 0, "ID3DXEffectCompiler: There were no techniques");
             Diag.Error(nullptr, 0, "ID3DXEffectCompiler: Compilation failed");
             hr = E_FAIL;
-        }
-        else if (!Builder.Compile())
-        {
-            Diag.Error(nullptr, 0, "ID3DXEffectCompiler: Compilation failed");
-            hr = E_FAIL;
+            Joined = TRUE;
         }
         else
-            hr = Builder.Write(&Blob);
+        {
+            size_t Before = Diag.GetText().size();
+
+            hr = Builder.Compile();
+            if (FAILED(hr))
+                Diag.Error(nullptr, 0, "ID3DXEffectCompiler: Compilation failed");
+            else
+                hr = Builder.Write(&Blob);
+            Joined = Diag.GetText().size() != Before;
+        }
     }
 
     if (SUCCEEDED(hr) && ppCode != nullptr)
@@ -1681,8 +1906,20 @@ HcCompileEffect9(
     if (Blob != nullptr)
         Blob->Release();
 
+    /* Messages of both steps are joined into a blob one byte longer than its text and terminator */
     if (ppErrorMsgs != nullptr)
-        Diag.ToBlob(ppErrorMsgs);
+    {
+        std::string Text = Diag.GetText();
+
+        *ppErrorMsgs = nullptr;
+        if (!Text.empty())
+        {
+            Text.push_back(0);
+            if (Joined)
+                Text.push_back(0);
+            HcCreateBlobFrom(Text.data(), Text.size(), ppErrorMsgs);
+        }
+    }
     HcSetLegacyLayout(FALSE);
     return hr;
 }

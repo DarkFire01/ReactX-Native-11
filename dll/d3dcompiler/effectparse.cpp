@@ -175,12 +175,40 @@ HcFxParseCompile(
 
     {
         HC_SYMBOL* Symbol = P.Lookup(Value->Entry);
+        HC_TARGET Target;
+        BOOL Matched = FALSE;
 
         if (Symbol == nullptr || Symbol->Functions.empty())
         {
             P.Diag.Error(&Value->Location, 3004, "undeclared identifier '%s'", Value->Entry.c_str());
             P.Fatal = TRUE;
             return nullptr;
+        }
+
+        /* Direct3D 9 effects check the profile and the uniform arguments as they parse */
+        if (P.Program.Options.LegacyMajor != 0)
+        {
+            if (!HcParseShaderTarget(Value->Name.c_str(), &Target))
+            {
+                P.Diag.Error(&Value->Location, 3041, "unsupported compiler target '%s'", Value->Name.c_str());
+                P.Fatal = TRUE;
+                return nullptr;
+            }
+            for (const HC_FUNCTION* Function : Symbol->Functions)
+            {
+                size_t Uniform = 0;
+
+                for (const HC_VARIABLE* Parameter : Function->Parameters)
+                    Uniform += (Parameter->Storage & HC_STORE_UNIFORM) != 0;
+                Matched |= Uniform == Value->CallArgs.size();
+            }
+            if (!Matched)
+            {
+                P.Diag.Error(&Value->Location, 3013, "'%s': no matching %u parameter function", Value->Entry.c_str(),
+                             (UINT)Value->CallArgs.size());
+                P.Fatal = TRUE;
+                return nullptr;
+            }
         }
     }
 
@@ -574,6 +602,12 @@ HcFxParseAnnotations(
 
         Leaf = HcFxElementType(Annotation.Type);
 
+        if (P.IsPunct(";"))
+        {
+            P.Diag.Error(&Annotation.Location, 3012, "'%s': missing value", Annotation.Name.c_str());
+            P.Fatal = TRUE;
+            break;
+        }
         if (!P.ExpectPunct("="))
             break;
 
@@ -716,8 +750,15 @@ HcFxParseTechnique(
 
     if (P.Peek().Kind == HcTokenIdentifier)
     {
+        HC_SYMBOL* Existing = P.Lookup(P.Peek().Text);
+
         Technique.Name = P.Peek().Text;
         Technique.Location = P.Peek().Location;
+        if (P.Program.Options.LegacyMajor != 0 && Existing != nullptr &&
+            (Existing->Variable != nullptr || !Existing->Functions.empty()))
+        {
+            P.Diag.Error(&Technique.Location, 3003, "redefinition of '%s'", Technique.Name.c_str());
+        }
         P.Advance();
     }
 
@@ -846,6 +887,27 @@ HcFxParseObject(
                 if (Value == nullptr)
                     return;
                 Decl.Shaders.push_back(Value);
+            }
+
+            for (const HC_FX_VALUE* Value : Decl.Shaders)
+            {
+                CHAR Stage = Object == HcFxObjectVertexShader ? 'v' : 'p';
+
+                if (P.Program.Options.LegacyMajor == 0 || Value->Kind != HcFxValueCompile || Value->Name.empty() ||
+                    (Object != HcFxObjectVertexShader && Object != HcFxObjectPixelShader) || Value->Name[0] == Stage)
+                {
+                    continue;
+                }
+                {
+                    HC_LOCATION Where = Decl.Location;
+
+                    Where.EndLine = Value->Location.EndLine;
+                    Where.EndColumn = Value->Location.EndColumn;
+                    P.Diag.Error(&Where, 3017, "cannot implicitly convert from 'const %s' to 'const %s'",
+                                 Stage == 'v' ? "PixelShader" : "VertexShader", Stage == 'v' ? "VertexShader" : "PixelShader");
+                    P.Fatal = TRUE;
+                    return;
+                }
             }
         }
 
