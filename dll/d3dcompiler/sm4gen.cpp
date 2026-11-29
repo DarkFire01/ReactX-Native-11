@@ -4903,7 +4903,9 @@ HcCodegen::CountStat(
         case D3D10_SB_OPCODE_FTOU:
         case D3D10_SB_OPCODE_ITOF:
         case D3D10_SB_OPCODE_UTOF:
-            Out.Stat[HcStatConversions]++;
+            /* Conversions are counted from d3dcompiler_42 on */
+            if (HcVersion.Number >= 42)
+                Out.Stat[HcStatConversions]++;
             return;
         case D3D10_SB_OPCODE_SAMPLE:
         case D3D10_SB_OPCODE_SAMPLE_L:

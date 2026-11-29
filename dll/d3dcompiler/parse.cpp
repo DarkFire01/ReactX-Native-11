@@ -451,6 +451,10 @@ HcParser::BuiltinType(
         return Program.Scalar(Base);
     }
 
+    /* d3dcompiler_41 and 42 know double, double1 and double2 only */
+    if (Base == HcBaseDouble && (HcVersion.Number == 41 || HcVersion.Number == 42) && !(Name.size() == Length + 1 && Name[Length] >= '1' && Name[Length] <= '2'))
+        return nullptr;
+
     if (Name.size() == Length + 1 && Name[Length] >= '1' && Name[Length] <= '4')
         return Program.Vector(Base, Name[Length] - '0');
 

@@ -1372,12 +1372,12 @@ HcLowerer::DoubleOp(
     HC_VALUES Results;
     UINT Width = 0;
 
-    /* Doubles start with shader model 5 */
-    if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0)
+    /* Doubles start with shader model 5, and with d3dcompiler_41 */
+    if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0 || HcVersion.Number <= 40)
     {
         if (!DoublesReported)
         {
-            if (Model.Major == 4 && !Model.Level9 && Model.LegacyMajor == 0)
+            if (Model.Major >= 4 && !Model.Level9 && Model.LegacyMajor == 0)
                 Diag.Error(&ExprLocation, 3651, "%s does not support doubles", HcProfileName(Model).c_str());
             else
                 Diag.Error(&ExprLocation, 3684, "%s does not support double-precision floating-point",
@@ -3979,10 +3979,10 @@ HcLowerer::Pow(
     /* The log based expansion only works for bases that are never negative; the optimizer is what checks */
     for (UINT Value : Base)
     {
-        /* The warning came with d3dcompiler_40, which gave it at every call without looking at the base */
+        /* The warning came with d3dcompiler_40, which gave it at every call and only looked at the base's own op */
         if ((Model.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION) || HcVersion.Number < 40)
             break;
-        if (HcVersion.Number == 40)
+        if (HcVersion.Number == 40 && !NonNegative(Value, 32))
         {
             Diag.Warning(&Location, 3571,
                          "pow(f, e) will not work for negative f, use abs(f) or conditionally handle negative values if you "
@@ -7575,8 +7575,8 @@ HcLowerer::Run(
         return FALSE;
     }
 
-    /* Before shader model 5 a double variable is an error by itself */
-    if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0)
+    /* Before shader model 5 a double variable is an error by itself; before d3dcompiler_42 the message is shorter */
+    if (Model.Major < 5 || Model.Level9 || Model.LegacyMajor != 0 || HcVersion.Number <= 40)
     {
         for (HC_VARIABLE* Variable : Program.Globals)
         {
@@ -7586,8 +7586,8 @@ HcLowerer::Run(
                 Leaf = Leaf->Element;
             if (HcIsNumeric(Leaf) && Leaf->Base == HcBaseDouble)
             {
-                Diag.Error(&Variable->Location, 3651, "'%s': %s does not support doubles as a storage type",
-                           Variable->Name.c_str(), HcProfileName(Model).c_str());
+                Diag.Error(&Variable->Location, 3651, HcVersion.Number >= 42 ? "'%s': %s does not support doubles as a storage type" :
+                           "'%s': %s does not support doubles", Variable->Name.c_str(), HcProfileName(Model).c_str());
                 return FALSE;
             }
         }
