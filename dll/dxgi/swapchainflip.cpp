@@ -46,11 +46,12 @@ constexpr UINT64 RxBindInfoVersion = 2;
 
 /*
  * The bind info as Windows fills it for a windowed RGB swapchain. Only the fields
- * below are set; the rest stays zero.
+ * below are set; the rest stays zero. Pointer sized fields make the 32 bit layout shorter.
  */
 constexpr SIZE_T RxBindInfoSize = 0x518;
 constexpr SIZE_T RxBindIdOffset = 0x000;
 constexpr SIZE_T RxBindAlphaOffset = 0x008;
+#ifdef _WIN64
 constexpr SIZE_T RxBindDecodeOffset = 0x018;
 constexpr SIZE_T RxBindYuvOffset = 0x034;
 constexpr SIZE_T RxBindColorSpaceOffset = 0x038;
@@ -62,6 +63,19 @@ constexpr SIZE_T RxBindBuffersOffset = 0x0A0;
 constexpr SIZE_T RxBindWindowOffset = 0x480;
 constexpr SIZE_T RxBindLimitOffset = 0x488;
 constexpr SIZE_T RxBindFenceOffset = 0x490;
+#else
+constexpr SIZE_T RxBindDecodeOffset = 0x014;
+constexpr SIZE_T RxBindYuvOffset = 0x030;
+constexpr SIZE_T RxBindColorSpaceOffset = 0x034;
+constexpr SIZE_T RxBindEnabledOffset = 0x048;
+constexpr SIZE_T RxBindFlagsOffset = 0x08C;
+constexpr SIZE_T RxBindKindOffset = 0x090;
+constexpr SIZE_T RxBindCountOffset = 0x094;
+constexpr SIZE_T RxBindBuffersOffset = 0x098;
+constexpr SIZE_T RxBindWindowOffset = 0x478;
+constexpr SIZE_T RxBindLimitOffset = 0x47C;
+constexpr SIZE_T RxBindFenceOffset = 0x480;
+#endif
 
 /* Bind flags: always present, three or more discard buffers, and tearing allowed */
 constexpr UINT RxBindFlagsBase = 0x250;

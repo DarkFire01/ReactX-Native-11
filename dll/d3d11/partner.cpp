@@ -42,14 +42,23 @@ constexpr DWORD RxBufferSurfaceAccess = 3;
 constexpr ULONG_PTR RxBufferBinding = 1;
 constexpr UINT64 RxBufferBindVersion = 2;
 
-/* The bind info of one buffer: only these fields are set */
+/* The bind info of one buffer: only these fields are set; the 32 bit layout has smaller pointers */
 constexpr SIZE_T RxBufferBindSize = 0x518;
+#ifdef _WIN64
 constexpr SIZE_T RxBufferBindColorSpace = 0x038;
 constexpr SIZE_T RxBufferBindEnabled = 0x04C;
 constexpr SIZE_T RxBufferBindKind = 0x098;
 constexpr SIZE_T RxBufferBindCount = 0x09C;
 constexpr SIZE_T RxBufferBindHandle = 0x0A0;
 constexpr SIZE_T RxBufferBindLuid = 0x0A8;
+#else
+constexpr SIZE_T RxBufferBindColorSpace = 0x034;
+constexpr SIZE_T RxBufferBindEnabled = 0x048;
+constexpr SIZE_T RxBufferBindKind = 0x090;
+constexpr SIZE_T RxBufferBindCount = 0x094;
+constexpr SIZE_T RxBufferBindHandle = 0x098;
+constexpr SIZE_T RxBufferBindLuid = 0x09C;
+#endif
 constexpr UINT RxBufferKindMono = 2;
 constexpr UINT RxBufferKindStereo = 3;
 
