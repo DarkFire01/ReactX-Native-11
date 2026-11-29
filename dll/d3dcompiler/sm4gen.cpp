@@ -732,9 +732,8 @@ HcCodegen::FoldModifiers(VOID)
 }
 
 /*
- * Operand order of a symmetric op, decided on the final code like the reference: when the second operand's last
- * component is written before any component of the first they trade places; otherwise they go in order of
- * register file (temps, inputs, constant buffers, literals) and register, an equal pair trading places.
+ * Operand order of a symmetric op on the final code, like the reference: a second operand written first moves to
+ * the front, otherwise register file and number decide and an equal pair trades places.
  */
 BOOL
 HcCodegen::SwapOperands(
@@ -2368,10 +2367,8 @@ HcCodegen::MarkSites(
 }
 
 /*
- * Orders a block without control flow the way the reference does: the roots (results nobody reads,
- * side effects and output writes) in program order, each after the work it reads. The inputs of an
- * instruction go cheapest first, and a producer whose last pending reader becomes ready is followed
- * by that reader at once.
+ * Orders a block without control flow like the reference: roots in program order, each after its inputs, cheapest
+ * input first. A producer whose last pending reader becomes ready is followed by that reader.
  */
 BOOL
 HcCodegen::Schedule(
