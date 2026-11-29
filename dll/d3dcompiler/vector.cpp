@@ -45,6 +45,8 @@ private:
 
     HcIr& Ir;
     std::vector<UINT64> PhiKey;
+    /* The output element a value is written to when that is its only reader, plus one; zero for temps */
+    std::vector<UINT> Destination;
     /* Hull shader phases write each patch constant register on its own, so their writers stay apart */
     std::set<UINT> PatchResults;
 };
@@ -94,6 +96,20 @@ HcVectorizer::Compatible(
     /* The reference keeps reciprocals apart from other divisions */
     if (Left.Op == HcIrDiv && HcIsReciprocal(Ir, Left) != HcIsReciprocal(Ir, Right))
         return FALSE;
+
+    /* Results going straight to an output already name it as their register, which merged lanes must share */
+    auto Output = [&](UINT Value) -> UINT { return Value < Destination.size() ? Destination[Value] : 0; };
+
+    for (UINT Lane = 0; Lane < Right.Width; Lane++)
+    {
+        if (Output(Left.Result[0]) != Output(Right.Result[Lane]))
+            return FALSE;
+    }
+    for (UINT Lane = 1; Lane < Left.Width; Lane++)
+    {
+        if (Output(Left.Result[0]) != Output(Left.Result[Lane]))
+            return FALSE;
+    }
 
     for (UINT Operand = 0; Operand < Left.ArgCount; Operand++)
     {
@@ -271,6 +287,47 @@ HcVectorizer::Run(VOID)
     {
         for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
             PatchResults.insert(Ir.Resolve(Write.Value));
+    }
+
+    {
+        std::vector<UINT> Readers(Ir.Values.size(), 0);
+
+        Destination.assign(Ir.Values.size(), 0);
+        for (const HC_IR_INST& Inst : Ir.Insts)
+        {
+            if (Inst.Dead)
+                continue;
+            for (UINT Arg : Inst.Args)
+            {
+                Readers[Ir.Resolve(Arg)]++;
+                if (Ir.Values[Arg].Index != HC_NONE)
+                    Readers[Ir.Resolve(Ir.Values[Arg].Index)]++;
+            }
+        }
+        for (const HC_IR_NODE& Node : Ir.Nodes)
+        {
+            if (Node.Condition != HC_NONE)
+                Readers[Ir.Resolve(Node.Condition)]++;
+            for (const HC_IR_PHI& Phi : Node.Phis)
+            {
+                for (UINT Input : Phi.Inputs)
+                    Readers[Ir.Resolve(Input)]++;
+            }
+            for (const HC_IR_PHI& Phi : Node.ExitPhis)
+            {
+                for (UINT Input : Phi.Inputs)
+                    Readers[Ir.Resolve(Input)]++;
+            }
+        }
+        for (const HC_IR_OUTPUT& Write : Ir.Writes)
+            Readers[Ir.Resolve(Write.Value)] += Write.Index != HC_NONE ? 2 : 1;
+        for (const HC_IR_OUTPUT& Write : Ir.Writes)
+        {
+            UINT Value = Ir.Resolve(Write.Value);
+
+            if (Readers[Value] == 1 && Ir.Values[Value].Kind == HcValueInst)
+                Destination[Value] = Write.Element + 1;
+        }
     }
 
     Block(Ir.Entry);
