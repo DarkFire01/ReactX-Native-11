@@ -3979,8 +3979,16 @@ HcLowerer::Pow(
     /* The log based expansion only works for bases that are never negative; the optimizer is what checks */
     for (UINT Value : Base)
     {
-        if (Model.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION)
+        /* The warning came with d3dcompiler_40, which gave it at every call without looking at the base */
+        if ((Model.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION) || HcVersion.Number < 40)
             break;
+        if (HcVersion.Number == 40)
+        {
+            Diag.Warning(&Location, 3571,
+                         "pow(f, e) will not work for negative f, use abs(f) or conditionally handle negative values if you "
+                         "expect them");
+            break;
+        }
         if (!NonNegative(Value, 0))
         {
             if (PowWarnings.insert(std::make_pair(Location.Line, Location.Column)).second)
@@ -7741,7 +7749,10 @@ HcLowerer::Run(
         {
             HC_LOCATION Where = Entry->NameLocation;
 
-            /* The reference reports this from the end of the name to the closing parenthesis */
+            /* The reference reports this from the end of the name to the closing parenthesis, older versions at the name */
+            Where.HasPoint = TRUE;
+            Where.PointLine = Where.Line;
+            Where.PointColumn = Where.Column;
             Where.Column = Where.EndColumn;
             Where.EndLine = Entry->CloseLocation.EndLine;
             Where.EndColumn = Entry->CloseLocation.EndColumn;

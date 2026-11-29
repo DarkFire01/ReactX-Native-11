@@ -313,7 +313,13 @@ HcCopySignature10(
     _Out_ D3D10_SIGNATURE_PARAMETER_DESC* Desc)
 {
     if (SUCCEEDED(Result))
+    {
         memcpy(Desc, &Full, offsetof(D3D12_SIGNATURE_PARAMETER_DESC, Stream));
+
+        /* d3dcompiler_33 and 34 know no output names past the system values, SV_Target reads as undefined */
+        if (HcVersion.Number <= 34 && Desc->SystemValueType >= D3D10_NAME_TARGET)
+            Desc->SystemValueType = D3D10_NAME_UNDEFINED;
+    }
     return Result;
 }
 

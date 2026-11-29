@@ -108,7 +108,9 @@ HcFormatLocation(
         Text = HcFileForDisplay(*Where->File);
 
     Line = Where->Line ? Where->Line : 1;
-    if (HcVersionColumnRanges() && Where->Line == Where->EndLine && Where->Column != Where->EndColumn)
+    if (!HcVersionColumnRanges() && Where->HasPoint)
+        Text += HcFormat("(%u,%u): ", Where->PointLine ? Where->PointLine : 1, Where->PointColumn + 1);
+    else if (HcVersionColumnRanges() && Where->Line == Where->EndLine && Where->Column != Where->EndColumn)
         Text += HcFormat("(%u,%u-%u): ", Line, Where->Column + 1, Where->EndColumn + 1);
     else
         Text += HcFormat("(%u,%u): ", Line, Where->Column + 1);

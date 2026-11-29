@@ -4922,8 +4922,16 @@ HcCodegen::CountStat(
         case D3D10_SB_OPCODE_LD:
         case D3D10_SB_OPCODE_LD_MS:
         case D3D10_SB_OPCODE_RESINFO:
-            Out.Stat[HcStatLoads]++;
+            /* Before d3dcompiler_47 loads are not counted as texture loads */
+            if (HcVersion.Number >= 46)
+                Out.Stat[HcStatLoads]++;
             return;
+        /* Nor are mad and imad counted as arithmetic */
+        case D3D10_SB_OPCODE_MAD:
+        case D3D10_SB_OPCODE_IMAD:
+            if (HcVersion.Number < 46)
+                return;
+            break;
         case D3D10_SB_OPCODE_IF:
         case D3D10_SB_OPCODE_LOOP:
         case D3D10_SB_OPCODE_BREAKC:

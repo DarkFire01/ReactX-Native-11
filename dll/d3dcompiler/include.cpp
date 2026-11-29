@@ -35,6 +35,10 @@ HcFullSourcePath(
     std::string Path;
     DWORD Length;
 
+    /* d3dcompiler_33 shows the name as it was given */
+    if (HcVersion.Number <= 33)
+        return Name;
+
     /* A name GetFullPathNameA refuses, like an empty one, is shown as an empty string */
     Length = GetFullPathNameA(Name, 0, nullptr, nullptr);
     Path.resize(Length);

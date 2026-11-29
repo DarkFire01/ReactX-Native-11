@@ -179,6 +179,56 @@ HcFailEarly(
     return Result;
 }
 
+/* Up to d3dcompiler_41 two constant buffers may not name the same register, used or not */
+static BOOL
+HcCheckBufferBanks(
+    _In_ const HcProgram& Program,
+    _Inout_ HcDiagnostics& Diag)
+{
+    std::vector<UINT> Banks;
+
+    if (HcVersion.Number > 41)
+        return TRUE;
+
+    for (const HC_BUFFER* Buffer : Program.Buffers)
+    {
+        if (Buffer->Texture || !Buffer->Binding.HasRegister)
+            continue;
+        if (std::find(Banks.begin(), Banks.end(), Buffer->Binding.Index) != Banks.end())
+        {
+            Diag.Error(nullptr, 4578, "cbuffer bank %u used more than once", Buffer->Binding.Index);
+            return FALSE;
+        }
+        Banks.push_back(Buffer->Binding.Index);
+    }
+    return TRUE;
+}
+
+/* d3dcompiler_40 allows UAVs in pixel and compute shaders only, declared ones count even when unused */
+static BOOL
+HcCheckStageUavs(
+    _In_ const HcProgram& Program,
+    _In_ const HC_TARGET& Target,
+    _Inout_ HcDiagnostics& Diag)
+{
+    if (HcVersion.Number != 40 || Target.Stage == 'p' || Target.Stage == 'c')
+        return TRUE;
+
+    for (const HC_VARIABLE* Variable : Program.Globals)
+    {
+        const HC_TYPE* Type = Variable->Type;
+
+        while (Type->Shape == HcShapeArray)
+            Type = Type->Element;
+        if (Type->Object < HcObjectRWTexture1D || Type->Object > HcObjectConsumeStructuredBuffer)
+            continue;
+        Diag.Error(&Variable->Location, 3667, "'%s': %c%c_%u_%u%s does not support UAVs", Variable->Name.c_str(), Target.Stage,
+                   's', Target.Major, Target.Minor, Target.Stage == 'h' ? " control point" : "");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 HRESULT
 HcBuildShader(
     _In_ const HcPreprocessor& Pp,
@@ -196,7 +246,7 @@ HcBuildShader(
 
     *Blob = nullptr;
     HcFillDefaults(Program);
-    Ok = HcLowerProgram(Program, Entry, Target, Diag, Ir) && Diag.GetRealErrorCount() == 0;
+    Ok = HcCheckBufferBanks(Program, Diag) && HcCheckStageUavs(Program, Target, Diag) && HcLowerProgram(Program, Entry, Target, Diag, Ir) && Diag.GetRealErrorCount() == 0;
 
     if (Ok)
     {

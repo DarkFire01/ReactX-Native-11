@@ -20,6 +20,10 @@ struct HC_LOCATION
     UINT Column = 0;
     UINT EndLine = 0;
     UINT EndColumn = 0;
+    /* The token versions before d3dcompiler_47 point at: an operator, a member name, an index or a cast type */
+    BOOL HasPoint = FALSE;
+    UINT PointLine = 0;
+    UINT PointColumn = 0;
 };
 
 /* How a #pragma warning directive changed one warning number */

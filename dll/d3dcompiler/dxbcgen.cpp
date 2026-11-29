@@ -904,7 +904,8 @@ HcBuildContainer(
     if (Target.Stage == 'h' || Target.Stage == 'd')
         HcWriteSignature(Ir.Patch, Target.Stage == 'h', FALSE, FALSE, FALSE, Patch);
 
-    Stat.assign(Target.Major >= 5 ? 37 : 29, 0);
+    /* d3dcompiler_33 and 34 end the statistics before the sample frequency field */
+    Stat.assign(Target.Major >= 5 ? 37 : HcVersion.Number <= 34 ? 28 : 29, 0);
     for (UINT Index = 0; Index < Stat.size() && Index < HcStatFieldCount; Index++)
         Stat[Index] = Code.Stat[Index];
 

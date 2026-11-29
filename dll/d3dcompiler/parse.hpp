@@ -63,6 +63,7 @@ public:
     VOID SyntaxError(VOID);
     HC_LOCATION Here(VOID);
     HC_LOCATION SpanFrom(_In_ const HC_LOCATION& Start) const;
+    HC_LOCATION SpanAt(_In_ const HC_LOCATION& Start, _In_ const HC_LOCATION& Point) const;
     BOOL Failed(VOID) const { return Fatal; }
 
     /* Scopes */

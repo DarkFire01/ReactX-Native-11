@@ -210,6 +210,20 @@ HcParser::SpanFrom(
     return Where;
 }
 
+/* A span that older versions report at Point */
+HC_LOCATION
+HcParser::SpanAt(
+    _In_ const HC_LOCATION& Start,
+    _In_ const HC_LOCATION& Point) const
+{
+    HC_LOCATION Where = SpanFrom(Start);
+
+    Where.HasPoint = TRUE;
+    Where.PointLine = Point.Line;
+    Where.PointColumn = Point.Column;
+    return Where;
+}
+
 /* Scopes */
 
 VOID
@@ -2318,12 +2332,14 @@ HcParser::ParseAssignment(VOID)
     if (Op == (HC_OP)-1)
         return Left;
 
+    HC_LOCATION OpWhere = Here();
+
     Advance();
     HC_EXPR* Right = ParseAssignment();
     if (Right == nullptr)
         return nullptr;
 
-    return MakeAssign(Op, Left, Right, SpanFrom(Start));
+    return MakeAssign(Op, Left, Right, SpanAt(Start, OpWhere));
 }
 
 HC_EXPR*
@@ -2399,12 +2415,13 @@ HcParser::ParseBinary(
     while (Left != nullptr && HcBinaryOp(Peek(), Level, &Op))
     {
         HC_EXPR* Right;
+        HC_LOCATION OpWhere = Here();
 
         Advance();
         Right = ParseBinary(Level + 1);
         if (Right == nullptr)
             return nullptr;
-        Left = MakeBinary(Op, Left, Right, SpanFrom(Start));
+        Left = MakeBinary(Op, Left, Right, SpanAt(Start, OpWhere));
     }
 
     return Left;
@@ -2479,6 +2496,8 @@ HcParser::ParseUnary(VOID)
             const HC_TYPE* Type;
 
             Advance();
+            HC_LOCATION TypeWhere = Here();
+
             if (!ParseDeclSpec(Spec, TRUE))
                 return nullptr;
             Type = ParseArraySuffix(Spec.Type);
@@ -2487,7 +2506,7 @@ HcParser::ParseUnary(VOID)
             Operand = ParseUnary();
             if (Operand == nullptr)
                 return nullptr;
-            return MakeCast(Type, Operand, SpanFrom(Start));
+            return MakeCast(Type, Operand, SpanAt(Start, TypeWhere));
         }
     }
 
@@ -2529,18 +2548,21 @@ HcParser::ParsePostfix(
         if (IsPunct("["))
         {
             HC_EXPR* Index;
+            HC_LOCATION IndexWhere;
 
             Advance();
+            IndexWhere = Here();
             Index = ParseExpression();
             if (Index == nullptr || !ExpectPunct("]"))
                 return nullptr;
-            Base = MakeIndex(Base, Index, SpanFrom(Start));
+            Base = MakeIndex(Base, Index, SpanAt(Start, IndexWhere));
             continue;
         }
 
         if (IsPunct("."))
         {
             std::string Name;
+            HC_LOCATION NameWhere;
 
             Advance();
             if (Peek().Kind != HcTokenIdentifier)
@@ -2550,6 +2572,7 @@ HcParser::ParsePostfix(
             }
 
             Name = Peek().Text;
+            NameWhere = Here();
             Advance();
 
             if (IsPunct("("))
@@ -2558,11 +2581,11 @@ HcParser::ParsePostfix(
 
                 if (!ParseArguments(Args))
                     return nullptr;
-                Base = MakeMethod(Base, Name, Args, SpanFrom(Start));
+                Base = MakeMethod(Base, Name, Args, SpanAt(Start, NameWhere));
                 continue;
             }
 
-            Base = MakeMember(Base, Name, SpanFrom(Start));
+            Base = MakeMember(Base, Name, SpanAt(Start, NameWhere));
             continue;
         }
 
