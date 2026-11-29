@@ -152,12 +152,27 @@ RxImmediateContext::Map(
                              (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE));
             break;
 
+        /* Default buffers with CPU access map like staging ones, plus no overwrite writes (MapOnDefaultBuffers) */
+        case D3D11_USAGE_DEFAULT:
+            IsAllowed = Info.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
+                        ((MapType == D3D11_MAP_READ && (Info.CpuAccessFlags & D3D11_CPU_ACCESS_READ)) ||
+                         ((MapType == D3D11_MAP_WRITE || MapType == D3D11_MAP_WRITE_NO_OVERWRITE) &&
+                          (Info.CpuAccessFlags & D3D11_CPU_ACCESS_WRITE)) ||
+                         (MapType == D3D11_MAP_READ_WRITE &&
+                          (Info.CpuAccessFlags & (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE)) ==
+                              (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE)));
+            break;
+
         default:
             IsAllowed = FALSE;
             break;
     }
     if (!IsAllowed)
+    {
+        RX_TRACE(L"Map of usage %u cpu %X dimension %u type %u refused", Info.Usage, Info.CpuAccessFlags,
+                 Info.Dimension, MapType);
         return E_INVALIDARG;
+    }
 
     return Resource->Map(Subresource, MapType, MapFlags, pMappedResource ? pMappedResource : &Ignored);
 }
