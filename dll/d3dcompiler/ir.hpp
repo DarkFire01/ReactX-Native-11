@@ -537,6 +537,10 @@ public:
     UINT SiteCaller = HC_NONE;
     HC_FUNCTION* SiteFunction = nullptr;
     UINT ReturnSite = HC_NONE;
+    /* Hull shaders: the patch function's return statement, and the site at the end of the entry point its
+       body hangs off like an inlined call */
+    UINT PatchReturnSite = HC_NONE;
+    UINT PatchCaller = HC_NONE;
     std::vector<HC_IR_BINDING> Bindings;
 
     /* What a failed compile returns; recursion reports E_NOTIMPL like the reference */

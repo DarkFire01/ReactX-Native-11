@@ -66,6 +66,7 @@ private:
     VOID Identities(_In_ UINT Block);
     BOOL ReadsOutputs(_In_ UINT Value);
     VOID StripReads(VOID);
+    VOID FollowBindings(_In_ size_t Count);
 
     HcIr& Ir;
     std::vector<HC_PHASE_OUTPUT> Outputs;
@@ -86,6 +87,8 @@ private:
     std::vector<UINT> Prefix;
     UINT ForkInput = HC_NONE;
     UINT JoinInput = HC_NONE;
+    /* Debug position of the instruction the next phase prefix ops are made for */
+    UINT PrefixSite = HC_NONE;
 };
 
 /* Records phis and loop exit conditions; FALSE when the body holds something phases cannot copy */
@@ -534,6 +537,41 @@ HcPhaseSplitter::Map(
     return Value;
 }
 
+/* Debug bindings the patch function made, repeated with the values of the phase just copied */
+VOID
+HcPhaseSplitter::FollowBindings(
+    _In_ size_t Count)
+{
+    for (size_t Index = 0; Index < Count; Index++)
+    {
+        HC_IR_BINDING Binding = Ir.Bindings[Index];
+        UINT Frame = Binding.Frame;
+        BOOL Moved = FALSE;
+
+        while (Frame != HC_NONE && Frame != Ir.PatchCaller)
+            Frame = Ir.Sites[Frame].Caller;
+        if (Frame == HC_NONE)
+            continue;
+
+        for (UINT& Value : Binding.Values)
+        {
+            UINT Resolved = Ir.Resolve(Value);
+            auto Replaced = Override.find(Resolved);
+            auto Found = ValueMap.find(Resolved);
+
+            if (Replaced != Override.end())
+                Value = Replaced->second;
+            else if (Found != ValueMap.end())
+                Value = Found->second;
+            else
+                continue;
+            Moved = TRUE;
+        }
+        if (Moved)
+            Ir.Bindings.push_back(Binding);
+    }
+}
+
 /* Copies a block; the first pass makes nodes and results, the second fills in operands */
 UINT
 HcPhaseSplitter::CloneBlock(
@@ -652,6 +690,7 @@ HcPhaseSplitter::NewOp(
     Ir.Insts[Inst].ArgWidth[1] = 1;
     Ir.Insts[Inst].Args = { Left, Right };
     Ir.Insts[Inst].Result[0] = Result;
+    Ir.Insts[Inst].Site = PrefixSite;
     Ir.Values[Result].Inst = Inst;
     Ir.Nodes[Node].Inst = Inst;
     Prefix.push_back(Node);
@@ -1007,6 +1046,7 @@ HcPhaseSplitter::Run(VOID)
     std::vector<HC_IR_OUTPUT> Writes;
     std::vector<HC_IR_PHASE> Phases;
     UINT LastInstanced = HC_NONE;
+    size_t Bindings = Ir.Bindings.size();
 
     if (Ir.PatchEntry == HC_NONE || Ir.PatchWrites.empty() || !Scan(Ir.PatchEntry, HC_NONE))
     {
@@ -1300,6 +1340,7 @@ HcPhaseSplitter::Run(VOID)
                 const HC_IR_VALUE First = Ir.Values[Site.Leaves[0]];
                 UINT Leaf = HC_NONE;
 
+                PrefixSite = Site.Inst != HC_NONE ? Ir.Insts[Site.Inst].Site : HC_NONE;
                 switch (First.Kind)
                 {
                     case HcValueConst:
@@ -1404,6 +1445,7 @@ HcPhaseSplitter::Run(VOID)
             Identities(Phase.Block);
             Deduplicate(Phase.Block, Scopes);
         }
+        FollowBindings(Bindings);
         Phases.push_back(Phase);
     }
 

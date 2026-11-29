@@ -5288,6 +5288,11 @@ HcCodegen::BuildPhase(
     _In_ UINT EntryBlock)
 {
     HC_VINST Final;
+    /* Hull shader patch phases end where the patch function returns */
+    UINT ReturnSite = EntryBlock == Ir.Entry ? Ir.ReturnSite : Ir.PatchReturnSite;
+    UINT CopySite = ReturnSite;
+    size_t First;
+    size_t EarlyEnd;
 
     Code.clear();
     LoopRanges.clear();
@@ -5298,8 +5303,8 @@ HcCodegen::BuildPhase(
 
     Early.Kind = HcVOutput;
     Final.Kind = HcVOutput;
-    Early.Site = Ir.ReturnSite;
-    Final.Site = Ir.ReturnSite;
+    Early.Site = ReturnSite;
+    Final.Site = ReturnSite;
     {
         /* Outputs are written in register order, so only leading registers that are plain copies move up */
         std::vector<UINT> Order;
@@ -5353,12 +5358,29 @@ HcCodegen::BuildPhase(
             Final.Src.push_back((*WriteList)[Index].Value);
         }
     }
+    /* Index copies the early output writes need go with the first computation, the others with the writes */
     GatherScopes.emplace_back();
+    First = Code.size();
     for (UINT& Value : Early.Src)
         Value = LocalPoint(Value);
     if (!Early.Src.empty())
         Code.push_back(Early);
+    EarlyEnd = Code.size();
     LinearizeNodes(EntryBlock);
+    for (size_t Index = EarlyEnd; Index < Code.size(); Index++)
+    {
+        if (Code[Index].Site != HC_NONE)
+        {
+            CopySite = Code[Index].Site;
+            break;
+        }
+    }
+    for (size_t Index = First; Index < EarlyEnd; Index++)
+    {
+        if (Code[Index].Site == HC_NONE)
+            Code[Index].Site = CopySite;
+    }
+    First = Code.size();
     for (UINT& Value : Final.Src)
         Value = LocalPoint(Value);
     WriteIndex.assign(WriteList->size(), HC_NONE);
@@ -5369,6 +5391,7 @@ HcCodegen::BuildPhase(
     }
     GatherScopes.pop_back();
     Code.push_back(Final);
+    MarkSites(First, ReturnSite);
 
     Allocate();
 
@@ -5434,7 +5457,7 @@ HcCodegen::BuildPhase(
         HC_CODE_MARK Mark;
 
         Mark.Token = (UINT)Instruction.size() + 2;
-        Mark.Site = Ir.ReturnSite;
+        Mark.Site = ReturnSite;
         Out.Sites.push_back(Mark);
     }
     Begin(D3D10_SB_OPCODE_RET);
@@ -5456,6 +5479,16 @@ HcCodegen::BuildPhase(
     }
 
     Out.TempCount = std::max(Out.TempCount, Temps);
+
+    /* Temp register and component of every value that has one, for debug variable locations; each hull
+       shader phase places its own values */
+    if (Out.TempOf.size() < Location.size())
+        Out.TempOf.resize(Location.size(), { HC_NONE, 0 });
+    for (UINT Value = 0; Value < Location.size() && Value < Placed.size(); Value++)
+    {
+        if (Placed[Value] && Location[Value].File == D3D10_SB_OPERAND_TYPE_TEMP)
+            Out.TempOf[Value] = { Location[Value].Index, Location[Value].Component };
+    }
 }
 
 BOOL
@@ -5670,14 +5703,6 @@ HcCodegen::Run(VOID)
         default:
             Type = D3D10_SB_PIXEL_SHADER;
             break;
-    }
-
-    /* Temp register and component of every value that has one, for debug variable locations */
-    Out.TempOf.assign(Location.size(), { HC_NONE, 0 });
-    for (UINT Value = 0; Value < Location.size() && Value < Placed.size(); Value++)
-    {
-        if (Placed[Value] && Location[Value].File == D3D10_SB_OPERAND_TYPE_TEMP)
-            Out.TempOf[Value] = { Location[Value].Index, Location[Value].Component };
     }
 
     Out.Tokens.clear();

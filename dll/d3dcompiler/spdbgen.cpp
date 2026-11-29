@@ -63,6 +63,13 @@ struct HC_PDB_PIECE_RANGE
     BOOL Whole = FALSE;
 };
 
+/* Byte offsets of the components one signature element holds */
+struct HC_PDB_LEAF
+{
+    std::vector<UINT> Offsets;
+    BOOL InArray = FALSE;
+};
+
 /* A variable of one frame and the ranges its components live in */
 struct HC_PDB_LOCAL
 {
@@ -125,7 +132,12 @@ private:
     VOID EmitVariable(_Inout_ HcCvBuffer& Symbols, _In_ const std::string& Name, _In_ UINT Type, _In_ UINT Flags,
                       _In_ BOOL Aggregate,
                       _In_ const std::vector<HC_PDB_PIECE_RANGE>& Pieces);
-    VOID EmitSignatureVariables(_Inout_ HcCvBuffer& Symbols);
+    BOOL PlaceSignature(_In_ const HC_TYPE* Type, _In_ const std::vector<HC_IR_ELEMENT>& Elements, _Inout_ UINT& Next,
+                        _In_ UINT RegisterType, _In_ BOOL Output, _In_ UINT Vertex, _In_ UINT Base, _In_ UINT Start,
+                        _In_ UINT Length, _Inout_ std::vector<HC_PDB_PIECE_RANGE>& Pieces);
+    VOID PatchReturnPieces(_In_ const HC_TYPE* Type, _Inout_ std::vector<HC_PDB_PIECE_RANGE>& Pieces);
+    UINT PatchStart(VOID) const;
+    VOID EmitSignatureVariables(_Inout_ HcCvBuffer& Symbols, _In_ const HC_FUNCTION* Function, _In_ BOOL PatchFunction);
     VOID BuildLocals(VOID);
     VOID EmitLocals(_Inout_ HcCvBuffer& Symbols, _In_ UINT Frame);
     BOOL InFrame(_In_ UINT Frame, _In_ UINT Instruction) const;
@@ -159,6 +171,13 @@ private:
     HcCvBuffer Inlinees;
     UINT CodeStart = 0;
     UINT CodeSize = 0;
+    /* Hull shaders: the patch phases as first instruction and end, and where the control point phase ends */
+    std::vector<std::pair<UINT, UINT>> PatchPhases;
+    BOOL ControlPhase = FALSE;
+    UINT ControlEnd = 0;
+    /* Input elements the entry point's parameters took, which the patch function's own inputs follow */
+    UINT EntryInputs = 0;
+    BOOL EntryPlaced = FALSE;
 };
 
 /* Appends a type record once; identical records share an index like the database merges them */
@@ -409,6 +428,19 @@ HcPdbBuilder::TypeOf(
             UINT Inner = 0;
             UINT Kind;
 
+            /* Patches are described as constant arrays of their control points */
+            if ((Type->Object == HcObjectInputPatch || Type->Object == HcObjectOutputPatch) && Type->Inner != nullptr)
+            {
+                Element = TypeOf(Type->Inner);
+                Record.Ushort(HC_CV_LF_STRIDED_ARRAY);
+                Record.Uint(Element);
+                Record.Uint(HC_CV_T_INDEX);
+                Record.Uint(ArrayStride(Type->Inner));
+                HcCvNumeric(Record, Type->Samples * ArrayStride(Type->Inner));
+                Record.String("");
+                return Modified(AddType(Record), HC_CV_MOD_CONST);
+            }
+
             switch (Type->Object)
             {
                 case HcObjectSampler:
@@ -534,6 +566,17 @@ HcPdbBuilder::FileOf(
     return HC_NONE;
 }
 
+/* Declarations, and the markers that open hull shader phases, are not code the line tables cover */
+static BOOL
+HcPdbIsDeclaration(
+    _In_ UINT Opcode)
+{
+    return (Opcode >= D3D10_SB_OPCODE_DCL_RESOURCE && Opcode <= D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS) ||
+           (Opcode >= D3D11_SB_OPCODE_HS_DECLS && Opcode <= D3D11_SB_OPCODE_HS_JOIN_PHASE) ||
+           (Opcode >= D3D11_SB_OPCODE_DCL_STREAM && Opcode <= D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED) ||
+           Opcode == D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT;
+}
+
 /* Splits the code after the declarations into instructions and tags each with its site */
 VOID
 HcPdbBuilder::CollectInstructions(VOID)
@@ -541,14 +584,13 @@ HcPdbBuilder::CollectInstructions(VOID)
     UINT Mark = 0;
     UINT Site = HC_NONE;
     UINT Token;
+    BOOL PhaseOpen = FALSE;
 
     CodeSize = (UINT)Out.Tokens.size() * sizeof(UINT);
     if (Out.Sites.empty())
         return;
 
-    Token = Out.Sites[0].Token;
-    CodeStart = Token * sizeof(UINT);
-    while (Token < Out.Tokens.size())
+    for (Token = 2; Token < Out.Tokens.size();)
     {
         UINT Opcode = DECODE_D3D10_SB_OPCODE_TYPE(Out.Tokens[Token]);
         UINT Length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(Out.Tokens[Token]);
@@ -558,16 +600,51 @@ HcPdbBuilder::CollectInstructions(VOID)
         if (Length == 0)
             break;
 
-        while (Mark < Out.Sites.size() && Out.Sites[Mark].Token <= Token)
+        /* Hull shader phases: the patch function's ones run from their first instruction to the next phase */
+        if (Opcode == D3D11_SB_OPCODE_HS_CONTROL_POINT_PHASE)
         {
-            if (Out.Sites[Mark].Site != HC_NONE || Site == HC_NONE)
-                Site = Out.Sites[Mark].Site;
-            Mark++;
+            ControlPhase = TRUE;
+        }
+        else if (Opcode == D3D11_SB_OPCODE_HS_FORK_PHASE || Opcode == D3D11_SB_OPCODE_HS_JOIN_PHASE)
+        {
+            if (PatchPhases.empty())
+                ControlEnd = Token * (UINT)sizeof(UINT);
+            else
+                PatchPhases.back().second = Token * (UINT)sizeof(UINT);
+            PatchPhases.emplace_back(HC_NONE, CodeSize);
+            PhaseOpen = TRUE;
+        }
+        else if (PhaseOpen && !HcPdbIsDeclaration(Opcode))
+        {
+            PatchPhases.back().first = Token * (UINT)sizeof(UINT);
+            PhaseOpen = FALSE;
         }
 
-        Instructions.push_back({ Token * (UINT)sizeof(UINT), Length * (UINT)sizeof(UINT), Site });
+        if (Token >= Out.Sites[0].Token && !HcPdbIsDeclaration(Opcode))
+        {
+            while (Mark < Out.Sites.size() && Out.Sites[Mark].Token <= Token)
+            {
+                if (Out.Sites[Mark].Site != HC_NONE || Site == HC_NONE)
+                    Site = Out.Sites[Mark].Site;
+                Mark++;
+            }
+            Instructions.push_back({ Token * (UINT)sizeof(UINT), Length * (UINT)sizeof(UINT), Site });
+        }
         Token += Length;
     }
+
+    CodeStart = Out.Sites[0].Token * (UINT)sizeof(UINT);
+    if (PatchPhases.empty())
+        ControlEnd = CodeSize;
+}
+
+/* Where the patch function's variables start to be valid: the first instruction of its first phase */
+UINT
+HcPdbBuilder::PatchStart(VOID) const
+{
+    if (PatchPhases.empty() || PatchPhases[0].first == HC_NONE)
+        return CodeStart;
+    return PatchPhases[0].first;
 }
 
 UINT
@@ -1037,6 +1114,8 @@ HcPdbBuilder::EmitFrame(
         Inlinees.PutUint(CountAt, Extra);
     }
 
+    if (Frames[Frame].Site == Ir.PatchCaller)
+        EmitSignatureVariables(Symbols, Function, TRUE);
     EmitLocals(Symbols, Frame);
     for (UINT Child : Frames[Frame].Children)
         EmitFrame(Symbols, Child, Start);
@@ -1046,28 +1125,29 @@ HcPdbBuilder::EmitFrame(
     Symbols.Ushort(HC_CV_S_INLINESITE_END);
 }
 
-/* Byte offsets of the components of a value, one list per signature element it fills */
+/* Byte offsets of the components of a value, one leaf per signature element it fills */
 static VOID
 HcPdbLeaves(
     _In_ const HC_TYPE* Type,
     _In_ UINT Base,
-    _Inout_ std::vector<std::vector<UINT>>& Leaves)
+    _In_ BOOL InArray,
+    _Inout_ std::vector<HC_PDB_LEAF>& Leaves)
 {
+    HC_PDB_LEAF Leaf;
+
+    Leaf.InArray = InArray;
     switch (Type->Shape)
     {
         case HcShapeScalar:
-            Leaves.push_back({ Base });
+            Leaf.Offsets.push_back(Base);
+            Leaves.push_back(Leaf);
             break;
 
         case HcShapeVector:
-        {
-            std::vector<UINT> Leaf;
-
             for (UINT Column = 0; Column < Type->Columns; Column++)
-                Leaf.push_back(Base + Column * 4);
+                Leaf.Offsets.push_back(Base + Column * 4);
             Leaves.push_back(Leaf);
             break;
-        }
 
         case HcShapeMatrix:
         {
@@ -1077,10 +1157,9 @@ HcPdbLeaves(
 
             for (UINT Vector = 0; Vector < Vectors; Vector++)
             {
-                std::vector<UINT> Leaf;
-
+                Leaf.Offsets.clear();
                 for (UINT Item = 0; Item < Length; Item++)
-                    Leaf.push_back(Base + (Vector * Length + Item) * 4);
+                    Leaf.Offsets.push_back(Base + (Vector * Length + Item) * 4);
                 Leaves.push_back(Leaf);
             }
             break;
@@ -1091,7 +1170,7 @@ HcPdbLeaves(
             UINT Stride = HcPdbTightSize(Type->Element);
 
             for (UINT Index = 0; Index < Type->Count; Index++)
-                HcPdbLeaves(Type->Element, Base + Index * Stride, Leaves);
+                HcPdbLeaves(Type->Element, Base + Index * Stride, TRUE, Leaves);
             break;
         }
 
@@ -1101,7 +1180,7 @@ HcPdbLeaves(
 
             for (const HC_FIELD& Field : Type->Struct->Fields)
             {
-                HcPdbLeaves(Field.Type, Base + Offset, Leaves);
+                HcPdbLeaves(Field.Type, Base + Offset, InArray, Leaves);
                 Offset += HcPdbTightSize(Field.Type);
             }
             break;
@@ -1112,12 +1191,15 @@ HcPdbLeaves(
     }
 }
 
-/* Compute shader thread ids live in registers the debug information numbers below zero */
+/* System values in registers outside the signature; the indexed ones count from negative register numbers */
 static BOOL
 HcPdbSpecialRegister(
     _In_ const std::string& Semantic,
+    _In_ CHAR Stage,
+    _In_ BOOL Output,
     _Out_ UINT* RegisterType,
-    _Out_ UINT* Index)
+    _Out_ UINT* Index,
+    _Out_ UINT* Indices)
 {
     std::string Name = Semantic;
 
@@ -1126,6 +1208,23 @@ HcPdbSpecialRegister(
 
     *RegisterType = 0;
     *Index = 0;
+    *Indices = 1;
+    if (Output)
+    {
+        *Indices = 0;
+        if (Stage != 'p')
+            return FALSE;
+        if (Name == "SV_DEPTH")
+            *RegisterType = D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH;
+        else if (Name == "SV_COVERAGE")
+            *RegisterType = D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK;
+        else if (Name == "SV_DEPTHGREATEREQUAL")
+            *RegisterType = D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL;
+        else if (Name == "SV_DEPTHLESSEQUAL")
+            *RegisterType = D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL;
+        return *RegisterType != 0;
+    }
+
     if (Name == "SV_DISPATCHTHREADID")
         *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID, *Index = (UINT)-80;
     else if (Name == "SV_GROUPID")
@@ -1134,6 +1233,20 @@ HcPdbSpecialRegister(
         *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP, *Index = (UINT)-96;
     else if (Name == "SV_GROUPINDEX")
         *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED, *Index = (UINT)-128;
+    else if (Name == "SV_OUTPUTCONTROLPOINTID")
+        *RegisterType = D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID, *Index = (UINT)-48;
+    else if (Name == "SV_DOMAINLOCATION")
+        *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT, *Index = (UINT)-64;
+    else if (Name == "SV_GSINSTANCEID")
+        *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID, *Index = (UINT)-160;
+    else if (Name == "SV_COVERAGE" && Stage == 'p')
+        *RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK, *Index = (UINT)-144;
+    else if (Name == "SV_PRIMITIVEID" && Stage != 'p')
+    {
+        /* Geometry shaders name vPrim without an index */
+        *RegisterType = D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID, *Index = (UINT)-32;
+        *Indices = Stage == 'g' ? 0 : 1;
+    }
     return *RegisterType != 0;
 }
 
@@ -1157,7 +1270,7 @@ HcPdbBuilder::EmitVariable(
     Symbols.Uint(Type);
     Symbols.Ushort(Aggregate ? Flags | 0x8 : Flags);
     Symbols.String(Name);
-    Symbols.Data.resize(Symbols.Data.size() + 30, 0);
+    Symbols.Data.resize(Symbols.Data.size() + 29, 0);
     Symbols.PadTo4(FALSE);
     Symbols.PutUshort(Start, Symbols.Size() - Start - 2);
 
@@ -1184,132 +1297,423 @@ HcPdbBuilder::EmitVariable(
     }
 }
 
-/* Entry point parameters and return value sit in signature registers for the whole program */
-VOID
-HcPdbBuilder::EmitSignatureVariables(
-    _Inout_ HcCvBuffer& Symbols)
+/* The domain shader inputs that do not come from the patch constants */
+static BOOL
+HcPdbLocationOrPrimitive(
+    _In_ const std::string& Semantic)
 {
-    UINT NextInput = 0;
-    UINT NextOutput = 0;
-    UINT Length = CodeSize - CodeStart;
-    BOOL Usable = Target.Stage == 'v' || Target.Stage == 'p' || Target.Stage == 'c' || Target.Stage == 'g';
+    std::string Name = Semantic;
 
-    auto Place = [&](const HC_TYPE* Type, BOOL Output, std::vector<HC_PDB_PIECE_RANGE>& Pieces, UINT Vertex,
-                     UINT Base) {
-        std::vector<std::vector<UINT>> Leaves;
-        const std::vector<HC_IR_ELEMENT>& Elements = Output ? Ir.Outputs : Ir.Inputs;
-        UINT& Next = Output ? NextOutput : NextInput;
+    for (CHAR& Letter : Name)
+        Letter = (CHAR)toupper((UCHAR)Letter);
+    return Name == "SV_DOMAINLOCATION" || Name == "SV_PRIMITIVEID";
+}
 
-        HcPdbLeaves(Type, Base, Leaves);
-        for (UINT LeafIndex = 0; LeafIndex < Leaves.size(); LeafIndex++)
+/* Pieces of one value read from or written to signature registers, in the order the reference lists them:
+   plain members first, then members of arrays, then special registers */
+BOOL
+HcPdbBuilder::PlaceSignature(
+    _In_ const HC_TYPE* Type,
+    _In_ const std::vector<HC_IR_ELEMENT>& Elements,
+    _Inout_ UINT& Next,
+    _In_ UINT RegisterType,
+    _In_ BOOL Output,
+    _In_ UINT Vertex,
+    _In_ UINT Base,
+    _In_ UINT Start,
+    _In_ UINT Length,
+    _Inout_ std::vector<HC_PDB_PIECE_RANGE>& Pieces)
+{
+    std::vector<HC_PDB_LEAF> Leaves;
+    std::vector<HC_PDB_PIECE_RANGE> Groups[3];
+
+    HcPdbLeaves(Type, Base, FALSE, Leaves);
+    for (const HC_PDB_LEAF& Leaf : Leaves)
+    {
+        const HC_IR_ELEMENT* Element;
+        UINT Special;
+        UINT SpecialIndex;
+        UINT Indices;
+        BOOL IsSpecial;
+
+        if (Next >= Elements.size())
+            return FALSE;
+
+        Element = &Elements[Next++];
+        IsSpecial = HcPdbSpecialRegister(Element->Name, Target.Stage, Output, &Special, &SpecialIndex, &Indices);
+        if (!IsSpecial && (Element->Special || Element->Register == HC_NONE))
+            continue;
+
+        for (UINT Index = 0; Index < Leaf.Offsets.size(); Index++)
         {
-            const std::vector<UINT>& Leaf = Leaves[LeafIndex];
-            const HC_IR_ELEMENT* Element;
+            HC_PDB_PIECE_RANGE Piece;
 
-            if (Next >= Elements.size())
+            Piece.RegisterType = RegisterType;
+            Piece.Register = Element->Register;
+            Piece.Component = Element->FirstComponent + Index;
+            Piece.Index = Piece.Register * 16 + Piece.Component * 4;
+            Piece.Vertex = Vertex;
+            if (IsSpecial)
             {
-                Usable = FALSE;
-                return;
+                Piece.RegisterType = Special;
+                Piece.Register = Special;
+                Piece.Index = SpecialIndex + Index * 4;
+                Piece.Indices = Indices;
             }
+            Piece.Offset = Leaf.Offsets[Index];
+            Piece.Start = Start;
+            Piece.Length = Length;
+            Groups[IsSpecial ? 2 : Leaf.InArray ? 1 : 0].push_back(Piece);
+        }
+    }
 
-            Element = &Elements[Next++];
-            for (UINT Index = 0; Index < Leaf.size(); Index++)
+    for (const std::vector<HC_PDB_PIECE_RANGE>& Group : Groups)
+        Pieces.insert(Pieces.end(), Group.begin(), Group.end());
+    return TRUE;
+}
+
+/* Patch constants by the phase that writes them, then each write of an output register until its phase ends */
+VOID
+HcPdbBuilder::PatchReturnPieces(
+    _In_ const HC_TYPE* Type,
+    _Inout_ std::vector<HC_PDB_PIECE_RANGE>& Pieces)
+{
+    std::vector<HC_PDB_LEAF> Leaves;
+    std::set<std::pair<UINT, UINT>> Any;
+    UINT Start = PatchStart();
+
+    HcPdbLeaves(Type, 0, FALSE, Leaves);
+
+    /* Components no phase writes stay in their output registers */
+    for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+    {
+        for (UINT Instance = 0; Instance < std::max<UINT>(Write.Count, 1); Instance++)
+            Any.emplace(Write.Element + Instance, Write.Component);
+    }
+    for (UINT Item = 0; Item < Leaves.size() && Item < Ir.Patch.size(); Item++)
+    {
+        const HC_IR_ELEMENT& Element = Ir.Patch[Item];
+
+        for (UINT Component = 0; Component < Leaves[Item].Offsets.size() && Element.Register != HC_NONE; Component++)
+        {
+            HC_PDB_PIECE_RANGE Piece;
+
+            if (Any.count({ Item, Component }))
+                continue;
+            Piece.RegisterType = D3D10_SB_OPERAND_TYPE_OUTPUT;
+            Piece.Register = Element.Register;
+            Piece.Component = Element.FirstComponent + Component;
+            Piece.Index = Piece.Register * 16 + Piece.Component * 4;
+            Piece.Offset = Leaves[Item].Offsets[Component];
+            Piece.Start = Start;
+            Piece.Length = CodeSize - Start;
+            Pieces.push_back(Piece);
+        }
+    }
+
+    for (UINT PhaseIndex = 0; PhaseIndex < PatchPhases.size(); PhaseIndex++)
+    {
+        std::vector<std::pair<UINT, UINT>> Written;
+
+        if (Ir.Phases.empty())
+        {
+            if (PhaseIndex == 0)
             {
+                for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+                {
+                    for (UINT Instance = 0; Instance < std::max<UINT>(Write.Count, 1); Instance++)
+                        Written.emplace_back(Write.Element + Instance, Write.Component);
+                }
+            }
+        }
+        else if (PhaseIndex < Ir.Phases.size())
+        {
+            for (UINT WriteIndex : Ir.Phases[PhaseIndex].Writes)
+            {
+                const HC_IR_OUTPUT& Write = Ir.PatchWrites[WriteIndex];
+
+                for (UINT Instance = 0; Instance < std::max<UINT>(Write.Count, 1); Instance++)
+                    Written.emplace_back(Write.Element + Instance, Write.Component);
+            }
+        }
+
+        std::sort(Written.begin(), Written.end(), [&](const std::pair<UINT, UINT>& Left, const std::pair<UINT, UINT>& Right) {
+            UINT LeftKey = Ir.Patch[Left.first].Register * 4 + Ir.Patch[Left.first].FirstComponent + Left.second;
+            UINT RightKey = Ir.Patch[Right.first].Register * 4 + Ir.Patch[Right.first].FirstComponent + Right.second;
+
+            return LeftKey < RightKey;
+        });
+        Written.erase(std::unique(Written.begin(), Written.end()), Written.end());
+
+        for (const std::pair<UINT, UINT>& Item : Written)
+        {
+            const HC_IR_ELEMENT& Element = Ir.Patch[Item.first];
+            HC_PDB_PIECE_RANGE Piece;
+
+            if (Item.first >= Leaves.size() || Item.second >= Leaves[Item.first].Offsets.size() ||
+                Element.Register == HC_NONE)
+            {
+                continue;
+            }
+            Piece.RegisterType = D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT;
+            Piece.Register = Element.Register;
+            Piece.Component = Element.FirstComponent + Item.second;
+            Piece.Index = Piece.Register * 16 + Piece.Component * 4;
+            Piece.Offset = Leaves[Item.first].Offsets[Item.second];
+            Piece.Start = Start;
+            Piece.Length = CodeSize - Start;
+            Pieces.push_back(Piece);
+        }
+    }
+
+    /* Writes to an output register by immediate index */
+    for (const HC_PDB_INSTRUCTION& Instruction : Instructions)
+    {
+        UINT Token = Instruction.Offset / sizeof(UINT);
+        UINT Operand;
+        UINT Register;
+        UINT Mask;
+        UINT End = HC_NONE;
+
+        for (const std::pair<UINT, UINT>& Phase : PatchPhases)
+        {
+            if (Instruction.Offset >= Phase.first && Instruction.Offset < Phase.second)
+                End = Phase.second;
+        }
+        if (End == HC_NONE || Instruction.Size < 12)
+            continue;
+
+        while (Token < Out.Tokens.size() && (Out.Tokens[Token] & 0x80000000))
+            Token++;
+        Token++;
+        if (Token + 1 >= Out.Tokens.size())
+            continue;
+        Operand = Out.Tokens[Token];
+        if (DECODE_D3D10_SB_OPERAND_TYPE(Operand) != D3D10_SB_OPERAND_TYPE_OUTPUT ||
+            DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(Operand) != D3D10_SB_OPERAND_INDEX_1D ||
+            DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, Operand) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
+            DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(Operand) != D3D10_SB_OPERAND_4_COMPONENT ||
+            DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(Operand) != D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE)
+        {
+            continue;
+        }
+        if (Operand & 0x80000000)
+            Token++;
+        Register = Out.Tokens[Token + 1];
+        Mask = DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(Operand) >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT;
+
+        for (UINT Component = 0; Component < 4; Component++)
+        {
+            if (!(Mask & (1u << Component)))
+                continue;
+            for (UINT Item = 0; Item < Ir.Patch.size() && Item < Leaves.size(); Item++)
+            {
+                const HC_IR_ELEMENT& Element = Ir.Patch[Item];
                 HC_PDB_PIECE_RANGE Piece;
 
-                Piece.RegisterType = Output ? D3D10_SB_OPERAND_TYPE_OUTPUT : D3D10_SB_OPERAND_TYPE_INPUT;
-                Piece.Register = Element->Register;
-                Piece.Component = Element->FirstComponent + Index;
-                Piece.Index = Piece.Register * 16 + Piece.Component * 4;
-                Piece.Vertex = Vertex;
-                if (Element->Special)
+                if (Element.Register != Register || Component < Element.FirstComponent ||
+                    Component - Element.FirstComponent >= Leaves[Item].Offsets.size())
                 {
-                    if (!HcPdbSpecialRegister(Element->Name, &Piece.RegisterType, &Piece.Index))
-                        break;
-                    Piece.Register = Piece.RegisterType;
-                    Piece.Index += Index * 4;
+                    continue;
                 }
-                else if (Element->Register == HC_NONE)
-                {
-                    break;
-                }
-                Piece.Offset = Leaf[Index];
-                Piece.Start = CodeStart;
-                Piece.Length = Length;
+                Piece.RegisterType = D3D10_SB_OPERAND_TYPE_OUTPUT;
+                Piece.Register = Register;
+                Piece.Component = Component;
+                Piece.Index = Register * 16 + Component * 4;
+                Piece.Offset = Leaves[Item].Offsets[Component - Element.FirstComponent];
+                Piece.Start = Instruction.Offset + Instruction.Size;
+                Piece.Length = End - Piece.Start;
                 Pieces.push_back(Piece);
             }
         }
+    }
+}
+
+/* Parameters and the return value of the entry point, or of a hull shader's patch function, sit in
+   signature registers while their function runs */
+VOID
+HcPdbBuilder::EmitSignatureVariables(
+    _Inout_ HcCvBuffer& Symbols,
+    _In_ const HC_FUNCTION* Function,
+    _In_ BOOL PatchFunction)
+{
+    UINT Start = PatchFunction ? PatchStart() : CodeStart;
+    UINT Length = CodeSize - Start;
+    UINT NextInput = PatchFunction ? EntryInputs : 0;
+    UINT NextOutput = 0;
+    UINT NextPatch = 0;
+    UINT Count = (UINT)Function->Parameters.size();
+    std::vector<std::vector<HC_PDB_PIECE_RANGE>> PerParameter(Count);
+    std::vector<UINT> Rank(Count, HC_NONE);
+    std::vector<HC_PDB_PIECE_RANGE> Returned;
+    BOOL Usable = strchr("vpcghd", Target.Stage) != nullptr;
+    BOOL Hull = Target.Stage == 'h' || Target.Stage == 'd';
+
+    auto IsPatch = [](const HC_TYPE* Type) {
+        return Type->Shape == HcShapeObject && (Type->Object == HcObjectInputPatch || Type->Object == HcObjectOutputPatch);
+    };
+    auto IsStream = [](const HC_TYPE* Type) {
+        return Type->Shape == HcShapeObject && Type->Object >= HcObjectPointStream && Type->Object <= HcObjectTriangleStream;
     };
 
-    if (!Usable)
+    if (!Usable || (PatchFunction && !EntryPlaced))
         return;
 
-    /* The return value fills the first outputs, out parameters follow */
+    /* Control points first, the way lowering made their elements */
+    for (UINT Index = 0; Index < Count && Usable && Hull; Index++)
     {
-        std::vector<HC_PDB_PIECE_RANGE> Ignored;
+        const HC_VARIABLE* Parameter = Function->Parameters[Index];
+        const HC_TYPE* Type = Parameter->Type;
+        BOOL OutputPatch = Type->Object == HcObjectOutputPatch;
+        const std::vector<HC_IR_ELEMENT>& Elements = PatchFunction && OutputPatch ? Ir.Outputs : Ir.Inputs;
+        UINT RegisterType = PatchFunction ? (OutputPatch ? D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT
+                                                         : D3D11_SB_OPERAND_TYPE_INPUT_CONTROL_POINT)
+                            : Target.Stage == 'd' ? D3D11_SB_OPERAND_TYPE_INPUT_CONTROL_POINT
+                                                  : D3D10_SB_OPERAND_TYPE_INPUT;
+        UINT First = PatchFunction ? 0 : NextInput;
+        UINT Last = First;
 
-        if (Entry->ReturnType->Shape != HcShapeVoid)
-            Place(Entry->ReturnType, TRUE, Ignored, HC_NONE, 0);
-    }
-
-    /* Geometry shader output streams come first */
-    for (const HC_VARIABLE* Parameter : Entry->Parameters)
-    {
-        std::vector<HC_PDB_PIECE_RANGE> Pieces(1);
-        HC_OBJECT Object = Parameter->Type->Object;
-
-        if (Parameter->Type->Shape != HcShapeObject || Object < HcObjectPointStream || Object > HcObjectTriangleStream)
+        if (!IsPatch(Type))
             continue;
-        Pieces[0].RegisterType = D3D11_SB_OPERAND_TYPE_STREAM;
-        Pieces[0].Register = 0;
-        Pieces[0].Component = 0;
-        Pieces[0].Index = Parameter->Semantic.Index;
-        Pieces[0].Offset = 0;
-        Pieces[0].Start = CodeStart;
-        Pieces[0].Length = Length;
-        EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x1, FALSE, Pieces);
+        /* Without a control point phase the patch function reads the input control points instead */
+        if (PatchFunction && OutputPatch && !ControlPhase)
+            continue;
+        Rank[Index] = 4;
+        for (UINT Point = 0; Point < Type->Samples && Usable; Point++)
+        {
+            Last = First;
+            Usable = PlaceSignature(Type->Inner, Elements, Last, RegisterType, FALSE, Point,
+                                    Point * HcPdbTightSize(Type->Inner), Start, Length, PerParameter[Index]);
+        }
+        if (!PatchFunction)
+            NextInput = Last;
     }
 
-    for (const HC_VARIABLE* Parameter : Entry->Parameters)
+    for (UINT Index = 0; Index < Count && Usable; Index++)
     {
-        std::vector<HC_PDB_PIECE_RANGE> Pieces;
+        const HC_VARIABLE* Parameter = Function->Parameters[Index];
+        const HC_TYPE* Type = Parameter->Type;
         BOOL Output = (Parameter->Storage & HC_STORE_OUT) && !(Parameter->Storage & HC_STORE_IN);
 
-        if (Parameter->Type->Shape == HcShapeObject || (Parameter->Storage & HC_STORE_UNIFORM))
+        if (IsPatch(Type) || (Parameter->Storage & HC_STORE_UNIFORM))
             continue;
-        if (Target.Stage == 'g' && Parameter->Type->Shape == HcShapeArray && (Parameter->Storage & HC_STORE_PRIMITIVE))
+
+        if (IsStream(Type))
+        {
+            HC_PDB_PIECE_RANGE Piece;
+
+            Rank[Index] = 3;
+            Piece.RegisterType = D3D11_SB_OPERAND_TYPE_STREAM;
+            Piece.Register = 0;
+            Piece.Component = 0;
+            Piece.Index = Parameter->Semantic.Index;
+            Piece.Offset = 0;
+            Piece.Start = Start;
+            Piece.Length = Length;
+            PerParameter[Index].push_back(Piece);
+            continue;
+        }
+        if (Type->Shape == HcShapeObject)
+            continue;
+
+        if (Target.Stage == 'g' && Type->Shape == HcShapeArray && (Parameter->Storage & HC_STORE_PRIMITIVE))
         {
             UINT First = NextInput;
 
             /* Every vertex reads the same elements */
-            for (UINT Vertex = 0; Vertex < Parameter->Type->Count && Usable; Vertex++)
+            Rank[Index] = 4;
+            for (UINT Vertex = 0; Vertex < Type->Count && Usable; Vertex++)
             {
                 NextInput = First;
-                Place(Parameter->Type->Element, FALSE, Pieces, Vertex, Vertex * HcPdbTightSize(Parameter->Type->Element));
+                Usable = PlaceSignature(Type->Element, Ir.Inputs, NextInput, D3D10_SB_OPERAND_TYPE_INPUT, FALSE, Vertex,
+                                        Vertex * HcPdbTightSize(Type->Element), Start, Length, PerParameter[Index]);
             }
+            continue;
         }
-        else
+
+        Rank[Index] = Output ? 2 : 0;
+        if (Output)
+            continue;
+        if (Target.Stage == 'd' && !PatchFunction && !HcPdbLocationOrPrimitive(Parameter->Semantic.Name))
         {
-            Place(Parameter->Type, Output, Pieces, HC_NONE, 0);
+            /* Domain shader patch constants come in through vpc */
+            Usable = PlaceSignature(Type, Ir.Patch, NextPatch, D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT, FALSE, HC_NONE, 0,
+                                    Start, Length, PerParameter[Index]);
+            continue;
         }
-        if (!Usable)
-            return;
-        EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x1, Parameter->Type->Shape != HcShapeScalar, Pieces);
+        Usable = PlaceSignature(Type, Ir.Inputs, NextInput, D3D10_SB_OPERAND_TYPE_INPUT, FALSE, HC_NONE, 0, Start, Length,
+                                PerParameter[Index]);
+    }
+    if (!Usable)
+        return;
+    if (!PatchFunction)
+    {
+        EntryInputs = NextInput;
+        EntryPlaced = TRUE;
     }
 
-    if (Entry->ReturnType->Shape != HcShapeVoid)
+    /* The return value fills the first outputs, out parameters follow */
+    if (PatchFunction)
     {
-        std::vector<HC_PDB_PIECE_RANGE> Pieces;
+        PatchReturnPieces(Function->ReturnType, Returned);
+    }
+    else if (Function->ReturnType->Shape != HcShapeVoid)
+    {
+        BOOL ControlPoints = Target.Stage == 'h';
+        UINT OutputLength = ControlPoints && ControlPhase ? ControlEnd - Start : Length;
 
-        NextOutput = 0;
-        Place(Entry->ReturnType, TRUE, Pieces, HC_NONE, 0);
+        if (!PlaceSignature(Function->ReturnType, Ir.Outputs, NextOutput, D3D10_SB_OPERAND_TYPE_OUTPUT, TRUE, HC_NONE, 0,
+                            Start, OutputLength, Returned))
+        {
+            return;
+        }
 
-        /* The return value lists its output registers last to first */
-        std::stable_sort(Pieces.begin(), Pieces.end(), [](const HC_PDB_PIECE_RANGE& Left, const HC_PDB_PIECE_RANGE& Right) {
-            return Left.Register > Right.Register;
-        });
-        EmitVariable(Symbols, "<" + Entry->Name + " return value>", Modified(TypeOf(Entry->ReturnType), HC_CV_MOD_CONST),
-                     0x80, Entry->ReturnType->Shape != HcShapeScalar, Pieces);
+        /* The return value lists its output registers last to first, except a hull shader that only passes its
+           control points through */
+        if (!ControlPoints || ControlPhase)
+        {
+            std::stable_sort(Returned.begin(), Returned.end(), [](const HC_PDB_PIECE_RANGE& Left, const HC_PDB_PIECE_RANGE& Right) {
+                return Left.Register > Right.Register;
+            });
+        }
+    }
+    for (UINT Index = 0; Index < Count && !PatchFunction; Index++)
+    {
+        const HC_VARIABLE* Parameter = Function->Parameters[Index];
+
+        if (Rank[Index] != 2)
+            continue;
+        if (!PlaceSignature(Parameter->Type, Ir.Outputs, NextOutput, D3D10_SB_OPERAND_TYPE_OUTPUT, TRUE, HC_NONE, 0, Start,
+                            Length, PerParameter[Index]))
+        {
+            return;
+        }
+    }
+
+    /* Inputs, the return value, outputs, streams, then vertices and control points */
+    for (UINT Pass = 0; Pass < 5; Pass++)
+    {
+        if (Pass == 1)
+        {
+            if (Function->ReturnType->Shape != HcShapeVoid)
+            {
+                EmitVariable(Symbols, "<" + Function->Name + " return value>",
+                             Modified(TypeOf(Function->ReturnType), HC_CV_MOD_CONST), 0x80,
+                             Function->ReturnType->Shape != HcShapeScalar, Returned);
+            }
+            continue;
+        }
+        for (UINT Index = 0; Index < Count; Index++)
+        {
+            const HC_VARIABLE* Parameter = Function->Parameters[Index];
+            BOOL Aggregate = Parameter->Type->Shape != HcShapeScalar;
+
+            if (Rank[Index] != Pass)
+                continue;
+            if (Rank[Index] == 3)
+                Aggregate = FALSE;
+            EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x1, Aggregate, PerParameter[Index]);
+        }
     }
 }
 
@@ -1515,6 +1919,22 @@ HcPdbBuilder::BuildLocals(VOID)
                 if (Next.Offset == Piece.Offset && Piece.Start + Piece.Length > Next.Start)
                     Piece.Length = Next.Start - Piece.Start;
             }
+
+            /* A new value in the same register right where the old one ends is one location */
+            for (UINT Index = 0; Index + 1 < Local.Pieces.size();)
+            {
+                HC_PDB_PIECE_RANGE& Piece = Local.Pieces[Index];
+                const HC_PDB_PIECE_RANGE& Next = Local.Pieces[Index + 1];
+
+                if (Next.Offset == Piece.Offset && Next.RegisterType == Piece.RegisterType && Next.Index == Piece.Index &&
+                    Piece.Start + Piece.Length == Next.Start)
+                {
+                    Piece.Length += Next.Length;
+                    Local.Pieces.erase(Local.Pieces.begin() + Index + 1);
+                    continue;
+                }
+                Index++;
+            }
         }
     }
 }
@@ -1631,7 +2051,7 @@ HcPdbBuilder::BuildSymbols(VOID)
     Symbols.PadTo4(FALSE);
     Symbols.PutUshort(Procedure, Symbols.Size() - Procedure - 2);
 
-    EmitSignatureVariables(Symbols);
+    EmitSignatureVariables(Symbols, Entry, FALSE);
     EmitLocals(Symbols, 0);
     for (UINT Child : Frames[0].Children)
         EmitFrame(Symbols, Child, Procedure);

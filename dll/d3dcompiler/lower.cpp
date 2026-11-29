@@ -7852,6 +7852,7 @@ HcLowerer::LowerPatchFunction(
     HC_FUNCTION* Function = nullptr;
     HC_FRAME Frame;
     HC_VALUES Result;
+    UINT EntryReturn;
 
     for (HC_FUNCTION* Candidate : Program.Functions)
     {
@@ -7938,6 +7939,15 @@ HcLowerer::LowerPatchFunction(
     CallStack.clear();
     CallStack.push_back(Function);
 
+    /* Debug information sees the patch function as a call at the end of the entry point */
+    EntryReturn = Ir.ReturnSite;
+    HcSiteAtEnd(Ir, Entry->Body);
+    Ir.PatchCaller = Ir.Site;
+    Ir.Site = HC_NONE;
+    Ir.SiteCaller = Ir.PatchCaller;
+    Ir.SiteFunction = Function;
+    Ir.ReturnSite = HC_NONE;
+
     if (!PatchParameters(Function, TRUE))
         return;
 
@@ -7967,6 +7977,10 @@ HcLowerer::LowerPatchFunction(
 
     Result = State.Env[Frame.ValueKey];
     PatchReturn = nullptr;
+    Ir.PatchReturnSite = Ir.ReturnSite;
+    Ir.ReturnSite = EntryReturn;
+    Ir.SiteCaller = HC_NONE;
+    Ir.SiteFunction = Entry;
 
     /* What is returned is the stored value, not a read of it */
     for (UINT& Value : Result)
