@@ -62,7 +62,7 @@ BOOL
 HcVersionKnowsTarget(
     _In_z_ PCSTR Name);
 
-/* Intrinsic functions that appeared after d3dcompiler_33 are unknown names before their version */
+/* Intrinsic functions and methods that appeared after d3dcompiler_33 are unknown names before their version */
 BOOL
 HcVersionHasIntrinsic(
     _In_z_ PCSTR Name);

@@ -1427,7 +1427,7 @@ HcParser::MakeMethod(
 
     for (const auto& Entry : HcMethods)
     {
-        if (Name == Entry.Name)
+        if (Name == Entry.Name && HcVersionHasIntrinsic(Entry.Name))
         {
             Method = Entry.Method;
             break;

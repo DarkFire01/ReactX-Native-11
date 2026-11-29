@@ -61,6 +61,7 @@ public:
     BOOL AcceptWord(_In_z_ PCSTR Text);
     BOOL ExpectPunct(_In_z_ PCSTR Text);
     VOID SyntaxError(VOID);
+    VOID UnknownTypeError(_In_ BOOL Local);
     HC_LOCATION Here(VOID);
     HC_LOCATION SpanFrom(_In_ const HC_LOCATION& Start) const;
     HC_LOCATION SpanAt(_In_ const HC_LOCATION& Start, _In_ const HC_LOCATION& Point) const;

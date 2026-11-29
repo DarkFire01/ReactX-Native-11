@@ -193,6 +193,44 @@ HcParser::SyntaxError(VOID)
     Fatal = TRUE;
 }
 
+/*
+ * A declaration that starts with a name that is no type. From d3dcompiler_42 on the name is reported, locals
+ * report the declared name as well; earlier versions fail on the token after it.
+ */
+VOID
+HcParser::UnknownTypeError(
+    _In_ BOOL Local)
+{
+    const HC_TOKEN& Token = Peek();
+    const HC_TOKEN& Next = Peek(1);
+    HC_LOCATION Where;
+
+    if (HcVersion.Number >= 42)
+    {
+        Where = Token.Location;
+        Diag.Error(&Where, 3000, "unrecognized identifier '%s'", Token.Text.c_str());
+        if (Local && Next.Kind == HcTokenIdentifier)
+        {
+            Where = Next.Location;
+            Diag.Error(&Where, 3000, "unrecognized identifier '%s'", Next.Text.c_str());
+        }
+        Fatal = TRUE;
+        return;
+    }
+
+    Advance();
+    if (HcVersion.Number >= 37 && Next.Kind == HcTokenIdentifier)
+    {
+        Where = Next.Location;
+        Where.EndLine = Where.Line;
+        Where.EndColumn = Where.Column;
+        Diag.Error(&Where, 3000, "invalid target or usage string");
+        Fatal = TRUE;
+        return;
+    }
+    SyntaxError();
+}
+
 HC_LOCATION
 HcParser::Here(VOID)
 {
@@ -301,6 +339,9 @@ HcParseBaseName(
     {
         size_t Size = strlen(Entry.Name);
 
+        /* Minimum precision types came with d3dcompiler_47 */
+        if (Entry.Base >= HcBaseMin16Float && Entry.Base <= HcBaseMin16Uint && HcVersion.Number < 46)
+            continue;
         if (Name.compare(0, Size, Entry.Name) == 0)
         {
             *Base = Entry.Base;
@@ -368,8 +409,13 @@ HcObjectFromName(
 
     for (const auto& Entry : Objects)
     {
-        if (Name == Entry.Name)
-            return Entry.Object;
+        if (Name != Entry.Name)
+            continue;
+
+        /* Structured, raw and unordered access objects are names d3dcompiler_40 introduced */
+        if (Entry.Object >= HcObjectStructuredBuffer && Entry.Object <= HcObjectConsumeStructuredBuffer && HcVersion.Number < 40)
+            return HcObjectNone;
+        return Entry.Object;
     }
 
     return HcObjectNone;
@@ -554,8 +600,15 @@ HcParser::ParseDeclSpec(
 
     if (!IsTypeStart(0))
     {
-        if (Required)
+        if (Required && Peek().Kind == HcTokenIdentifier && Lookup(Peek().Text) == nullptr &&
+            (Peek(1).Kind == HcTokenIdentifier || IsPunct("<", 1)))
+        {
+            UnknownTypeError(FALSE);
+        }
+        else if (Required)
+        {
             SyntaxError();
+        }
         return FALSE;
     }
 
@@ -1896,6 +1949,25 @@ HcIsStorageStart(
     return Token.Kind == HcTokenIdentifier && HcStorageWord(Token.Text, &Storage, &Modifier);
 }
 
+/* Words that start statements or are reserved, never a type name */
+static BOOL
+HcIsPlainName(
+    _In_ const std::string& Word)
+{
+    static const PCSTR Reserved[] = {
+        "else", "case", "default", "typedef", "register", "packoffset", "in", "out", "inout", "true", "false",
+        "asm", "asm_fragment", "technique", "technique10", "technique11", "pass", "inline", "extern", "return",
+        "break", "continue", "discard", "do", "for", "if", "switch", "while", "sizeof",
+    };
+
+    for (PCSTR Name : Reserved)
+    {
+        if (Word == Name)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 HC_STMT*
 HcParser::ParseStatement(VOID)
 {
@@ -2229,6 +2301,14 @@ HcParser::ParseStatement(VOID)
             }
         }
         return Statement;
+    }
+
+    /* An unknown name followed by another name is a declaration of an unknown type */
+    if (Peek().Kind == HcTokenIdentifier && Peek(1).Kind == HcTokenIdentifier && !IsTypeStart(0) && !HcIsStorageStart(Peek()) &&
+        Lookup(Peek().Text) == nullptr && HcIsPlainName(Peek().Text))
+    {
+        UnknownTypeError(TRUE);
+        return nullptr;
     }
 
     if (IsTypeStart(0) || HcIsStorageStart(Peek()))

@@ -506,7 +506,16 @@ HcRdefWriter::Build(VOID)
         }
 
         Chunk.Put(Record, SharedString(Bindings[Index].Name));
-        Chunk.Put(Record + 4, Bindings[Index].Type);
+        /* d3dcompiler_40 and 41 number append and consume buffers two higher, as the beta headers did */
+        if (HcVersion.Number <= 41 &&
+            (Bindings[Index].Type == D3D_SIT_UAV_APPEND_STRUCTURED || Bindings[Index].Type == D3D_SIT_UAV_CONSUME_STRUCTURED))
+        {
+            Chunk.Put(Record + 4, Bindings[Index].Type + 2);
+        }
+        else
+        {
+            Chunk.Put(Record + 4, Bindings[Index].Type);
+        }
         Chunk.Put(Record + 8, Bindings[Index].Return);
         Chunk.Put(Record + 12, Bindings[Index].Dimension);
         Chunk.Put(Record + 16, Bindings[Index].Samples);

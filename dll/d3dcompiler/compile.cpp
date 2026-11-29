@@ -204,14 +204,14 @@ HcCheckBufferBanks(
     return TRUE;
 }
 
-/* d3dcompiler_40 allows UAVs in pixel and compute shaders only, declared ones count even when unused */
+/* d3dcompiler_40 allows UAVs in ps_5_0 and compute shaders only, declared ones count even when unused */
 static BOOL
 HcCheckStageUavs(
     _In_ const HcProgram& Program,
     _In_ const HC_TARGET& Target,
     _Inout_ HcDiagnostics& Diag)
 {
-    if (HcVersion.Number != 40 || Target.Stage == 'p' || Target.Stage == 'c')
+    if (HcVersion.Number != 40 || Target.Stage == 'c' || (Target.Stage == 'p' && Target.Major >= 5))
         return TRUE;
 
     for (const HC_VARIABLE* Variable : Program.Globals)

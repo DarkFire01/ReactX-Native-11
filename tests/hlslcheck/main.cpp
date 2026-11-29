@@ -193,6 +193,8 @@ static ComPtr<ID3D11DeviceContext> HkContext;
 static D3D_FEATURE_LEVEL HkLevel;
 static PFN_D3D11_CREATE_DEVICE HkCreateDevice;
 static BOOL HkVerbose;
+/* Compiles the vertex shaders that feed pixel shaders; System32 47 when the reference is an older version */
+static pD3DCompile HkFeederCompile;
 static BOOL HkWarp;
 static UINT HkTestFlagsXor;
 
@@ -2604,7 +2606,7 @@ HkBuildFeeder(
     if (!HkFeederSource(Consumer, ConsumerCode, &Source, Failure))
         return FALSE;
 
-    hr = HkRef.Compile(Source.data(), Source.size(), "hlslcheck_feeder", nullptr, nullptr, "main",
+    hr = HkFeederCompile(Source.data(), Source.size(), "hlslcheck_feeder", nullptr, nullptr, "main",
                        HkLevel >= D3D_FEATURE_LEVEL_11_0 ? "vs_5_0" : "vs_4_0", 0, 0,
                        Feeder->ReleaseAndGetAddressOf(), &Errors);
     if (FAILED(hr))
@@ -4218,6 +4220,8 @@ wmain(
         return 2;
     }
 
+    HkFeederCompile = HkRef.Compile;
+
     /* Older reference compilers reflect through other interfaces: reflect and disassemble with System32's 47 */
     GetModuleFileNameW(HkRef.Module, Helper, _countof(Helper));
     if (wcslen(Helper) < 18 || _wcsicmp(Helper + wcslen(Helper) - 18, L"d3dcompiler_47.dll") != 0)
@@ -4231,6 +4235,7 @@ wmain(
         }
         HkRef.Reflect = reinterpret_cast<PFN_HK_REFLECT>(GetProcAddress(Current, "D3DReflect"));
         HkRef.Disassemble = reinterpret_cast<pD3DDisassemble>(GetProcAddress(Current, "D3DDisassemble"));
+        HkFeederCompile = reinterpret_cast<pD3DCompile>(GetProcAddress(Current, "D3DCompile"));
         printf("reflecting with System32 d3dcompiler_47.dll\n");
     }
     if (HkRef.Reflect == nullptr || HkRef.Disassemble == nullptr)
