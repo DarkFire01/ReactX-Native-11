@@ -1128,6 +1128,93 @@ HcCodegen::WidenOutputs(VOID)
             Ir.Writes[Writes[Lane]].Value = Copy;
         }
     }
+
+    /* A vector read only by one output element in another order or with repeats takes that order itself */
+    std::map<UINT, std::vector<UINT>> ByInst;
+
+    for (UINT Index = 0; Index < Ir.Writes.size(); Index++)
+    {
+        const HC_IR_VALUE& Info = Ir.Values[Ir.Writes[Index].Value];
+
+        if (Info.Kind == HcValueInst && Ir.Writes[Index].Index == HC_NONE)
+            ByInst[Info.Inst].push_back(Index);
+    }
+    for (auto& Entry : ByInst)
+    {
+        HC_IR_INST& Inst = Ir.Insts[Entry.first];
+        std::vector<UINT>& Writes = Entry.second;
+        std::set<UINT> Components;
+        BOOL Fits = Writes.size() <= 4 && Inst.Width > 1 && Writes.size() > 1;
+        BOOL Identity = Writes.size() == Inst.Width;
+
+        if (Inst.Dead || !HcIsLaneOp(Inst.Op) || (Inst.Flags & HC_INST_SIDE_EFFECT) || Inst.Op == HcIrSin || Inst.Op == HcIrCos ||
+            Inst.Op == HcIrUDiv || Inst.Op == HcIrURem || Inst.Op == HcIrIMul)
+        {
+            continue;
+        }
+        for (UINT Lane = 0; Lane < Inst.Width && Fits; Lane++)
+        {
+            UINT Written = 0;
+
+            for (UINT Write : Writes)
+                Written += Ir.Writes[Write].Value == Inst.Result[Lane] ? 1 : 0;
+            if (Inst.Result[Lane] == HC_NONE || Written == 0 || Count[Inst.Result[Lane]] != Written)
+                Fits = FALSE;
+        }
+        for (UINT Write : Writes)
+        {
+            if (Ir.Writes[Write].Element != Ir.Writes[Writes[0]].Element || !Components.insert(Ir.Writes[Write].Component).second)
+                Fits = FALSE;
+        }
+        std::sort(Writes.begin(), Writes.end(), [&](UINT Left, UINT Right) {
+            return Ir.Writes[Left].Component < Ir.Writes[Right].Component;
+        });
+        for (UINT Lane = 0; Identity && Lane < Writes.size(); Lane++)
+            Identity = Ir.Writes[Writes[Lane]].Value == Inst.Result[Lane];
+        if (!Fits || Identity)
+            continue;
+
+        std::vector<UINT> Source;
+        std::vector<UINT> Args;
+        std::vector<UCHAR> Mods;
+        std::vector<BOOL> Reused(Inst.Width, FALSE);
+        UINT Width = (UINT)Writes.size();
+        UINT Producer = Entry.first;
+
+        for (UINT Write : Writes)
+            Source.push_back(Ir.Values[Ir.Writes[Write].Value].Lane);
+        for (UINT Operand = 0; Operand < Inst.ArgCount; Operand++)
+        {
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                Args.push_back(Inst.Args[Operand * Inst.Width + Source[Lane]]);
+                Mods.push_back(Inst.Mods.size() > Operand * Inst.Width + Source[Lane] ? Inst.Mods[Operand * Inst.Width + Source[Lane]] : 0);
+            }
+            Inst.ArgWidth[Operand] = (UCHAR)Width;
+        }
+
+        UINT Old[4] = { Inst.Result[0], Inst.Result[1], Inst.Result[2], Inst.Result[3] };
+
+        Inst.Args = Args;
+        Inst.Mods = Mods;
+        Inst.Width = Width;
+        for (UINT Lane = 0; Lane < 4; Lane++)
+            Ir.Insts[Producer].Result[Lane] = HC_NONE;
+
+        /* New values may move the value table, so only ids are kept from here */
+        for (UINT Lane = 0; Lane < Width; Lane++)
+        {
+            UINT Value = Old[Source[Lane]];
+
+            if (Reused[Source[Lane]])
+                Value = Ir.NewValue(HcValueInst);
+            Reused[Source[Lane]] = TRUE;
+            Ir.Values[Value].Inst = Producer;
+            Ir.Values[Value].Lane = Lane;
+            Ir.Insts[Producer].Result[Lane] = Value;
+            Ir.Writes[Writes[Lane]].Value = Value;
+        }
+    }
 }
 
 /* Slots for the resources and constant buffers the code still uses; FALSE when they do not fit */
