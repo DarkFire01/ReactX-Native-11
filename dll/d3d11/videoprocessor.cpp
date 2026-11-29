@@ -6,6 +6,7 @@
  */
 
 #include "videoprocessor.hpp"
+#include "formats.hpp"
 
 #include <algorithm>
 
@@ -21,9 +22,6 @@ constexpr UINT RxTelecineCapsMask = 0x800001FF;
 
 /* The color space bit fields line up with the DDI ones; only the low six bits mean anything */
 constexpr UINT RxColorSpaceMask = 0x3F;
-
-/* What the runtime pushes as the default stream and output color space: full range, BT.601 */
-constexpr UINT RxDefaultColorSpace = 0x20;
 
 static_assert(sizeof(D3D11_VIDEO_PROCESSOR_COLOR_SPACE) == sizeof(D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE));
 static_assert(sizeof(D3D11_VIDEO_COLOR) == sizeof(D3D11_1DDI_VIDEO_COLOR));
@@ -44,15 +42,72 @@ RxToDdiColorSpace(
     return Ddi;
 }
 
+/* The YUV formats, palettized ones included, as the format table marks them */
 static
-D3D11_VIDEO_PROCESSOR_COLOR_SPACE
-RxColorSpaceFromBits(
-    _In_ UINT Bits)
+BOOLEAN
+RxIsYuvFormat(
+    _In_ DXGI_FORMAT Format)
 {
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE ColorSpace;
+    return (Format >= DXGI_FORMAT_AYUV && Format <= DXGI_FORMAT_A8P8) ||
+           (Format >= DXGI_FORMAT_P208 && Format <= DXGI_FORMAT_V408);
+}
 
-    memcpy(&ColorSpace, &Bits, sizeof(ColorSpace));
-    return ColorSpace;
+/* The DXGI color space a legacy one stands for once the surface format is known */
+static
+DXGI_COLOR_SPACE_TYPE
+RxFromLegacyColorSpace(
+    _In_ const D3D11_VIDEO_PROCESSOR_COLOR_SPACE& Legacy,
+    _In_ DXGI_FORMAT Format)
+{
+    BOOLEAN IsFullRange = Legacy.Nominal_Range == D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+
+    if (!RxIsYuvFormat(Format))
+    {
+        /* Wider than 32 bits per element is floating point, so linear */
+        if (RxFormatBits(Format) > 32)
+            return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+
+        return Legacy.RGB_Range ? DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+
+    if (Legacy.YCbCr_Matrix)
+        return IsFullRange ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+
+    return IsFullRange ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+}
+
+/* A format and color space pair the legacy color space fields can describe */
+static
+BOOLEAN
+RxIsLegacyPair(
+    _In_ DXGI_FORMAT Format,
+    _In_ DXGI_COLOR_SPACE_TYPE ColorSpace)
+{
+    if (RxIsYuvFormat(Format))
+    {
+        return ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601 ||
+               ColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601 ||
+               ColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 ||
+               ColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
+    }
+
+    return ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+}
+
+/* Whether the independent flip path exists, which decides the triple buffer hint */
+static
+BOOLEAN
+RxSupportsIndependentFlip(
+    _In_ RxDevice& Device)
+{
+    D3DKMT_QUERYADAPTERINFO Query = {};
+    BOOL IsSupported = FALSE;
+
+    Query.hAdapter = Device.KernelAdapter();
+    Query.Type = KMTQAITYPE_INDEPENDENTFLIP_SUPPORT;
+    Query.pPrivateDriverData = &IsSupported;
+    Query.PrivateDriverDataSize = sizeof(IsSupported);
+    return NT_SUCCESS(RxGetKmtThunks()->QueryAdapterInfo(&Query)) && IsSupported;
 }
 
 static
@@ -293,9 +348,9 @@ RxVideoProcessorEnumerator::QueryInterface(
     }
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11VideoProcessorEnumerator))
+        riid == __uuidof(ID3D11VideoProcessorEnumerator) || riid == __uuidof(ID3D11VideoProcessorEnumerator1))
     {
-        *ppvObject = static_cast<ID3D11VideoProcessorEnumerator*>(this);
+        *ppvObject = static_cast<ID3D11VideoProcessorEnumerator1*>(this);
         AddRef();
         return S_OK;
     }
@@ -415,6 +470,71 @@ RxVideoProcessorEnumerator::GetVideoProcessorFilterRange(
         return hr;
 
     memcpy(pRange, &Ddi, sizeof(*pRange));
+    return S_OK;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxVideoProcessorEnumerator::CheckVideoProcessorFormatConversion(
+    _In_ DXGI_FORMAT InputFormat,
+    _In_ DXGI_COLOR_SPACE_TYPE InputColorSpace,
+    _In_ DXGI_FORMAT OutputFormat,
+    _In_ DXGI_COLOR_SPACE_TYPE OutputColorSpace,
+    _Out_ BOOL* pSupported)
+{
+    const auto Check = Device.GetVideoFuncs2().pfnCheckVideoProcessorFormatConversion;
+    D3DWDDM2_0DDI_CHECK_VIDEO_PROCESSOR_FORMAT_CONVERSION Conversion = {};
+    BOOLEAN IsSupported;
+    UINT DeviceCaps;
+
+    if (pSupported == nullptr)
+        return E_INVALIDARG;
+    *pSupported = FALSE;
+
+    if (Check != nullptr && !Device.IsKernelDeviceRemoved())
+    {
+        Conversion.InputFormat = InputFormat;
+        Conversion.InputColorSpace = (D3DDDI_COLOR_SPACE_TYPE)InputColorSpace;
+        Conversion.OutputFormat = OutputFormat;
+        Conversion.OutputColorSpace = (D3DDDI_COLOR_SPACE_TYPE)OutputColorSpace;
+        Check(Device.GetDriverDevice(), Handle, &Conversion);
+        *pSupported = Conversion.Supported;
+        return S_OK;
+    }
+
+    /* Without the driver's answer only what the legacy color space fields can say is allowed */
+    IsSupported = (GetFormatSupport(InputFormat) & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) &&
+                  (GetFormatSupport(OutputFormat) & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT) &&
+                  RxIsLegacyPair(InputFormat, InputColorSpace) && RxIsLegacyPair(OutputFormat, OutputColorSpace);
+
+    /* YUV to YUV needs the processor to change range or matrix when the two differ */
+    if (IsSupported && RxIsYuvFormat(InputFormat) && RxIsYuvFormat(OutputFormat))
+    {
+        auto IsStudio = [](_In_ DXGI_COLOR_SPACE_TYPE Space) -> BOOLEAN
+        {
+            return Space == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601 ||
+                   Space == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+        };
+        auto Is709 = [](_In_ DXGI_COLOR_SPACE_TYPE Space) -> BOOLEAN
+        {
+            return Space == DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 ||
+                   Space == DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
+        };
+
+        DeviceCaps = GetCaps().DeviceCaps;
+        if (IsStudio(InputColorSpace) != IsStudio(OutputColorSpace) &&
+            !(DeviceCaps & D3D11_VIDEO_PROCESSOR_DEVICE_CAPS_NOMINAL_RANGE))
+        {
+            IsSupported = FALSE;
+        }
+        if (Is709(InputColorSpace) != Is709(OutputColorSpace) &&
+            !(DeviceCaps & D3D11_VIDEO_PROCESSOR_DEVICE_CAPS_YCbCr_MATRIX_CONVERSION))
+        {
+            IsSupported = FALSE;
+        }
+    }
+
+    *pSupported = IsSupported;
     return S_OK;
 }
 
@@ -819,7 +939,6 @@ VOID
 RxVideoProcessor::EnsureState()
 {
     D3D11_VIDEO_COLOR Black = {};
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE ColorSpace = RxColorSpaceFromBits(RxDefaultColorSpace);
     UINT Stream;
     UINT Filter;
 
@@ -832,15 +951,17 @@ RxVideoProcessor::EnsureState()
     Black.RGBA.A = 1.0f;
     SetOutputTargetRect(FALSE, nullptr);
     SetOutputBackgroundColor(FALSE, &Black);
-    SetOutputColorSpace(&ColorSpace);
+    SetOutputColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     SetOutputAlphaFillMode(D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
     SetOutputConstriction(FALSE, { 1, 1 });
     SetOutputStereoMode(FALSE);
+    SetOutputShaderUsage(TRUE);
+    SetOutputHdrMetadata(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
 
     for (Stream = 0; Stream < Streams.size(); Stream++)
     {
         SetStreamFrameFormat(Stream, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-        SetStreamColorSpace(Stream, &ColorSpace);
+        SetStreamColorSpace1(Stream, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         SetStreamOutputRate(Stream, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL, FALSE, nullptr);
         SetStreamSourceRect(Stream, FALSE, nullptr);
         SetStreamDestRect(Stream, FALSE, nullptr);
@@ -852,6 +973,8 @@ RxVideoProcessor::EnsureState()
                               D3D11_VIDEO_PROCESSOR_STEREO_FLIP_NONE, 0);
         SetStreamRotation(Stream, FALSE, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY);
         SetStreamAutoProcessingMode(Stream, TRUE);
+        SetStreamMirror(Stream, FALSE, FALSE, FALSE);
+        SetStreamHdrMetadata(Stream, DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
         for (Filter = 0; Filter < RxVideoFilterCount; Filter++)
             SetStreamFilter(Stream, (D3D11_VIDEO_PROCESSOR_FILTER)Filter, FALSE, 0);
     }
@@ -916,7 +1039,14 @@ RxVideoProcessor::SetOutputColorSpace(
     if (ColorSpace == nullptr)
         return;
 
+    /* A driver that takes DXGI color spaces hears this one at Blt, once the target format is known */
     Output.ColorSpace = *ColorSpace;
+    if (Device.GetVideoFuncs2().pfnVideoProcessorSetOutputColorSpace1 != nullptr)
+    {
+        Output.IsLegacyPending = TRUE;
+        return;
+    }
+
     Ddi = RxToDdiColorSpace(*ColorSpace);
     Device.GetVideoFuncs().pfnVideoProcessorSetOutputColorSpace(Device.GetDriverDevice(), Handle, &Ddi);
 }
@@ -1017,6 +1147,12 @@ RxVideoProcessor::SetStreamColorSpace(
         return;
 
     Streams[Stream].ColorSpace = *ColorSpace;
+    if (Device.GetVideoFuncs2().pfnVideoProcessorSetStreamColorSpace1 != nullptr)
+    {
+        Streams[Stream].IsLegacyPending = TRUE;
+        return;
+    }
+
     Ddi = RxToDdiColorSpace(*ColorSpace);
     Device.GetVideoFuncs().pfnVideoProcessorSetStreamColorSpace(Device.GetDriverDevice(), Handle, Stream, &Ddi);
 }
@@ -1282,6 +1418,223 @@ RxVideoProcessor::SetStreamRotation(
     }
 }
 
+D3D11_VIDEO_PROCESSOR_COLOR_SPACE
+RxVideoProcessor::ToLegacyColorSpace(
+    _In_ DXGI_COLOR_SPACE_TYPE ColorSpace) const
+{
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE Legacy = {};
+
+    /* Only the spaces the legacy fields can name map; the rest read back as all zero */
+    switch (ColorSpace)
+    {
+        case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
+        case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601:
+            Legacy.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            break;
+
+        case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709:
+            Legacy.RGB_Range = 1;
+            Legacy.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            break;
+
+        case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601:
+            Legacy.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            break;
+
+        case DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709:
+            Legacy.YCbCr_Matrix = 1;
+            Legacy.YCbCr_xvYCC = (Caps.DeviceCaps & D3D11_VIDEO_PROCESSOR_DEVICE_CAPS_xvYCC) ? 1 : 0;
+            Legacy.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            break;
+
+        case DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709:
+            Legacy.YCbCr_Matrix = 1;
+            Legacy.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            break;
+
+        default:
+            break;
+    }
+
+    return Legacy;
+}
+
+VOID
+RxVideoProcessor::SendLegacyStreamColorSpace(
+    _In_ UINT Stream,
+    _In_ DXGI_FORMAT Format)
+{
+    DXGI_COLOR_SPACE_TYPE ColorSpace = RxFromLegacyColorSpace(Streams[Stream].ColorSpace, Format);
+
+    Device.GetVideoFuncs2().pfnVideoProcessorSetStreamColorSpace1(Device.GetDriverDevice(), Handle, Stream,
+                                                                  (D3DDDI_COLOR_SPACE_TYPE)ColorSpace);
+}
+
+VOID
+RxVideoProcessor::SendLegacyOutputColorSpace(
+    _In_ DXGI_FORMAT Format)
+{
+    DXGI_COLOR_SPACE_TYPE ColorSpace = RxFromLegacyColorSpace(Output.ColorSpace, Format);
+
+    Device.GetVideoFuncs2().pfnVideoProcessorSetOutputColorSpace1(Device.GetDriverDevice(), Handle,
+                                                                  (D3DDDI_COLOR_SPACE_TYPE)ColorSpace);
+}
+
+VOID
+RxVideoProcessor::SetOutputColorSpace1(
+    _In_ DXGI_COLOR_SPACE_TYPE ColorSpace)
+{
+    const auto SetColorSpace1 = Device.GetVideoFuncs2().pfnVideoProcessorSetOutputColorSpace1;
+    D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE Ddi;
+
+    EnsureState();
+
+    /* The value is not checked; the legacy view of it is kept for the older getter */
+    Output.ColorSpace1 = ColorSpace;
+    Output.ColorSpace = ToLegacyColorSpace(ColorSpace);
+    Output.IsLegacyPending = FALSE;
+    if (SetColorSpace1 != nullptr)
+    {
+        SetColorSpace1(Device.GetDriverDevice(), Handle, (D3DDDI_COLOR_SPACE_TYPE)ColorSpace);
+        return;
+    }
+
+    Ddi = RxToDdiColorSpace(Output.ColorSpace);
+    Device.GetVideoFuncs().pfnVideoProcessorSetOutputColorSpace(Device.GetDriverDevice(), Handle, &Ddi);
+}
+
+VOID
+RxVideoProcessor::SetOutputShaderUsage(
+    _In_ BOOL ShaderUsage)
+{
+    const auto SetShaderUsage = Device.GetVideoFuncs2().pfnVideoProcessorSetOutputShaderUsage;
+
+    EnsureState();
+    Output.ShaderUsage = ShaderUsage;
+
+    /* Only a processor that reports shader usage hears about it */
+    if ((Caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_SHADER_USAGE) && SetShaderUsage != nullptr)
+        SetShaderUsage(Device.GetDriverDevice(), Handle, ShaderUsage);
+}
+
+VOID
+RxVideoProcessor::SetStreamColorSpace1(
+    _In_ UINT Stream,
+    _In_ DXGI_COLOR_SPACE_TYPE ColorSpace)
+{
+    const auto SetColorSpace1 = Device.GetVideoFuncs2().pfnVideoProcessorSetStreamColorSpace1;
+    D3D11_1DDI_VIDEO_PROCESSOR_COLOR_SPACE Ddi;
+    StreamState* State;
+
+    EnsureState();
+    if (!IsValidStream(Stream))
+        return;
+
+    State = &Streams[Stream];
+    State->ColorSpace1 = ColorSpace;
+    State->ColorSpace = ToLegacyColorSpace(ColorSpace);
+    State->IsLegacyPending = FALSE;
+    if (SetColorSpace1 != nullptr)
+    {
+        SetColorSpace1(Device.GetDriverDevice(), Handle, Stream, (D3DDDI_COLOR_SPACE_TYPE)ColorSpace);
+        return;
+    }
+
+    Ddi = RxToDdiColorSpace(State->ColorSpace);
+    Device.GetVideoFuncs().pfnVideoProcessorSetStreamColorSpace(Device.GetDriverDevice(), Handle, Stream, &Ddi);
+}
+
+VOID
+RxVideoProcessor::SetStreamMirror(
+    _In_ UINT Stream,
+    _In_ BOOL Enable,
+    _In_ BOOL FlipHorizontal,
+    _In_ BOOL FlipVertical)
+{
+    const auto SetMirror = Device.GetVideoFuncs2().pfnVideoProcessorSetStreamMirror;
+    StreamState* State;
+
+    EnsureState();
+    if (!IsValidStream(Stream) || (Enable && !(Caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR)))
+        return;
+
+    /* The flips only count while mirroring is on */
+    State = &Streams[Stream];
+    State->MirrorEnabled = Enable;
+    State->FlipHorizontal = Enable ? FlipHorizontal : FALSE;
+    State->FlipVertical = Enable ? FlipVertical : FALSE;
+    if (SetMirror != nullptr)
+        SetMirror(Device.GetDriverDevice(), Handle, Stream, Enable, State->FlipHorizontal, State->FlipVertical);
+}
+
+VOID
+RxVideoProcessor::SetOutputHdrMetadata(
+    _In_ DXGI_HDR_METADATA_TYPE Type,
+    _In_ UINT Size,
+    _In_reads_bytes_opt_(Size) const VOID* Metadata)
+{
+    const auto SetMetadata = Device.GetVideoFuncs2().pfnVideoProcessorSetOutputHDRMetaData;
+
+    EnsureState();
+
+    /* Short or missing HDR10 data keeps the old state but still reaches the driver */
+    if (Type == DXGI_HDR_METADATA_TYPE_NONE)
+    {
+        Output.HdrType = Type;
+    }
+    else if (Type == DXGI_HDR_METADATA_TYPE_HDR10)
+    {
+        if (Metadata != nullptr && Size >= sizeof(Output.Hdr10))
+        {
+            memcpy(&Output.Hdr10, Metadata, sizeof(Output.Hdr10));
+            Output.HdrType = Type;
+        }
+    }
+    else
+    {
+        return;
+    }
+
+    if (SetMetadata != nullptr)
+        SetMetadata(Device.GetDriverDevice(), Handle, (D3DDDI_HDR_METADATA_TYPE)Type, Size, Metadata);
+}
+
+VOID
+RxVideoProcessor::SetStreamHdrMetadata(
+    _In_ UINT Stream,
+    _In_ DXGI_HDR_METADATA_TYPE Type,
+    _In_ UINT Size,
+    _In_reads_bytes_opt_(Size) const VOID* Metadata)
+{
+    const auto SetMetadata = Device.GetVideoFuncs2().pfnVideoProcessorSetStreamHDRMetaData;
+
+    EnsureState();
+
+    /* As for the output, a rejected stream or short data still goes to the driver as given */
+    if (IsValidStream(Stream))
+    {
+        if (Type == DXGI_HDR_METADATA_TYPE_NONE)
+        {
+            Streams[Stream].HdrType = Type;
+        }
+        else if (Type == DXGI_HDR_METADATA_TYPE_HDR10)
+        {
+            if (Metadata != nullptr && Size >= sizeof(Streams[Stream].Hdr10))
+            {
+                memcpy(&Streams[Stream].Hdr10, Metadata, sizeof(Streams[Stream].Hdr10));
+                Streams[Stream].HdrType = Type;
+            }
+        }
+        else
+        {
+            return;
+        }
+    }
+
+    if (SetMetadata != nullptr)
+        SetMetadata(Device.GetDriverDevice(), Handle, Stream, (D3DDDI_HDR_METADATA_TYPE)Type, Size, Metadata);
+}
+
 HRESULT
 RxVideoProcessor::ValidateStream(
     _In_ UINT Index,
@@ -1476,6 +1829,22 @@ RxVideoProcessor::Blt(
         }
     }
 
+    /* Legacy color spaces set since the last Blt go out now that the surface formats are known */
+    for (Index = 0; Index < StreamCount; Index++)
+    {
+        if (!InputStreams[Index].Enable || !Streams[Index].IsLegacyPending)
+            continue;
+
+        View = RxUnwrap<RxVideoProcessorInputView>(InputStreams[Index].pInputSurface);
+        SendLegacyStreamColorSpace(Index, View->GetTextureDesc().Format);
+        Streams[Index].IsLegacyPending = FALSE;
+    }
+    if (Output.IsLegacyPending)
+    {
+        SendLegacyOutputColorSpace(Target->GetFormat());
+        Output.IsLegacyPending = FALSE;
+    }
+
     /* What the processor writes counts as a write for whoever reads the output next */
     Target->NoteWrite();
 
@@ -1484,6 +1853,212 @@ RxVideoProcessor::Blt(
     if (SUCCEEDED(hr))
         hr = Device.TakeDriverError();
     return RxApiResult(hr);
+}
+
+HRESULT
+RxVideoProcessor::GetBehaviorHints(
+    _In_ UINT OutputWidth,
+    _In_ UINT OutputHeight,
+    _In_ DXGI_FORMAT OutputFormat,
+    _In_ UINT StreamCount,
+    _In_reads_(StreamCount) const D3D11_VIDEO_PROCESSOR_STREAM_BEHAVIOR_HINT* StreamHints,
+    _Out_ UINT* Hints,
+    _Out_ BOOL* Emulate)
+{
+    const D3DWDDM2_4DDI_VIDEODEVICEFUNCS& Funcs = Device.GetVideoFuncs2();
+    std::vector<D3DWDDM2_0DDI_VIDEO_PROCESSOR_STREAM_BEHAVIOR_HINT> DdiStreams;
+
+    /* Rects aligned for the formats asked about, sent only for the question and then put back */
+    struct AdjustedRects
+    {
+        BOOLEAN HasSource;
+        RECT Source;
+        BOOLEAN HasDest;
+        RECT Dest;
+    };
+    std::vector<AdjustedRects> Adjusted;
+    BOOLEAN HasTarget = FALSE;
+    RECT Target = {};
+    UINT DriverHints = 0;
+    UINT Enabled = 0;
+    BOOLEAN IsRotated = FALSE;
+    BOOLEAN IsResized = FALSE;
+    UINT Index;
+    HRESULT hr;
+
+    *Emulate = FALSE;
+    EnsureState();
+
+    if (StreamCount > Caps.MaxStreamStates || StreamHints == nullptr || Hints == nullptr)
+        return E_INVALIDARG;
+
+    *Hints = 0;
+    *Emulate = TRUE;
+
+    if (Output.TargetRectEnabled)
+    {
+        if ((LONG)OutputWidth < Output.TargetRect.right || (LONG)OutputHeight < Output.TargetRect.bottom)
+            return E_INVALIDARG;
+
+        Target = Output.TargetRect;
+        HasTarget = RxAlignRect(Target, OutputFormat, TRUE);
+    }
+
+    Adjusted.resize(StreamCount);
+    for (Index = 0; Index < StreamCount; Index++)
+    {
+        AdjustedRects& Rects = Adjusted[Index];
+
+        Rects = {};
+        if (!StreamHints[Index].Enable)
+            continue;
+
+        if (Index >= Streams.size())
+            return E_INVALIDARG;
+
+        const StreamState& State = Streams[Index];
+
+        Enabled++;
+        if (State.SourceRectEnabled)
+        {
+            if ((LONG)StreamHints[Index].Width < State.SourceRect.right ||
+                (LONG)StreamHints[Index].Height < State.SourceRect.bottom)
+            {
+                return E_INVALIDARG;
+            }
+
+            Rects.Source = State.SourceRect;
+            Rects.HasSource = RxAlignRect(Rects.Source, StreamHints[Index].Format, FALSE);
+        }
+
+        if (State.DestRectEnabled)
+        {
+            if ((LONG)OutputWidth < State.DestRect.right || (LONG)OutputHeight < State.DestRect.bottom)
+                return E_INVALIDARG;
+
+            Rects.Dest = State.DestRect;
+            Rects.HasDest = RxAlignRect(Rects.Dest, OutputFormat, TRUE);
+        }
+    }
+
+    if (Enabled > Caps.MaxInputStreams)
+        return E_INVALIDARG;
+
+    /* Pending legacy color spaces go out for these formats and stay pending for Blt; drivers read the array even when empty */
+    DdiStreams.resize((StreamCount != 0) ? StreamCount : 1);
+    for (Index = 0; Index < StreamCount; Index++)
+    {
+        DdiStreams[Index] = {};
+        if (!StreamHints[Index].Enable)
+            continue;
+
+        DdiStreams[Index].Enable = TRUE;
+        DdiStreams[Index].Width = StreamHints[Index].Width;
+        DdiStreams[Index].Height = StreamHints[Index].Height;
+        DdiStreams[Index].Format = StreamHints[Index].Format;
+        if (Streams[Index].IsLegacyPending)
+            SendLegacyStreamColorSpace(Index, StreamHints[Index].Format);
+    }
+    if (Output.IsLegacyPending)
+        SendLegacyOutputColorSpace(OutputFormat);
+
+    /* No driver entry: the caller works the hints out itself */
+    if (Funcs.pfnVideoProcessorGetBehaviorHints == nullptr)
+        return S_OK;
+
+    if (HasTarget)
+        Funcs.pfnVideoProcessorSetOutputTargetRect(Device.GetDriverDevice(), Handle, TRUE, &Target);
+    for (Index = 0; Index < StreamCount; Index++)
+    {
+        if (!StreamHints[Index].Enable)
+            continue;
+        if (Adjusted[Index].HasSource)
+            Funcs.pfnVideoProcessorSetStreamSourceRect(Device.GetDriverDevice(), Handle, Index, TRUE, &Adjusted[Index].Source);
+        if (Adjusted[Index].HasDest)
+            Funcs.pfnVideoProcessorSetStreamDestRect(Device.GetDriverDevice(), Handle, Index, TRUE, &Adjusted[Index].Dest);
+    }
+
+    hr = Funcs.pfnVideoProcessorGetBehaviorHints(Device.GetDriverDevice(), Handle, OutputWidth, OutputHeight,
+                                                 OutputFormat, StreamCount, DdiStreams.data(), &DriverHints);
+
+    if (HasTarget)
+        Funcs.pfnVideoProcessorSetOutputTargetRect(Device.GetDriverDevice(), Handle, TRUE, &Output.TargetRect);
+    for (Index = 0; Index < StreamCount; Index++)
+    {
+        if (!StreamHints[Index].Enable)
+            continue;
+        if (Adjusted[Index].HasSource)
+        {
+            Funcs.pfnVideoProcessorSetStreamSourceRect(Device.GetDriverDevice(), Handle, Index, TRUE,
+                                                       &Streams[Index].SourceRect);
+        }
+        if (Adjusted[Index].HasDest)
+        {
+            Funcs.pfnVideoProcessorSetStreamDestRect(Device.GetDriverDevice(), Handle, Index, TRUE,
+                                                     &Streams[Index].DestRect);
+        }
+    }
+
+    /* A driver failure is not the caller's; it falls back to working the hints out */
+    if (FAILED(hr))
+        return S_OK;
+
+    *Emulate = FALSE;
+    *Hints = DriverHints & (D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_MULTIPLANE_OVERLAY_ROTATION |
+                            D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_MULTIPLANE_OVERLAY_RESIZE |
+                            D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_MULTIPLANE_OVERLAY_COLOR_SPACE_CONVERSION);
+    if (!RxSupportsIndependentFlip(Device))
+        *Hints |= D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_TRIPLE_BUFFER_OUTPUT;
+
+    if (!(*Hints & D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_MULTIPLANE_OVERLAY_COLOR_SPACE_CONVERSION))
+        return S_OK;
+
+    /* With conversion preferred on an overlay, rotation and scaling the streams do not use are too */
+    for (Index = 0; Index < StreamCount; Index++)
+    {
+        BOOLEAN IsSideways;
+        LONG SourceWidth;
+        LONG SourceHeight;
+        LONG DestWidth;
+        LONG DestHeight;
+
+        if (!StreamHints[Index].Enable)
+            continue;
+
+        const StreamState& State = Streams[Index];
+
+        if (State.RotationEnabled && State.Rotation != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY)
+            IsRotated = TRUE;
+
+        DestWidth = State.DestRectEnabled ? State.DestRect.right - State.DestRect.left : (LONG)OutputWidth;
+        DestHeight = State.DestRectEnabled ? State.DestRect.bottom - State.DestRect.top : (LONG)OutputHeight;
+        SourceWidth = State.SourceRectEnabled ? State.SourceRect.right - State.SourceRect.left
+                                              : (LONG)StreamHints[Index].Width;
+        SourceHeight = State.SourceRectEnabled ? State.SourceRect.bottom - State.SourceRect.top
+                                               : (LONG)StreamHints[Index].Height;
+
+        IsSideways = State.RotationEnabled && (State.Rotation == D3D11_VIDEO_PROCESSOR_ROTATION_90 ||
+                                               State.Rotation == D3D11_VIDEO_PROCESSOR_ROTATION_270);
+        if (IsSideways ? (SourceWidth != DestHeight || SourceHeight != DestWidth)
+                       : (SourceWidth != DestWidth || SourceHeight != DestHeight))
+        {
+            IsResized = TRUE;
+        }
+    }
+
+    if (!IsRotated)
+        *Hints |= D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_MULTIPLANE_OVERLAY_ROTATION;
+    if (!IsResized)
+        *Hints |= D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_MULTIPLANE_OVERLAY_RESIZE;
+    return S_OK;
+}
+
+VOID
+RxVideoProcessor::EmulateBehaviorHints(
+    _Out_ UINT* Hints)
+{
+    /* Overlay planes are not reported to this runtime, so only the flip model hint is known */
+    *Hints = RxSupportsIndependentFlip(Device) ? 0 : D3D11_VIDEO_PROCESSOR_BEHAVIOR_HINT_TRIPLE_BUFFER_OUTPUT;
 }
 
 HRESULT

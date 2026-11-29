@@ -9,6 +9,7 @@
 #include "shaders.hpp"
 #include "states.hpp"
 #include "textures.hpp"
+#include "videoprocessor.hpp"
 #include "views.hpp"
 
 #include <malloc.h>
@@ -303,35 +304,85 @@ RxDevice::Initialize(
     return S_OK;
 }
 
+/* The video sub-object a DDI interface asks for; the first 2.4 build used its own table shape */
+static
+UINT
+RxVideoTableFor(
+    _In_ UINT Interface,
+    _In_ UINT Build)
+{
+    if (Interface <= D3DWDDM1_3_DDI_INTERFACE_VERSION)
+        return D3D11_1DDI_VIDEO_FUNCTIONS;
+    if (Interface <= D3DWDDM2_0_DDI_INTERFACE_VERSION)
+        return D3DWDDM2_0DDI_VIDEO_FUNCTIONS;
+    if (Interface >= D3DWDDM2_1_DDI_INTERFACE_VERSION && Interface <= D3DWDDM2_3_DDI_INTERFACE_VERSION)
+        return D3DWDDM2_1DDI_VIDEO_FUNCTIONS;
+    if (Interface == D3DWDDM2_4_DDI_INTERFACE_VERSION && Build == 0)
+        return D3DWDDM2_4DDI_VIDEO_FUNCTIONS_RS4_0;
+
+    return D3DWDDM2_4DDI_VIDEO_FUNCTIONS;
+}
+
 HRESULT
 RxDevice::EnsureVideoFuncs()
 {
-    D3D11_1DDI_VIDEO_INPUT Input = {};
-    D3D11_1DDI_VIDEO_OUTPUT Output = {};
+    D3DWDDM2_4DDI_VIDEO_INPUT Input = {};
+    D3DWDDM2_4DDI_VIDEO_OUTPUT Output = {};
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC Probe = {};
+    RxVideoProcessorEnumerator* Enumerator;
+    UINT TableId;
+    HRESULT hr = S_OK;
 
     AcquireSRWLockExclusive(&VideoLock);
 
-    if (!IsVideoQueried)
+    /* A failed lookup is tried again on the next request; a removed device asks nothing new */
+    if (!IsVideoQueried && !IsKernelDeviceRemoved())
     {
-        IsVideoQueried = TRUE;
-
-        if (RetrieveSubObject != nullptr)
+        if (RetrieveSubObject == nullptr)
         {
-            Input.Relocate = FALSE;
-            Input.p11VideoDeviceFuncs = &VideoFuncs;
-            VideoStatus = RetrieveSubObject(DriverDevice,
-                                            D3D11_1DDI_VIDEO_FUNCTIONS,
-                                            sizeof(Input),
-                                            &Input,
-                                            sizeof(Output),
-                                            &Output);
+            hr = E_NOINTERFACE;
+        }
+        else
+        {
+            TableId = RxVideoTableFor(GetAdapter().GetRevision()->Interface,
+                                      HIWORD(GetAdapter().GetRuntimeVersion()));
+            Input.Relocate = (TableId == D3DWDDM2_4DDI_VIDEO_FUNCTIONS_RS4_0);
+            Input.pWDDM2_4VideoDeviceFuncs = &VideoFuncs;
+            hr = RetrieveSubObject(DriverDevice, TableId, sizeof(Input), &Input, sizeof(Output), &Output);
+            RX_TRACE(L"video function table %u: 0x%08lX", TableId, hr);
+            if (SUCCEEDED(hr))
+                VideoTableId = TableId;
         }
 
-        RX_TRACE(L"video function table: 0x%08lX", VideoStatus);
+        /* Rotation the caps promise needs the entry that sets it */
+        if (SUCCEEDED(hr))
+        {
+            IsVideoQueried = TRUE;
+            if (VideoFuncs.pfnVideoProcessorSetStreamRotation == nullptr)
+            {
+                Probe.InputWidth = 720;
+                Probe.InputHeight = 480;
+                Probe.OutputWidth = 720;
+                Probe.OutputHeight = 480;
+                if (SUCCEEDED(RxVideoProcessorEnumerator::Create(*this, Probe, &Enumerator)))
+                {
+                    if (Enumerator->GetCaps().FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION)
+                    {
+                        IsVideoQueried = FALSE;
+                        RemoveDevice(DXGI_ERROR_DRIVER_INTERNAL_ERROR, 0, "video rotation caps");
+                    }
+                    Enumerator->Release();
+                }
+            }
+        }
     }
 
+    /* Nothing was ever fetched for a device that went away first */
+    if (SUCCEEDED(hr) && VideoTableId == 0)
+        hr = DXGI_ERROR_DEVICE_REMOVED;
+
     ReleaseSRWLockExclusive(&VideoLock);
-    return VideoStatus;
+    return hr;
 }
 
 /* SetErrorCb runs on the thread that made the failing call, so each thread keeps its own */
@@ -523,9 +574,19 @@ RxDevice::QueryInterface(
         return S_OK;
     }
 
-    if (riid == __uuidof(ID3D11VideoDevice) && SUCCEEDED(EnsureVideoFuncs()))
+    /* Every video device version is the one face; the driver's table decides whether it exists */
+    if (riid == __uuidof(ID3D11VideoDevice) || riid == __uuidof(ID3D11VideoDevice1) ||
+        riid == __uuidof(ID3D11VideoDevice2))
     {
-        *ppvObject = static_cast<ID3D11VideoDevice*>(&VideoDevice);
+        HRESULT hr = EnsureVideoFuncs();
+
+        if (FAILED(hr))
+        {
+            *ppvObject = nullptr;
+            return hr;
+        }
+
+        *ppvObject = static_cast<ID3D11VideoDevice2*>(&VideoDevice);
         AddRef();
         return S_OK;
     }

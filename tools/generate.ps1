@@ -86,19 +86,24 @@ $Classes = @(
     },
     @{
         Class       = 'RxVideoDevice'
-        Interfaces  = @('ID3D11VideoDevice')
+        Interfaces  = @('ID3D11VideoDevice', 'ID3D11VideoDevice1', 'ID3D11VideoDevice2')
+        Headers     = @('um\d3d11.h', 'um\d3d11_1.h', 'um\d3d11_2.h', 'um\d3d11_3.h', 'um\d3d11_4.h')
         Name        = 'videodevice'
         Purpose     = 'ID3D11VideoDevice methods'
         Implemented = @(
             'GetVideoDecoderProfileCount', 'GetVideoDecoderProfile', 'CheckVideoDecoderFormat',
             'GetVideoDecoderConfigCount', 'GetVideoDecoderConfig', 'CreateVideoDecoder',
             'CreateVideoDecoderOutputView', 'CreateVideoProcessor', 'CreateVideoProcessorInputView',
-            'CreateVideoProcessorOutputView', 'CreateVideoProcessorEnumerator'
+            'CreateVideoProcessorOutputView', 'CreateVideoProcessorEnumerator', 'GetCryptoSessionPrivateDataSize',
+            'GetVideoDecoderCaps', 'CheckVideoDecoderDownsampling', 'RecommendVideoDecoderDownsampleParameters',
+            'CheckFeatureSupport'
         )
     },
     @{
         Class       = 'RxVideoContext'
-        Interfaces  = @('ID3D11DeviceChild', 'ID3D11VideoContext')
+        Interfaces  = @('ID3D11DeviceChild', 'ID3D11VideoContext', 'ID3D11VideoContext1', 'ID3D11VideoContext2',
+                        'ID3D11VideoContext3')
+        Headers     = @('um\d3d11.h', 'um\d3d11_1.h', 'um\d3d11_2.h', 'um\d3d11_3.h', 'um\d3d11_4.h')
         Name        = 'videocontext'
         Purpose     = 'ID3D11VideoContext methods'
         Implemented = @(
@@ -124,7 +129,13 @@ $Classes = @(
             'VideoProcessorGetStreamPixelAspectRatio', 'VideoProcessorGetStreamLumaKey',
             'VideoProcessorGetStreamStereoFormat', 'VideoProcessorGetStreamAutoProcessingMode',
             'VideoProcessorGetStreamFilter', 'VideoProcessorGetStreamExtension', 'VideoProcessorBlt',
-            'VideoProcessorSetStreamRotation', 'VideoProcessorGetStreamRotation'
+            'VideoProcessorSetStreamRotation', 'VideoProcessorGetStreamRotation', 'SubmitDecoderBuffers1',
+            'DecoderEnableDownsampling', 'DecoderUpdateDownsampling', 'VideoProcessorSetOutputColorSpace1',
+            'VideoProcessorSetOutputShaderUsage', 'VideoProcessorGetOutputColorSpace1', 'VideoProcessorGetOutputShaderUsage',
+            'VideoProcessorSetStreamColorSpace1', 'VideoProcessorSetStreamMirror', 'VideoProcessorGetStreamColorSpace1',
+            'VideoProcessorGetStreamMirror', 'VideoProcessorGetBehaviorHints', 'VideoProcessorSetOutputHDRMetaData',
+            'VideoProcessorGetOutputHDRMetaData', 'VideoProcessorSetStreamHDRMetaData', 'VideoProcessorGetStreamHDRMetaData',
+            'DecoderBeginFrame1', 'SubmitDecoderBuffers2'
         )
     },
     @{
@@ -151,13 +162,15 @@ $Classes = @(
     },
     @{
         Class       = 'RxVideoProcessorEnumerator'
-        Interfaces  = @('ID3D11VideoProcessorEnumerator')
+        Interfaces  = @('ID3D11VideoProcessorEnumerator', 'ID3D11VideoProcessorEnumerator1')
+        Headers     = @('um\d3d11.h', 'um\d3d11_1.h', 'um\d3d11_2.h', 'um\d3d11_3.h', 'um\d3d11_4.h')
         Include     = 'videoprocessor.hpp'
         Name        = 'videoprocessorenumerator'
         Purpose     = 'ID3D11VideoProcessorEnumerator methods'
         Implemented = @(
             'GetVideoProcessorContentDesc', 'CheckVideoProcessorFormat', 'GetVideoProcessorCaps',
-            'GetVideoProcessorRateConversionCaps', 'GetVideoProcessorCustomRate', 'GetVideoProcessorFilterRange'
+            'GetVideoProcessorRateConversionCaps', 'GetVideoProcessorCustomRate', 'GetVideoProcessorFilterRange',
+            'CheckVideoProcessorFormatConversion'
         )
     },
     @{

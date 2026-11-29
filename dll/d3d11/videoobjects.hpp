@@ -58,6 +58,21 @@ public:
         return ((UINT)Type < RxMaxDecoderBufferTypes) ? Buffers[Type].Resource.get() : nullptr;
     }
 
+    const D3D11_VIDEO_DECODER_DESC&
+    GetDesc() const
+    {
+        return Desc;
+    }
+
+    const D3D11_VIDEO_DECODER_CONFIG&
+    GetConfig() const
+    {
+        return Config;
+    }
+
+    /* Downsampling can only be turned on before the first frame */
+    BOOLEAN HasBegunFrame = FALSE;
+
 private:
     struct DecoderBuffer
     {

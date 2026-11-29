@@ -15,7 +15,7 @@
 /* The eight D3D11_VIDEO_PROCESSOR_FILTER values, brightness through anamorphic scaling */
 constexpr UINT RxVideoFilterCount = 8;
 
-class RxVideoProcessorEnumerator final : public RxDeviceChild<ID3D11VideoProcessorEnumerator>
+class RxVideoProcessorEnumerator final : public RxDeviceChild<ID3D11VideoProcessorEnumerator1>
 {
 public:
     static constexpr GUID PrivateId = { 0x8f1d2c47, 0x5a3e, 0x4b81, { 0xa9, 0x6c, 0x2e, 0x7f, 0x14, 0xd0, 0x93, 0x5b } };
@@ -212,6 +212,13 @@ public:
         BOOL ConstrictionEnabled = FALSE;
         SIZE ConstrictionSize = {};
         BOOL StereoMode = FALSE;
+        DXGI_COLOR_SPACE_TYPE ColorSpace1 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+
+        /* A legacy color space waits for Blt, where the target format says what it means */
+        BOOL IsLegacyPending = FALSE;
+        BOOL ShaderUsage = TRUE;
+        DXGI_HDR_METADATA_TYPE HdrType = DXGI_HDR_METADATA_TYPE_NONE;
+        DXGI_HDR_METADATA_HDR10 Hdr10 = {};
     };
 
     struct FilterState
@@ -250,6 +257,13 @@ public:
         std::array<FilterState, RxVideoFilterCount> Filters = {};
         BOOL RotationEnabled = FALSE;
         D3D11_VIDEO_PROCESSOR_ROTATION Rotation = D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
+        DXGI_COLOR_SPACE_TYPE ColorSpace1 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        BOOL IsLegacyPending = FALSE;
+        BOOL MirrorEnabled = FALSE;
+        BOOL FlipHorizontal = FALSE;
+        BOOL FlipVertical = FALSE;
+        DXGI_HDR_METADATA_TYPE HdrType = DXGI_HDR_METADATA_TYPE_NONE;
+        DXGI_HDR_METADATA_HDR10 Hdr10 = {};
     };
 
     static
@@ -421,7 +435,70 @@ public:
         _In_ UINT StreamCount,
         _In_reads_(StreamCount) const D3D11_VIDEO_PROCESSOR_STREAM* InputStreams);
 
+    VOID
+    SetOutputColorSpace1(
+        _In_ DXGI_COLOR_SPACE_TYPE ColorSpace);
+
+    VOID
+    SetOutputShaderUsage(
+        _In_ BOOL ShaderUsage);
+
+    VOID
+    SetStreamColorSpace1(
+        _In_ UINT Stream,
+        _In_ DXGI_COLOR_SPACE_TYPE ColorSpace);
+
+    VOID
+    SetStreamMirror(
+        _In_ UINT Stream,
+        _In_ BOOL Enable,
+        _In_ BOOL FlipHorizontal,
+        _In_ BOOL FlipVertical);
+
+    VOID
+    SetOutputHdrMetadata(
+        _In_ DXGI_HDR_METADATA_TYPE Type,
+        _In_ UINT Size,
+        _In_reads_bytes_opt_(Size) const VOID* Metadata);
+
+    VOID
+    SetStreamHdrMetadata(
+        _In_ UINT Stream,
+        _In_ DXGI_HDR_METADATA_TYPE Type,
+        _In_ UINT Size,
+        _In_reads_bytes_opt_(Size) const VOID* Metadata);
+
+    /* Emulate is set when the driver gave no answer and the runtime should work one out */
+    HRESULT
+    GetBehaviorHints(
+        _In_ UINT OutputWidth,
+        _In_ UINT OutputHeight,
+        _In_ DXGI_FORMAT OutputFormat,
+        _In_ UINT StreamCount,
+        _In_reads_(StreamCount) const D3D11_VIDEO_PROCESSOR_STREAM_BEHAVIOR_HINT* StreamHints,
+        _Out_ UINT* Hints,
+        _Out_ BOOL* Emulate);
+
+    VOID
+    EmulateBehaviorHints(
+        _Out_ UINT* Hints);
+
 private:
+    /* What a DXGI color space looks like to the legacy getters */
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE
+    ToLegacyColorSpace(
+        _In_ DXGI_COLOR_SPACE_TYPE ColorSpace) const;
+
+    /* Sends a waiting legacy color space as the DXGI one it means for Format */
+    VOID
+    SendLegacyStreamColorSpace(
+        _In_ UINT Stream,
+        _In_ DXGI_FORMAT Format);
+
+    VOID
+    SendLegacyOutputColorSpace(
+        _In_ DXGI_FORMAT Format);
+
     explicit RxVideoProcessor(
         _In_ RxDevice& Device)
         : RxDeviceChild(Device)

@@ -45,9 +45,11 @@ RxImmediateContext::QueryInterface(
         return S_OK;
     }
 
-    if (riid == __uuidof(ID3D11VideoContext) && SUCCEEDED(Device.EnsureVideoFuncs()))
+    /* The immediate context always has its video face; the video device brings the driver table */
+    if (riid == __uuidof(ID3D11VideoContext) || riid == __uuidof(ID3D11VideoContext1) ||
+        riid == __uuidof(ID3D11VideoContext2) || riid == __uuidof(ID3D11VideoContext3))
     {
-        *ppvObject = static_cast<ID3D11VideoContext*>(&VideoContext);
+        *ppvObject = static_cast<ID3D11VideoContext3*>(&VideoContext);
         AddRef();
         return S_OK;
     }

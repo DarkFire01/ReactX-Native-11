@@ -61,7 +61,7 @@ struct RxRuntimeResource
 };
 
 /* A tear-off of the immediate context, reached through QueryInterface on it */
-class RxVideoContext final : public ID3D11VideoContext
+class RxVideoContext final : public ID3D11VideoContext3
 {
 public:
     explicit RxVideoContext(
@@ -505,7 +505,7 @@ private:
 };
 
 /* A tear-off of RxDevice: same lifetime, QueryInterface goes back to the device */
-class RxVideoDevice final : public ID3D11VideoDevice
+class RxVideoDevice final : public ID3D11VideoDevice2
 {
 public:
     explicit RxVideoDevice(
@@ -531,7 +531,19 @@ public:
 #include "videodevice.inl"
 
 private:
+    /* TRUE when the driver lists the profile; the list is read once it has entries */
+    BOOLEAN
+    IsKnownProfile(
+        _In_ const GUID& Profile);
+
+    /* A description a decoder could be made from: a listed profile, its format, a size */
+    HRESULT
+    ValidateDecoderDesc(
+        _In_ const D3D11_VIDEO_DECODER_DESC& Desc);
+
     RxDevice& Device;
+    SRWLOCK ProfileLock = SRWLOCK_INIT;
+    std::vector<GUID> Profiles;
 };
 
 /* The device's IDXGIDevice face; a tear-off sharing the device's lifetime and private data */
@@ -891,10 +903,25 @@ public:
     HRESULT
     EnsureVideoFuncs();
 
+    /* The entries every video table version shares; BeginFrame is typed per version */
     const D3D11_1DDI_VIDEODEVICEFUNCS&
     GetVideoFuncs() const
     {
+        return reinterpret_cast<const D3D11_1DDI_VIDEODEVICEFUNCS&>(VideoFuncs);
+    }
+
+    /* The whole table as WDDM 2.4 lays it out; entries past the driver's version stay NULL */
+    const D3DWDDM2_4DDI_VIDEODEVICEFUNCS&
+    GetVideoFuncs2() const
+    {
         return VideoFuncs;
+    }
+
+    /* Which sub-object id the video table was retrieved with, 0 before that */
+    UINT
+    GetVideoTableId() const
+    {
+        return VideoTableId;
     }
 
     VOID
@@ -914,6 +941,12 @@ public:
     GetDxgiDevice() const
     {
         return DxgiDevice;
+    }
+
+    RxVideoDevice&
+    GetVideoDevice()
+    {
+        return VideoDevice;
     }
 
     /* The DXGI adapter this device reports: the one it was created on, or found on first use */
@@ -1152,8 +1185,8 @@ private:
 
     SRWLOCK VideoLock = SRWLOCK_INIT;
     BOOLEAN IsVideoQueried = FALSE;
-    HRESULT VideoStatus = E_NOINTERFACE;
-    D3D11_1DDI_VIDEODEVICEFUNCS VideoFuncs = {};
+    UINT VideoTableId = 0;
+    D3DWDDM2_4DDI_VIDEODEVICEFUNCS VideoFuncs = {};
 
     RxPrivateDataStore PrivateData;
 

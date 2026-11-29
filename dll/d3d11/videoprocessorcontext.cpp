@@ -692,3 +692,216 @@ RxVideoContext::VideoProcessorGetStreamRotation(
     *pEnable = State->RotationEnabled;
     *pRotation = State->Rotation;
 }
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorSetOutputColorSpace1(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ DXGI_COLOR_SPACE_TYPE ColorSpace)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr)
+        Processor->SetOutputColorSpace1(ColorSpace);
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorSetOutputShaderUsage(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ BOOL ShaderUsage)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr)
+        Processor->SetOutputShaderUsage(ShaderUsage);
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorGetOutputColorSpace1(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _Out_ DXGI_COLOR_SPACE_TYPE* pColorSpace)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr && pColorSpace != nullptr)
+        *pColorSpace = Processor->GetOutput().ColorSpace1;
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorGetOutputShaderUsage(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _Out_ BOOL* pShaderUsage)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr && pShaderUsage != nullptr)
+        *pShaderUsage = Processor->GetOutput().ShaderUsage;
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorSetStreamColorSpace1(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ UINT StreamIndex,
+    _In_ DXGI_COLOR_SPACE_TYPE ColorSpace)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr)
+        Processor->SetStreamColorSpace1(StreamIndex, ColorSpace);
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorSetStreamMirror(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ UINT StreamIndex,
+    _In_ BOOL Enable,
+    _In_ BOOL FlipHorizontal,
+    _In_ BOOL FlipVertical)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr)
+        Processor->SetStreamMirror(StreamIndex, Enable, FlipHorizontal, FlipVertical);
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorGetStreamColorSpace1(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ UINT StreamIndex,
+    _Out_ DXGI_COLOR_SPACE_TYPE* pColorSpace)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+    const RxVideoProcessor::StreamState* State = Processor ? Processor->GetStream(StreamIndex) : nullptr;
+
+    if (State != nullptr && pColorSpace != nullptr)
+        *pColorSpace = State->ColorSpace1;
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorGetStreamMirror(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ UINT StreamIndex,
+    _Out_ BOOL* pEnable,
+    _Out_ BOOL* pFlipHorizontal,
+    _Out_ BOOL* pFlipVertical)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+    const RxVideoProcessor::StreamState* State = Processor ? Processor->GetStream(StreamIndex) : nullptr;
+
+    if (State == nullptr || pEnable == nullptr || pFlipHorizontal == nullptr || pFlipVertical == nullptr)
+        return;
+
+    *pEnable = State->MirrorEnabled;
+    *pFlipHorizontal = State->FlipHorizontal;
+    *pFlipVertical = State->FlipVertical;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorGetBehaviorHints(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ UINT OutputWidth,
+    _In_ UINT OutputHeight,
+    _In_ DXGI_FORMAT OutputFormat,
+    _In_ UINT StreamCount,
+    _In_reads_(StreamCount) const D3D11_VIDEO_PROCESSOR_STREAM_BEHAVIOR_HINT* pStreams,
+    _Out_ UINT* pBehaviorHints)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+    BOOL Emulate = FALSE;
+    HRESULT hr;
+
+    if (Processor == nullptr)
+        return E_INVALIDARG;
+
+    hr = Processor->GetBehaviorHints(OutputWidth, OutputHeight, OutputFormat, StreamCount, pStreams, pBehaviorHints,
+                                     &Emulate);
+    if (SUCCEEDED(hr) && Emulate)
+        Processor->EmulateBehaviorHints(pBehaviorHints);
+    return hr;
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorSetOutputHDRMetaData(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ DXGI_HDR_METADATA_TYPE Type,
+    _In_ UINT Size,
+    _In_reads_bytes_opt_(Size) const void* pHDRMetaData)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr)
+        Processor->SetOutputHdrMetadata(Type, Size, pHDRMetaData);
+}
+
+/* HDR10 data comes back only when some was set and the caller's buffer holds all of it */
+static
+VOID
+RxCopyHdrMetadata(
+    _In_ DXGI_HDR_METADATA_TYPE Type,
+    _In_ const DXGI_HDR_METADATA_HDR10& Stored,
+    _Out_ DXGI_HDR_METADATA_TYPE* pType,
+    _In_ UINT Size,
+    _Out_writes_bytes_opt_(Size) void* pMetaData)
+{
+    *pType = Type;
+    if (Type == DXGI_HDR_METADATA_TYPE_HDR10 && pMetaData != nullptr && Size >= sizeof(Stored))
+        memcpy(pMetaData, &Stored, sizeof(Stored));
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorGetOutputHDRMetaData(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _Out_ DXGI_HDR_METADATA_TYPE* pType,
+    _In_ UINT Size,
+    _Out_writes_bytes_opt_(Size) void* pMetaData)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor == nullptr || pType == nullptr)
+        return;
+
+    RxCopyHdrMetadata(Processor->GetOutput().HdrType, Processor->GetOutput().Hdr10, pType, Size, pMetaData);
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorSetStreamHDRMetaData(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ UINT StreamIndex,
+    _In_ DXGI_HDR_METADATA_TYPE Type,
+    _In_ UINT Size,
+    _In_reads_bytes_opt_(Size) const void* pHDRMetaData)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+
+    if (Processor != nullptr)
+        Processor->SetStreamHdrMetadata(StreamIndex, Type, Size, pHDRMetaData);
+}
+
+VOID
+STDMETHODCALLTYPE
+RxVideoContext::VideoProcessorGetStreamHDRMetaData(
+    _In_ ID3D11VideoProcessor* pVideoProcessor,
+    _In_ UINT StreamIndex,
+    _Out_ DXGI_HDR_METADATA_TYPE* pType,
+    _In_ UINT Size,
+    _Out_writes_bytes_opt_(Size) void* pMetaData)
+{
+    RxVideoProcessor* Processor = RxProcessorFrom(pVideoProcessor);
+    const RxVideoProcessor::StreamState* State = Processor ? Processor->GetStream(StreamIndex) : nullptr;
+
+    if (State == nullptr || pType == nullptr)
+        return;
+
+    RxCopyHdrMetadata(State->HdrType, State->Hdr10, pType, Size, pMetaData);
+}
