@@ -153,6 +153,75 @@ private:
     RxDevice& Device;
 };
 
+/* ID3DUserDefinedAnnotation on a context, which does nothing while no capture tool listens */
+template <typename Owner>
+class RxAnnotation final : public ID3DUserDefinedAnnotation
+{
+public:
+    explicit RxAnnotation(
+        _In_ Owner& Parent)
+        : Parent(Parent)
+    {
+    }
+
+    HRESULT
+    STDMETHODCALLTYPE
+    QueryInterface(
+        _In_ REFIID riid,
+        _COM_Outptr_ void** ppvObject) override
+    {
+        return Parent.QueryInterface(riid, ppvObject);
+    }
+
+    ULONG
+    STDMETHODCALLTYPE
+    AddRef(VOID) override
+    {
+        return Parent.AddRef();
+    }
+
+    ULONG
+    STDMETHODCALLTYPE
+    Release(VOID) override
+    {
+        return Parent.Release();
+    }
+
+    INT
+    STDMETHODCALLTYPE
+    BeginEvent(
+        _In_ LPCWSTR Name) override
+    {
+        UNREFERENCED_PARAMETER(Name);
+        return -1;
+    }
+
+    INT
+    STDMETHODCALLTYPE
+    EndEvent(VOID) override
+    {
+        return -1;
+    }
+
+    VOID
+    STDMETHODCALLTYPE
+    SetMarker(
+        _In_ LPCWSTR Name) override
+    {
+        UNREFERENCED_PARAMETER(Name);
+    }
+
+    BOOL
+    STDMETHODCALLTYPE
+    GetStatus(VOID) override
+    {
+        return FALSE;
+    }
+
+private:
+    Owner& Parent;
+};
+
 class RxImmediateContext final : public ID3D11DeviceContext4
 {
 public:
@@ -160,7 +229,8 @@ public:
         _In_ RxDevice& Owner)
         : Device(Owner),
           VideoContext(Owner),
-          Multithread(*this, Owner)
+          Multithread(*this, Owner),
+          Annotation(*this)
     {
     }
 
@@ -424,6 +494,7 @@ private:
     RxDevice& Device;
     RxVideoContext VideoContext;
     RxMultithread<ID3D11Multithread, RxImmediateContext> Multithread;
+    RxAnnotation<RxImmediateContext> Annotation;
     RxPrivateDataStore PrivateData;
     RxPipelineState Pipeline;
 

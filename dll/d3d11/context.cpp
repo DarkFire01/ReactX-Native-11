@@ -38,6 +38,13 @@ RxImmediateContext::QueryInterface(
         return S_OK;
     }
 
+    if (riid == __uuidof(ID3DUserDefinedAnnotation))
+    {
+        *ppvObject = static_cast<ID3DUserDefinedAnnotation*>(&Annotation);
+        AddRef();
+        return S_OK;
+    }
+
     if (riid == __uuidof(ID3D11VideoContext) && SUCCEEDED(Device.EnsureVideoFuncs()))
     {
         *ppvObject = static_cast<ID3D11VideoContext*>(&VideoContext);
