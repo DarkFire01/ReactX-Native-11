@@ -158,7 +158,9 @@ private:
     BOOL UsesParameter(_In_ const HC_FX_VALUE* Value) const;
     HRESULT CompileRecord(_Inout_ HC_FX9_RECORD& Record);
     HRESULT CompileShader(_In_ const HC_FX_VALUE* Value, _In_ UINT TableFlags, _Out_ std::vector<BYTE>& Code);
-    BOOL CompileExpression(_In_ const HC_FX_VALUE* Value, _In_ UINT TableFlags, _Out_ std::vector<BYTE>& Code);
+    BOOL CompileExpression(_In_ const HC_FX_VALUE* Value, _In_ UINT TableFlags, _Inout_ HcDiagnostics& Messages,
+                           _Out_ std::vector<BYTE>& Code, _Out_ UINT* Components, _Out_ HC_BASE* Base);
+    VOID ExpressionType(_In_ const HC_FX_VALUE* Value, _Out_ UINT* Type, _Out_ UINT* Components);
 
     HcDiagnostics& Diag;
     const HcPreprocessor& Pp;
@@ -976,11 +978,29 @@ HcFx9Builder::Shape(
             break;
     }
 
-    /* Enum names, NULL and expressions are numbers */
+    /* Enum names and NULL are numbers, expressions have the type they compute */
     Out->Type = HC_FX9_TYPE_INT;
-    if (UsesParameter(Value) && State->Type == HcFx9StateFloat)
-        Out->Type = HC_FX9_TYPE_FLOAT;
+    if (UsesParameter(Value))
+        ExpressionType(Value, &Out->Type, &Out->DimA);
     return TRUE;
+}
+
+/* Type an expression computes, from a compile whose messages are thrown away */
+VOID
+HcFx9Builder::ExpressionType(
+    _In_ const HC_FX_VALUE* Value,
+    _Out_ UINT* Type,
+    _Out_ UINT* Components)
+{
+    HcDiagnostics Scratch;
+    std::vector<BYTE> Code;
+    HC_BASE Base = HcBaseFloat;
+
+    *Type = HC_FX9_TYPE_FLOAT;
+    *Components = 1;
+    if (!CompileExpression(Value, 0, Scratch, Code, Components, &Base))
+        return;
+    *Type = Base == HcBaseBool ? HC_FX9_TYPE_BOOL : Base == HcBaseFloat ? HC_FX9_TYPE_FLOAT : HC_FX9_TYPE_INT;
 }
 
 /* Objects must go to a state of their own kind, numbers to the other states */
@@ -1161,7 +1181,7 @@ HcFx9Builder::EvaluateRhs(
     if (UsesParameter(Value))
     {
         Rhs.Constant = FALSE;
-        Rhs.Type = State->Type == HcFx9StateFloat ? HC_FX9_TYPE_FLOAT : HC_FX9_TYPE_INT;
+        ExpressionType(Value, &Rhs.Type, &Rhs.DimA);
         Rhs.Class = Columns ? HC_FX9_CLASS_MATRIX_COLUMNS : HC_FX9_CLASS_MATRIX_ROWS;
         Rhs.Job = HcFx9JobExpression;
         return TRUE;
@@ -1611,10 +1631,12 @@ BOOL
 HcFx9Builder::CompileExpression(
     _In_ const HC_FX_VALUE* Value,
     _In_ UINT TableFlags,
-    _Out_ std::vector<BYTE>& Code)
+    _Inout_ HcDiagnostics& Messages,
+    _Out_ std::vector<BYTE>& Code,
+    _Out_ UINT* Components,
+    _Out_ HC_BASE* Base)
 {
     std::vector<HC_FX9_EXPR_INPUT> Inputs;
-    UINT Components;
 
     for (const HC_FX9_SOURCE_PARAM& Param : Known)
     {
@@ -1628,7 +1650,7 @@ HcFx9Builder::CompileExpression(
             Input.Default = Param.Variable->Constant;
         Inputs.push_back(Input);
     }
-    return HcFx9CompileExpression(Value, Inputs, TableFlags, Diag, Code, &Components);
+    return HcFx9CompileExpression(Value, Inputs, TableFlags, Messages, Code, Components, Base);
 }
 
 HRESULT
@@ -1636,6 +1658,8 @@ HcFx9Builder::CompileRecord(
     _Inout_ HC_FX9_RECORD& Record)
 {
     static const CHAR Expression[] = "ID3DXEffectCompiler::CompileEffect: There was an error compiling expression";
+    UINT Components;
+    HC_BASE Base;
     HRESULT hr;
 
     switch (Record.Job)
@@ -1661,7 +1685,8 @@ HcFx9Builder::CompileRecord(
             return hr;
 
         case HcFx9JobExpression:
-            if (!CompileExpression(Record.Value, Flags1 | D3DCOMPILE_NO_PRESHADER | HC_FX9_INLINE_TABLE_FLAG, Record.Data))
+            if (!CompileExpression(Record.Value, Flags1 | D3DCOMPILE_NO_PRESHADER | HC_FX9_INLINE_TABLE_FLAG, Diag, Record.Data,
+                                   &Components, &Base))
             {
                 Diag.Error(&Record.Value->Location, 0, "%s", Expression);
                 return E_FAIL;
@@ -1673,7 +1698,7 @@ HcFx9Builder::CompileRecord(
             std::vector<BYTE> Code;
             UINT Padded = ((UINT)Record.Text.size() + 4) & ~3u;
 
-            if (!CompileExpression(Record.Value->Args[0], Flags1 | D3DCOMPILE_NO_PRESHADER, Code))
+            if (!CompileExpression(Record.Value->Args[0], Flags1 | D3DCOMPILE_NO_PRESHADER, Diag, Code, &Components, &Base))
             {
                 Diag.Error(&Record.Value->Location, 0, "%s", Expression);
                 return E_FAIL;

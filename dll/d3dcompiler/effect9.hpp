@@ -125,4 +125,5 @@ HcFx9CompileExpression(
     _In_ UINT TableFlags,
     _Inout_ HcDiagnostics& Diag,
     _Out_ std::vector<BYTE>& Blob,
-    _Out_ UINT* Components);
+    _Out_ UINT* Components,
+    _Out_ HC_BASE* Base);
