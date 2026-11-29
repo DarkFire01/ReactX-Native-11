@@ -4102,11 +4102,45 @@ HcCodegen::EmitOp(
 
     if (!Lanes.empty())
     {
+        BOOL Fill = FALSE;
+
         DestLoc = Where(Inst.Result[Lanes[0]]);
         for (UINT Component = 0; Component < 4; Component++)
             Swizzle[Component] = (UCHAR)Lanes[0];
         for (size_t Lane = 0; Lane < Lanes.size(); Lane++)
             Swizzle[Components[Lane]] = (UCHAR)Inst.Swizzle[Lanes[Lane]];
+
+        /* Texture reads that write some components select the rest in order where nothing is written */
+        switch (Inst.Op)
+        {
+            case HcIrSample:
+            case HcIrSampleL:
+            case HcIrSampleB:
+            case HcIrSampleD:
+            case HcIrLd:
+            case HcIrLdMs:
+            case HcIrResInfo:
+                Fill = Lanes.size() < 4;
+                break;
+            default:
+                break;
+        }
+        if (Fill)
+        {
+            UINT Taken = 0;
+            UINT Next = 0;
+
+            for (size_t Lane = 0; Lane < Lanes.size(); Lane++)
+                Taken |= 1u << Inst.Swizzle[Lanes[Lane]];
+            for (UINT Component = 0; Component < 4; Component++)
+            {
+                if (Mask & (1u << Component))
+                    continue;
+                while (Taken & (1u << Next))
+                    Next++;
+                Swizzle[Component] = (UCHAR)Next++;
+            }
+        }
     }
 
     /* The rasterizer stands in for a resource when the render target's samples are asked for */
