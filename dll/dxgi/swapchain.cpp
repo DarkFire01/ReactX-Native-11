@@ -6,6 +6,7 @@
  */
 
 #include "swapchain.hpp"
+#include "colorspace.hpp"
 
 #include <d3d12.h>
 #include <algorithm>
@@ -158,11 +159,20 @@ RxIsFlipModel(
     return Effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || Effect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
 }
 
+/* Formats a YUV video swapchain may have */
+BOOLEAN
+RxIsVideoBufferFormat(
+    _In_ DXGI_FORMAT Format)
+{
+    return Format == DXGI_FORMAT_NV12 || Format == DXGI_FORMAT_YUY2 || Format == DXGI_FORMAT_P010;
+}
+
 static
 BOOLEAN
 RxIsBackBufferFormat(
     _In_ DXGI_FORMAT Format,
-    _In_ BOOLEAN IsFlipModel)
+    _In_ BOOLEAN IsFlipModel,
+    _In_ BOOLEAN IsComposition)
 {
     switch (Format)
     {
@@ -176,6 +186,12 @@ RxIsBackBufferFormat(
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
             return !IsFlipModel;
+
+        /* Video for an overlay plane, only through composition */
+        case DXGI_FORMAT_NV12:
+        case DXGI_FORMAT_YUY2:
+        case DXGI_FORMAT_P010:
+            return IsFlipModel && IsComposition;
 
         default:
             return FALSE;
@@ -344,6 +360,10 @@ RxSwapChain::~RxSwapChain()
     ReleaseBufferQueues();
     if (CompositionSurface != NULL)
         CloseHandle(CompositionSurface);
+    if (DecodeTexture != nullptr)
+        DecodeTexture->Release();
+    if (VideoPresenter != nullptr)
+        VideoPresenter->Release();
     if (RedirectionSurface != nullptr)
         RedirectionSurface->Release();
     if (LatencySemaphore != NULL)
@@ -367,7 +387,9 @@ RxSwapChain::Create(
     _In_ HWND Window,
     _In_ const DXGI_SWAP_CHAIN_DESC1& Desc,
     _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* FullscreenDesc,
-    _Outptr_ RxSwapChain** SwapChain)
+    _Outptr_ RxSwapChain** SwapChain,
+    _In_opt_ HANDLE Surface,
+    _In_opt_ IUnknown* DecodeBuffers)
 {
     BOOLEAN IsFlipModel = RxIsFlipModel(Desc.SwapEffect);
     RxSwapChain* NewSwapChain;
@@ -378,7 +400,7 @@ RxSwapChain::Create(
 
     /* Flip model needs a buffer to render while another is shown; blt model can live with one */
     if (Desc.BufferCount > RxMaximumBufferCount || Desc.BufferCount < (IsFlipModel ? 2u : 1u) ||
-        !RxIsBackBufferFormat(Desc.Format, IsFlipModel) || (IsFlipModel && Desc.SampleDesc.Count != 1) ||
+        !RxIsBackBufferFormat(Desc.Format, IsFlipModel, Window == NULL) || (IsFlipModel && Desc.SampleDesc.Count != 1) ||
         Desc.SampleDesc.Count == 0 || (Desc.Stereo && !IsFlipModel) || (Desc.BufferUsage & ~DXGI_USAGE_SHADER_INPUT &
                                                      ~DXGI_USAGE_RENDER_TARGET_OUTPUT & ~DXGI_USAGE_UNORDERED_ACCESS &
                                                      ~DXGI_USAGE_BACK_BUFFER) != 0)
@@ -388,6 +410,10 @@ RxSwapChain::Create(
 
     /* Without a window there is nothing but composition to show the buffers */
     if (Window == NULL && !IsFlipModel)
+        return DXGI_ERROR_INVALID_CALL;
+
+    /* YUV video swapchains need a video format */
+    if ((Desc.Flags & DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO) && !RxIsVideoBufferFormat(Desc.Format))
         return DXGI_ERROR_INVALID_CALL;
 
     /* Direct3D 12 presents only flip model buffers from a direct queue, and has no GDI or protected buffers */
@@ -440,8 +466,39 @@ RxSwapChain::Create(
         }
     }
 
+    /* A decode swapchain shows the decoder's own texture, one slice per buffer */
+    if (DecodeBuffers != nullptr)
+    {
+        hr = Device->QueryInterface(IID_PPV_ARGS(&NewSwapChain->VideoPresenter));
+        if (FAILED(hr))
+        {
+            NewSwapChain->Release();
+            return DXGI_ERROR_INVALID_CALL;
+        }
+
+        DecodeBuffers->AddRef();
+        NewSwapChain->DecodeTexture = DecodeBuffers;
+        NewSwapChain->DecodeSource = { 0, 0, (LONG)Desc.Width, (LONG)Desc.Height };
+        NewSwapChain->DecodeTarget = NewSwapChain->DecodeSource;
+        NewSwapChain->DecodeWidth = Desc.Width;
+        NewSwapChain->DecodeHeight = Desc.Height;
+    }
+
+    /* Video starts as standard range BT.601 until told otherwise */
+    if (NewSwapChain->IsVideo())
+        NewSwapChain->CurrentColorSpace = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+
+    /* A surface handle from the caller is used as is, through a handle of the swapchain's own */
+    if (Surface != NULL && !DuplicateHandle(GetCurrentProcess(), Surface, GetCurrentProcess(),
+                                            &NewSwapChain->CompositionSurface, 0, FALSE, DUPLICATE_SAME_ACCESS))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        NewSwapChain->Release();
+        return hr;
+    }
+
     /* Flip model swapchains hand their buffers to DWM instead of copying into its surface */
-    if (IsFlipModel)
+    if (IsFlipModel && NewSwapChain->CompositionSurface == NULL)
     {
         hr = NewSwapChain->OpenCompositionSurface();
         if (FAILED(hr) || (Window == NULL && !NewSwapChain->UsesFlipPresent()))
@@ -531,7 +588,14 @@ RxSwapChain::AllocateBuffers()
         PresentedIndex = 0;
     }
 
-    for (Index = 0; Index < Desc.BufferCount; Index++)
+    /* The decoder's texture is the one buffer; its slices are what gets presented */
+    if (IsDecode())
+    {
+        DecodeTexture->AddRef();
+        Buffers.push_back(DecodeTexture);
+    }
+
+    for (Index = 0; !IsDecode() && Index < Desc.BufferCount; Index++)
     {
         hr = Device->CreatePresentBuffer(&Desc, static_cast<IDXGISwapChain4*>(this), &Buffer);
         if (FAILED(hr))
@@ -575,7 +639,8 @@ RxSwapChain::ReleaseBuffers()
     ReleaseGdiCopies();
     for (IUnknown* Buffer : Buffers)
     {
-        Device->DetachPresentBuffer(Buffer);
+        if (!IsDecode())
+            Device->DetachPresentBuffer(Buffer);
         Buffer->Release();
     }
     Buffers.clear();
@@ -838,6 +903,21 @@ RxSwapChain::QueryInterface(
         return S_OK;
     }
 
+    /* Every swapchain answers for its media statistics; only a decode swapchain is one */
+    if (riid == __uuidof(IDXGISwapChainMedia))
+    {
+        *ppvObject = static_cast<IDXGISwapChainMedia*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    if (riid == __uuidof(IDXGIDecodeSwapChain) && IsDecode())
+    {
+        *ppvObject = static_cast<IDXGIDecodeSwapChain*>(this);
+        AddRef();
+        return S_OK;
+    }
+
     if (riid == IID_RxSwapChainComposition)
     {
         *ppvObject = static_cast<IRxSwapChainComposition*>(&Composition);
@@ -958,6 +1038,10 @@ RxSwapChain::Present(
     if (Flags & DXGI_PRESENT_TEST)
         return S_OK;
 
+    /* A decode swapchain presents through PresentBuffer */
+    if (IsDecode())
+        return DXGI_ERROR_INVALID_CALL;
+
     if (IsDirect3D12())
         RxDumpFrame12(PresenterOf(BackBufferIndex()), Buffers[BackBufferIndex()], PresentCount + 1);
     else
@@ -966,7 +1050,7 @@ RxSwapChain::Present(
         RX_TRACE(L"present %u", PresentCount + 1);
 
     if (UsesFlipPresent() && RxGetPresentOverride() == RxPresentOverride::None)
-        hr = PresentFlip(SyncInterval, Flags);
+        hr = PresentFlip(SyncInterval, Flags, RxNoSlice);
     else
         hr = PresentByCopy(SyncInterval);
 
@@ -992,12 +1076,14 @@ RxSwapChain::GetBuffer(
     if (IsDirect3D12())
         return (Buffer < Buffers.size()) ? Buffers[Buffer]->QueryInterface(riid, ppSurface) : DXGI_ERROR_INVALID_CALL;
 
-    /* Only the current back buffer can be written in flip model, and that is always buffer 0 */
-    if (Buffer >= Buffers.size() || (RxIsFlipModel(Desc.SwapEffect) && Buffer != 0 &&
-                                     (Desc.BufferUsage & DXGI_USAGE_SHADER_INPUT) == 0))
+    /* Sequential effects reach every buffer, counted from the back buffer; discard effects only that one */
+    if (Buffer != 0 && Desc.SwapEffect != DXGI_SWAP_EFFECT_SEQUENTIAL &&
+        Desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
     {
         return DXGI_ERROR_INVALID_CALL;
     }
+    if (Buffer >= Buffers.size())
+        return DXGI_ERROR_INVALID_CALL;
 
     return Buffers[Buffer]->QueryInterface(riid, ppSurface);
 }
@@ -1384,7 +1470,8 @@ RxSwapChain::Resize(
     if (IsDirect3D12())
     {
         if (BufferCount > RxMaximumBufferCount || ((Desc.Flags ^ SwapChainFlags) & RxResizeFixedFlags) != 0 ||
-            BufferCount == 1 || (NewFormat != DXGI_FORMAT_UNKNOWN && !RxIsBackBufferFormat(NewFormat, TRUE)))
+            BufferCount == 1 ||
+            (NewFormat != DXGI_FORMAT_UNKNOWN && !RxIsBackBufferFormat(NewFormat, TRUE, Window == NULL)))
         {
             return E_INVALIDARG;
         }
@@ -1437,7 +1524,8 @@ RxSwapChain::Resize(
     Desc.Width = Width ? Width : std::max<LONG>(Client.right - Client.left, 1);
     Desc.Height = Height ? Height : std::max<LONG>(Client.bottom - Client.top, 1);
 
-    if (Desc.BufferCount > RxMaximumBufferCount || !RxIsBackBufferFormat(Desc.Format, RxIsFlipModel(Desc.SwapEffect)))
+    if (Desc.BufferCount > RxMaximumBufferCount ||
+        !RxIsBackBufferFormat(Desc.Format, RxIsFlipModel(Desc.SwapEffect), Window == NULL))
     {
         for (IRxPresentDevice* Taken : NewQueues)
             Taken->Release();
@@ -1878,22 +1966,28 @@ RxSwapChain::GetMatrixTransform(
     return DXGI_ERROR_INVALID_CALL;
 }
 
-/* What a color space can do with this swapchain's format, as CheckColorSpaceSupport reports it */
-static
-UINT
-RxColorSpaceSupport(
-    _In_ DXGI_FORMAT Format,
+/*
+ * A color space this swapchain can present in: sRGB and scRGB always, others when flip model buffers
+ * in it can be converted by the compositor to the desktop's format.
+ */
+BOOLEAN
+RxSwapChain::IsColorSpaceSupported(
     _In_ DXGI_COLOR_SPACE_TYPE ColorSpace)
 {
-    BOOLEAN IsHalfFloat = (Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    ID3D11Device* Device11 = nullptr;
+    BOOLEAN IsSupported;
 
-    /* Half float buffers are linear scRGB; everything else starts from sRGB */
-    if (IsHalfFloat)
-        return (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-                                                                       : 0;
+    if (!RxIsSwapChainColorSpaceFor(Desc.Format, ColorSpace))
+        return FALSE;
+    if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 || ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+        return TRUE;
+    if (!RxIsFlipModel(Desc.SwapEffect) || FAILED(Device->QueryInterface(IID_PPV_ARGS(&Device11))))
+        return FALSE;
 
-    return (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-                                                                   : 0;
+    IsSupported = RxCompositorTakesColorSpace(Device11, Desc.Format, ColorSpace, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                              DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    Device11->Release();
+    return IsSupported;
 }
 
 HRESULT
@@ -1905,7 +1999,7 @@ RxSwapChain::CheckColorSpaceSupport(
     if (pColorSpaceSupport == nullptr)
         return E_INVALIDARG;
 
-    *pColorSpaceSupport = RxColorSpaceSupport(Desc.Format, ColorSpace);
+    *pColorSpaceSupport = IsColorSpaceSupported(ColorSpace) ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
     return S_OK;
 }
 
@@ -1914,7 +2008,7 @@ STDMETHODCALLTYPE
 RxSwapChain::SetColorSpace1(
     _In_ DXGI_COLOR_SPACE_TYPE NewColorSpace)
 {
-    if (RxColorSpaceSupport(Desc.Format, NewColorSpace) == 0)
+    if (!IsColorSpaceSupported(NewColorSpace))
         return E_INVALIDARG;
 
     CurrentColorSpace = NewColorSpace;

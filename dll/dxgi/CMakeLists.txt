@@ -1,6 +1,7 @@
 nt_add_usermode_dll(dxgi
     DEF dxgi.def
     SOURCES
+        colorspace.cpp
         dxgiadapter.cpp
         dxgiadapter_stubs.cpp
         dxgievents.cpp
@@ -15,9 +16,11 @@ nt_add_usermode_dll(dxgi
         dxgioutput.cpp
         dxgioutput_stubs.cpp
         outputdupl.cpp
+        outputoverlay.cpp
         readback12.cpp
         swapchain.cpp
         swapchainflip.cpp
+        swapchainvideo.cpp
         swapchain_stubs.cpp)
 
 target_link_libraries(dxgi PRIVATE rxcommon user32 advapi32 version dxguid)

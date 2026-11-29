@@ -75,6 +75,14 @@ public:
         return Desc.AdapterLuid;
     }
 
+    /* TRUE for the output the adapter lists first, the one showing the primary desktop */
+    BOOLEAN
+    IsFirstOutput(
+        _In_ UINT VidPnSourceId) const
+    {
+        return !Outputs.empty() && Outputs[0].VidPnSourceId == VidPnSourceId;
+    }
+
 private:
     explicit RxDxgiAdapter(
         _In_ RxDxgiFactory* Factory);
@@ -126,6 +134,19 @@ public:
     Release(VOID) override;
 
 #include "dxgioutput.inl"
+
+    /* What an output's overlay planes can do, as CheckOverlaySupport and its relatives use it */
+    struct OverlayCaps
+    {
+        UINT MaxPlanes;
+        UINT MaxRgbPlanes;
+        UINT MaxYuvPlanes;
+        BOOLEAN CanStretchRgb;
+        BOOLEAN CanStretchYuv;
+        FLOAT MaxStretch;
+        FLOAT MaxShrink;
+        FLOAT PostCompositionStretch;
+    };
 
     /* The kernel's id for the video present source behind this output */
     UINT
@@ -203,6 +224,18 @@ private:
 
     ~RxDxgiOutput();
 
+    /* Overlay planes are used on the primary output, or on another one the driver allows them on */
+    BOOLEAN
+    IsOverlayAllowed();
+
+    /* The kernel describes overlay planes itself from WDDM 2.x drivers that say so */
+    BOOLEAN
+    HasKernelOverlayCaps();
+
+    HRESULT
+    QueryOverlayCaps(
+        _Out_ OverlayCaps* Caps);
+
     /* Modes in DXGI terms for one format, sorted, before any flag filtering */
     HRESULT
     ListModes(
@@ -222,9 +255,13 @@ private:
     RxOutputInfo Info = {};
     D3DKMT_HANDLE KmtAdapter = 0;
     RxPrivateDataStore PrivateData;
+
+    /* Kernel overlay answers do not change for an output, so they are asked once */
+    INT OverlayAllowed = -1;
+    INT KernelOverlayCaps = -1;
 };
 
-class RxDxgiFactory final : public IDXGIFactory7, public IDXGIFactoryDWM
+class RxDxgiFactory final : public IDXGIFactory7, public IDXGIFactoryDWM, public IDXGIFactoryMedia
 {
 public:
     /* Creation flag for factories made by CreateDXGIFactory; GetCreationFlags reports it as Windows does */
@@ -252,6 +289,25 @@ public:
 
 #include "dxgifactory.inl"
 
+    /* IDXGIFactoryMedia: swapchains bound to a composition surface the caller made */
+    HRESULT
+    STDMETHODCALLTYPE
+    CreateSwapChainForCompositionSurfaceHandle(
+        _In_ IUnknown* pDevice,
+        _In_opt_ HANDLE hSurface,
+        _In_ const DXGI_SWAP_CHAIN_DESC1* pDesc,
+        _In_opt_ IDXGIOutput* pRestrictToOutput,
+        _COM_Outptr_ IDXGISwapChain1** ppSwapChain) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    CreateDecodeSwapChainForCompositionSurfaceHandle(
+        _In_ IUnknown* pDevice,
+        _In_opt_ HANDLE hSurface,
+        _In_ DXGI_DECODE_SWAP_CHAIN_DESC* pDesc,
+        _In_ IDXGIResource* pYuvDecodeBuffers,
+        _In_opt_ IDXGIOutput* pRestrictToOutput,
+        _COM_Outptr_ IDXGIDecodeSwapChain** ppSwapChain) override;
 
     /* Swapchains add themselves when made and remove themselves when destroyed */
     VOID

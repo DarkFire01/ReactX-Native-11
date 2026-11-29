@@ -131,9 +131,14 @@ private:
     RxSwapChain& SwapChain;
 };
 
-class RxSwapChain final : public IDXGISwapChain4
+class RxSwapChain final : public IDXGISwapChain4, public IDXGIDecodeSwapChain, public IDXGISwapChainMedia
 {
 public:
+    /*
+     * Surface is a composition surface handle the buffers are bound to instead of one of the
+     * swapchain's own. DecodeBuffers makes a decode swapchain whose buffers are the slices of
+     * that decoder output texture.
+     */
     static
     HRESULT
     Create(
@@ -142,7 +147,9 @@ public:
         _In_ HWND Window,
         _In_ const DXGI_SWAP_CHAIN_DESC1& Desc,
         _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* FullscreenDesc,
-        _Outptr_ RxSwapChain** SwapChain);
+        _Outptr_ RxSwapChain** SwapChain,
+        _In_opt_ HANDLE Surface = NULL,
+        _In_opt_ IUnknown* DecodeBuffers = nullptr);
 
     HRESULT
     STDMETHODCALLTYPE
@@ -159,6 +166,73 @@ public:
     Release(VOID) override;
 
 #include "swapchain.inl"
+
+    /* IDXGIDecodeSwapChain */
+    HRESULT
+    STDMETHODCALLTYPE
+    PresentBuffer(
+        _In_ UINT BufferToPresent,
+        _In_ UINT SyncInterval,
+        _In_ UINT Flags) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    SetSourceRect(
+        _In_ const RECT* pRect) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    SetTargetRect(
+        _In_ const RECT* pRect) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    SetDestSize(
+        _In_ UINT Width,
+        _In_ UINT Height) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    GetSourceRect(
+        _Out_ RECT* pRect) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    GetTargetRect(
+        _Out_ RECT* pRect) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    GetDestSize(
+        _Out_ UINT* pWidth,
+        _Out_ UINT* pHeight) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    SetColorSpace(
+        _In_ DXGI_MULTIPLANE_OVERLAY_YCbCr_FLAGS ColorSpace) override;
+
+    DXGI_MULTIPLANE_OVERLAY_YCbCr_FLAGS
+    STDMETHODCALLTYPE
+    GetColorSpace(VOID) override;
+
+    /* IDXGISwapChainMedia */
+    HRESULT
+    STDMETHODCALLTYPE
+    GetFrameStatisticsMedia(
+        _Out_ DXGI_FRAME_STATISTICS_MEDIA* pStats) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    SetPresentDuration(
+        _In_ UINT Duration) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    CheckPresentDurationSupport(
+        _In_ UINT DesiredPresentDuration,
+        _Out_ UINT* pClosestSmallerPresentDuration,
+        _Out_ UINT* pClosestLargerPresentDuration) override;
 
     HWND
     GetWindow() const
@@ -311,10 +385,26 @@ private:
     VOID
     UnbindBuffers();
 
+    /* Slice names the decoder output slice a decode swapchain shows; others pass RxNoSlice */
     HRESULT
     PresentFlip(
         _In_ UINT SyncInterval,
-        _In_ UINT Flags);
+        _In_ UINT Flags,
+        _In_ UINT Slice);
+
+    BOOLEAN
+    IsDecode() const
+    {
+        return DecodeTexture != nullptr;
+    }
+
+    BOOLEAN
+    IsColorSpaceSupported(
+        _In_ DXGI_COLOR_SPACE_TYPE ColorSpace);
+
+    /* Video buffers: a decode swapchain, or a composition swapchain of a video format */
+    BOOLEAN
+    IsVideo() const;
 
     /* With no compositor, the kernel copies the frame straight into the window's visible part of the screen */
     HRESULT
@@ -402,6 +492,18 @@ private:
     UINT SourceWidth = 0;
     UINT SourceHeight = 0;
     DXGI_COLOR_SPACE_TYPE CurrentColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+
+    /* Decode swapchains: the decoder's texture, and where its picture lands in the visual */
+    IUnknown* DecodeTexture = nullptr;
+    IRxVideoPresentDevice* VideoPresenter = nullptr;
+    RECT DecodeSource = {};
+    RECT DecodeTarget = {};
+    UINT DecodeWidth = 0;
+    UINT DecodeHeight = 0;
+    DXGI_MULTIPLANE_OVERLAY_YCbCr_FLAGS DecodeColorFlags = (DXGI_MULTIPLANE_OVERLAY_YCbCr_FLAGS)0;
+
+    /* What SetPresentDuration asked for, in 100 ns units; zero is the display's own timing */
+    UINT PresentDuration = 0;
     DXGI_HDR_METADATA_TYPE MetadataType = DXGI_HDR_METADATA_TYPE_NONE;
     BOOLEAN IsMetadataChanged = FALSE;
 
@@ -411,6 +513,14 @@ private:
     DXGI_MODE_ROTATION Rotation = DXGI_MODE_ROTATION_IDENTITY;
     RxPrivateDataStore PrivateData;
 };
+
+/* Formats a YUV video swapchain may have */
+BOOLEAN
+RxIsVideoBufferFormat(
+    _In_ DXGI_FORMAT Format);
+
+/* What PresentFlip is given for swapchains that are not decode swapchains */
+constexpr UINT RxNoSlice = ~0u;
 
 /* Writes the back buffer to reactx-frame-<n>.bmp when dumpframes= in reactx.ini lists that present */
 VOID

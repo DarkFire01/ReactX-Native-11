@@ -10,6 +10,7 @@
 #include "dwmswapchain.hpp"
 
 #include <corewindow.h>
+#include <d3d11.h>
 #include <algorithm>
 
 /* An adapter's place in the factory's list; lower comes first and ties keep kernel order */
@@ -366,6 +367,13 @@ RxDxgiFactory::QueryInterface(
     if (riid == __uuidof(IDXGIFactoryDWM))
     {
         *ppvObject = static_cast<IDXGIFactoryDWM*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    if (riid == __uuidof(IDXGIFactoryMedia))
+    {
+        *ppvObject = static_cast<IDXGIFactoryMedia*>(this);
         AddRef();
         return S_OK;
     }
@@ -1222,5 +1230,137 @@ RxDxgiFactory::CreateSwapChainForCoreWindow(
     }
 
     Identity->Release();
+    return hr;
+}
+
+/* Swapchains for a composition surface handle */
+
+HRESULT
+STDMETHODCALLTYPE
+RxDxgiFactory::CreateSwapChainForCompositionSurfaceHandle(
+    _In_ IUnknown* pDevice,
+    _In_opt_ HANDLE hSurface,
+    _In_ const DXGI_SWAP_CHAIN_DESC1* pDesc,
+    _In_opt_ IDXGIOutput* pRestrictToOutput,
+    _COM_Outptr_ IDXGISwapChain1** ppSwapChain)
+{
+    IRxPresentDevice* Device;
+    RxSwapChain* SwapChain;
+    HRESULT hr;
+
+    UNREFERENCED_PARAMETER(pRestrictToOutput);
+
+    if (ppSwapChain == nullptr)
+        return DXGI_ERROR_INVALID_CALL;
+    *ppSwapChain = nullptr;
+
+    /* The same rules as any composition swapchain */
+    if (pDevice == nullptr || pDesc == nullptr || pDesc->Width == 0 || pDesc->Height == 0 ||
+        (pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD) ||
+        pDesc->Scaling != DXGI_SCALING_STRETCH || pDesc->AlphaMode == DXGI_ALPHA_MODE_STRAIGHT)
+    {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    if (!RxIsReactXDevice(pDevice))
+    {
+        IDXGIFactoryMedia* System = nullptr;
+
+        RX_TRACE(L"surface handle swapchain for a device from another runtime goes to the system DXGI");
+        if (RxGetSystemFactory() == nullptr || FAILED(RxGetSystemFactory()->QueryInterface(IID_PPV_ARGS(&System))))
+            return DXGI_ERROR_INVALID_CALL;
+        hr = System->CreateSwapChainForCompositionSurfaceHandle(pDevice, hSurface, pDesc, nullptr, ppSwapChain);
+        System->Release();
+        return hr;
+    }
+
+    if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&Device))))
+        return DXGI_ERROR_INVALID_CALL;
+
+    hr = RxSwapChain::Create(*this, Device, NULL, *pDesc, nullptr, &SwapChain, hSurface);
+    Device->Release();
+    RX_TRACE(L"surface handle swapchain %ux%u format %u effect %u buffers %u flags %X: 0x%08lX", pDesc->Width,
+             pDesc->Height, pDesc->Format, pDesc->SwapEffect, pDesc->BufferCount, pDesc->Flags, hr);
+    if (SUCCEEDED(hr))
+        *ppSwapChain = SwapChain;
+    return hr;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxDxgiFactory::CreateDecodeSwapChainForCompositionSurfaceHandle(
+    _In_ IUnknown* pDevice,
+    _In_opt_ HANDLE hSurface,
+    _In_ DXGI_DECODE_SWAP_CHAIN_DESC* pDesc,
+    _In_ IDXGIResource* pYuvDecodeBuffers,
+    _In_opt_ IDXGIOutput* pRestrictToOutput,
+    _COM_Outptr_ IDXGIDecodeSwapChain** ppSwapChain)
+{
+    DXGI_SWAP_CHAIN_DESC1 Desc = {};
+    D3D11_TEXTURE2D_DESC Texture;
+    ID3D11Texture2D* Buffers;
+    IRxPresentDevice* Device;
+    RxSwapChain* SwapChain;
+    HRESULT hr;
+
+    UNREFERENCED_PARAMETER(pRestrictToOutput);
+
+    if (ppSwapChain == nullptr)
+        return DXGI_ERROR_INVALID_CALL;
+    *ppSwapChain = nullptr;
+    if (pDevice == nullptr || pDesc == nullptr || pYuvDecodeBuffers == nullptr)
+        return DXGI_ERROR_INVALID_CALL;
+
+    if (!RxIsReactXDevice(pDevice))
+    {
+        IDXGIFactoryMedia* System = nullptr;
+
+        RX_TRACE(L"decode swapchain for a device from another runtime goes to the system DXGI");
+        if (RxGetSystemFactory() == nullptr || FAILED(RxGetSystemFactory()->QueryInterface(IID_PPV_ARGS(&System))))
+            return DXGI_ERROR_INVALID_CALL;
+        hr = System->CreateDecodeSwapChainForCompositionSurfaceHandle(pDevice, hSurface, pDesc, pYuvDecodeBuffers,
+                                                                     nullptr, ppSwapChain);
+        System->Release();
+        return hr;
+    }
+
+    hr = pYuvDecodeBuffers->QueryInterface(IID_PPV_ARGS(&Buffers));
+    if (FAILED(hr))
+        return hr;
+    Buffers->GetDesc(&Texture);
+
+    /* The decoder's texture is shown as it is, so it can not be one the application shares */
+    if (Texture.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                             D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+    {
+        Buffers->Release();
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    /* One buffer per slice of the texture, flipped in sequence and never blended */
+    Desc.Width = Texture.Width;
+    Desc.Height = Texture.Height;
+    Desc.Format = Texture.Format;
+    Desc.SampleDesc.Count = 1;
+    Desc.BufferUsage = DXGI_USAGE_BACK_BUFFER;
+    Desc.BufferCount = Texture.ArraySize;
+    Desc.Scaling = DXGI_SCALING_STRETCH;
+    Desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    Desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    Desc.Flags = pDesc->Flags;
+
+    if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&Device))))
+    {
+        Buffers->Release();
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    hr = RxSwapChain::Create(*this, Device, NULL, Desc, nullptr, &SwapChain, hSurface, Buffers);
+    Device->Release();
+    Buffers->Release();
+    RX_TRACE(L"decode swapchain %ux%u format %u slices %u flags %X: 0x%08lX", Desc.Width, Desc.Height, Desc.Format,
+             Desc.BufferCount, Desc.Flags, hr);
+    if (SUCCEEDED(hr))
+        *ppSwapChain = static_cast<IDXGIDecodeSwapChain*>(SwapChain);
     return hr;
 }

@@ -15,15 +15,15 @@ typedef HRESULT (WINAPI* PFN_RX_CREATE_SURFACE_HANDLE)(
 
 typedef NTSTATUS (APIENTRY* PFN_RX_BIND_SURFACE)(
     _In_ HANDLE Surface,
-    _In_ UINT64 Binding,
-    _In_ UINT64 Upgrade,
+    _In_ ULONG_PTR Binding,
+    _In_ ULONG_PTR Upgrade,
     _In_ BOOLEAN Option,
     _Inout_ UINT64* Version,
     _Inout_ VOID* BindInfo);
 
 typedef NTSTATUS (APIENTRY* PFN_RX_UNBIND_SURFACE)(
     _In_ HANDLE Surface,
-    _In_ UINT64 Binding);
+    _In_ ULONG_PTR Binding);
 
 typedef NTSTATUS (APIENTRY* PFN_RX_NOTIFY_SURFACE)(
     _In_ HANDLE Surface,
@@ -41,7 +41,7 @@ struct RxCompositionRoutines
 constexpr DWORD RxSurfaceAllAccess = 3;
 
 /* Binding kind for a flip model swapchain, and the bind info revision this layout is */
-constexpr UINT64 RxFlipBinding = 1;
+constexpr ULONG_PTR RxFlipBinding = 1;
 constexpr UINT64 RxBindInfoVersion = 2;
 
 /*
@@ -51,6 +51,8 @@ constexpr UINT64 RxBindInfoVersion = 2;
 constexpr SIZE_T RxBindInfoSize = 0x518;
 constexpr SIZE_T RxBindIdOffset = 0x000;
 constexpr SIZE_T RxBindAlphaOffset = 0x008;
+constexpr SIZE_T RxBindDecodeOffset = 0x018;
+constexpr SIZE_T RxBindYuvOffset = 0x034;
 constexpr SIZE_T RxBindColorSpaceOffset = 0x038;
 constexpr SIZE_T RxBindEnabledOffset = 0x04C;
 constexpr SIZE_T RxBindFlagsOffset = 0x090;
@@ -66,9 +68,10 @@ constexpr UINT RxBindFlagsBase = 0x250;
 constexpr UINT RxBindFlagsManyDiscard = 0x100;
 constexpr UINT RxBindFlagsTearing = 0x800;
 
-/* Surface kinds: plain RGB, and RGB with a second eye */
+/* Surface kinds: plain RGB, RGB with a second eye, and video */
 constexpr UINT RxBindKindRgb = 2;
 constexpr UINT RxBindKindStereo = 3;
+constexpr UINT RxBindKindVideo = 4;
 
 /* How long a present waits for the compositor to give a frame slot back */
 constexpr DWORD RxPresentLimitTimeout = 2000;
@@ -216,6 +219,13 @@ RxSwapChain::BindBuffers()
         RxPutBindField(Bind.Info, RxBindBuffersOffset + Index * sizeof(Entry), Entry);
     }
 
+    /* A decode swapchain lists the one texture once per slice */
+    for (Index = 1; IsDecode() && Index < Desc.BufferCount; Index++)
+    {
+        Entry.Subresource = Index;
+        RxPutBindField(Bind.Info, RxBindBuffersOffset + Index * sizeof(Entry), Entry);
+    }
+
     /* A waitable swapchain throttles on its own semaphore; others share the device's */
     Limit = (LatencySemaphore != NULL) ? LatencySemaphore : Device->GetPresentLimitSemaphore();
 
@@ -229,8 +239,16 @@ RxSwapChain::BindBuffers()
     RxPutBindField(Bind.Info, RxBindColorSpaceOffset, (UINT)CurrentColorSpace);
     RxPutBindField(Bind.Info, RxBindEnabledOffset, (UINT)1);
     RxPutBindField(Bind.Info, RxBindFlagsOffset, BindFlags);
-    RxPutBindField(Bind.Info, RxBindKindOffset, Desc.Stereo ? RxBindKindStereo : RxBindKindRgb);
-    RxPutBindField(Bind.Info, RxBindCountOffset, (UINT)Buffers.size());
+    if (IsVideo())
+    {
+        RxPutBindField(Bind.Info, IsDecode() ? RxBindDecodeOffset : RxBindYuvOffset, (UINT)1);
+        RxPutBindField(Bind.Info, RxBindKindOffset, RxBindKindVideo);
+    }
+    else
+    {
+        RxPutBindField(Bind.Info, RxBindKindOffset, Desc.Stereo ? RxBindKindStereo : RxBindKindRgb);
+    }
+    RxPutBindField(Bind.Info, RxBindCountOffset, Desc.BufferCount);
     RxPutBindField(Bind.Info, RxBindWindowOffset, Window);
     RxPutBindField(Bind.Info, RxBindLimitOffset, Limit);
     RxPutBindField(Bind.Info, RxBindFenceOffset, FlipFenceHandle);
@@ -248,7 +266,8 @@ RxSwapChain::BindBuffers()
     IsBound = TRUE;
     CurrentIndex = 0;
     PresentedIndex = 0;
-    RX_TRACE(L"flip swapchain bound: %u buffers, binding %llu", (UINT)Buffers.size(), BindingId);
+    RX_TRACE(L"flip swapchain bound: %u buffers, binding %llu%s", Desc.BufferCount, BindingId,
+             IsDecode() ? L" (decode)" : L"");
     return S_OK;
 }
 
@@ -274,10 +293,17 @@ RxSwapChain::UnbindBuffers()
     SharedBuffers.clear();
 }
 
+BOOLEAN
+RxSwapChain::IsVideo() const
+{
+    return IsDecode() || RxIsVideoBufferFormat(Desc.Format);
+}
+
 HRESULT
 RxSwapChain::PresentFlip(
     _In_ UINT SyncInterval,
-    _In_ UINT Flags)
+    _In_ UINT Flags,
+    _In_ UINT Slice)
 {
     static const FLOAT Identity[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
     D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN* Flip;
@@ -333,6 +359,22 @@ RxSwapChain::PresentFlip(
     Flip->DirtyRegions.NumRects = 1;
     Flip->DirtyRegions.Rects[0] = Flip->SourceRect;
 
+    /* Video says where its picture goes; a decode swapchain also scales it there and redraws the whole slice */
+    if (IsVideo())
+        Flip->TargetRect = Flip->SourceRect;
+    if (IsDecode())
+    {
+        Flip->SwapChainIndex = Slice;
+        Flip->RevealColor[3] = 1.0f;
+        Flip->SourceRect = DecodeSource;
+        Flip->TargetRect = DecodeTarget;
+        Flip->DestWidth = DecodeWidth;
+        Flip->DestHeight = DecodeHeight;
+        Flip->Transform[0] = (FLOAT)DecodeWidth / (FLOAT)(DecodeSource.right - DecodeSource.left);
+        Flip->Transform[3] = (FLOAT)DecodeHeight / (FLOAT)(DecodeSource.bottom - DecodeSource.top);
+        Flip->DirtyRegions.Rects[0] = { 0, 0, (LONG)Desc.Width, (LONG)Desc.Height };
+    }
+
     /* Metadata rides along with every present once set; the flag marks the one that changed it */
     Flip->HDRMetaDataType = (D3DDDI_HDR_METADATA_TYPE)MetadataType;
     if (MetadataType == DXGI_HDR_METADATA_TYPE_HDR10)
@@ -366,7 +408,10 @@ RxSwapChain::PresentFlip(
     }
     Flip->Flags.CompSurfaceNotifiedEarly = 1;
 
-    hr = PresenterOf(BackBufferIndex())->PresentFlip(Buffers[BackBufferIndex()], Context);
+    if (IsDecode())
+        hr = VideoPresenter->PresentSlice(DecodeTexture, Slice, Context);
+    else
+        hr = PresenterOf(BackBufferIndex())->PresentFlip(Buffers[BackBufferIndex()], Context);
     if (FAILED(hr))
     {
         RX_TRACE(L"flip present failed 0x%08lX", hr);
@@ -383,6 +428,8 @@ RxSwapChain::PresentFlip(
 
     /* D3D11 keeps buffer 0 the one to draw to by moving identities along with the index */
     FenceValue++;
+    if (IsDecode())
+        return hr;
     if (IsDirect3D12())
     {
         AdvanceBackBuffer();
