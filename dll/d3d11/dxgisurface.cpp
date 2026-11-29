@@ -119,8 +119,11 @@ RxDxgiSurface::GetSharedHandle(
         return E_INVALIDARG;
     if (pSharedHandle == nullptr)
         return E_INVALIDARG;
-    if (Resource != nullptr && Resource->GetShareKind() == RxShareKind::NtHandle)
+    if (Resource != nullptr && (Resource->GetShareKind() == RxShareKind::NtHandle ||
+                                Resource->GetShareKind() == RxShareKind::SwapChain))
+    {
         return E_INVALIDARG;
+    }
 
     *pSharedHandle = Resource ? (HANDLE)(ULONG_PTR)Resource->GetGlobalShare() : NULL;
     return S_OK;

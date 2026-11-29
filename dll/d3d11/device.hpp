@@ -585,7 +585,7 @@ private:
 };
 
 /* The device as the ReactX dxgi.dll sees it when it builds a swapchain */
-class RxPresentBridge final : public IRxPresentDevice
+class RxPresentBridge final : public IRxPresentDevice, public IRxVideoPresentDevice
 {
 public:
     explicit RxPresentBridge(
@@ -726,6 +726,21 @@ public:
     STDMETHODCALLTYPE
     IsBufferDcHeld(
         _In_ IUnknown* Buffer) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    PresentSlice(
+        _In_ IUnknown* Buffer,
+        _In_ UINT Slice,
+        _In_ RxPresentContext* Context) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    CheckOverlayColorSpace(
+        _In_ UINT VidPnSourceId,
+        _In_ DXGI_FORMAT Format,
+        _In_ DXGI_COLOR_SPACE_TYPE ColorSpace,
+        _Out_ BOOL* Supported) override;
 
     ~RxPresentBridge();
 
@@ -935,6 +950,12 @@ public:
     GetPrivateDataStore()
     {
         return PrivateData;
+    }
+
+    RxPresentBridge&
+    GetPresentBridge()
+    {
+        return PresentBridge;
     }
 
     const RxDxgiDevice&

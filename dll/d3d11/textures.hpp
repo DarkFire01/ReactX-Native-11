@@ -44,6 +44,11 @@ struct RxResourceInfo
     }
 };
 
+/* The record of a 2D texture the compositor reads in place, shared through the kernel only */
+RxSharedTextureRecord
+RxMakeCompositorRecord(
+    _In_ const D3D11_TEXTURE2D_DESC& Desc);
+
 /* Fills Info for a resource of this runtime; FALSE for anything else */
 BOOLEAN
 RxDescribeResource(
@@ -205,6 +210,21 @@ public:
         _Out_ Desc* pDesc) override
     {
         *pDesc = Description;
+
+        /* Once DirectComposition guards a texture it shows as guarded and no longer readable or shared */
+        if (Resource.IsGuardable)
+        {
+            pDesc->BindFlags &= ~(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+            pDesc->MiscFlags &= ~(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
+            pDesc->MiscFlags |= D3D11_RESOURCE_MISC_GUARDED;
+        }
+    }
+
+    /* The description the texture was made with, whatever GetDesc reports */
+    const Desc&
+    GetCreationDesc() const
+    {
+        return Description;
     }
 
     DdiResource&

@@ -145,6 +145,9 @@ DdiResource::~DdiResource()
 {
     D3DKMT_DESTROYALLOCATION Destroy = {};
 
+    if (CompositionSurface != NULL)
+        RxCloseCompositionSurface(CompositionSurface);
+
     if (IsCreated)
         Device.GetDeviceFuncs().pfnDestroyResource(Device.GetDriverDevice(), Handle);
 

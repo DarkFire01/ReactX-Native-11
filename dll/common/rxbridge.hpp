@@ -192,6 +192,29 @@ struct __declspec(uuid("3c8a5e71-94d2-4f06-b1e8-6d27a0c45f93")) IRxPresentDevice
         _In_ IUnknown* Buffer) = 0;
 };
 
+/* What a Direct3D 11 device adds for video swapchains and overlay queries */
+struct __declspec(uuid("5d2b8e41-7a06-4c93-9f1e-c3a804b6d725")) IRxVideoPresentDevice : public IUnknown
+{
+    /* PresentFlip for one array slice of a buffer, as a decode swapchain presents its decoder output */
+    virtual
+    HRESULT
+    STDMETHODCALLTYPE
+    PresentSlice(
+        _In_ IUnknown* Buffer,
+        _In_ UINT Slice,
+        _In_ RxPresentContext* Context) = 0;
+
+    /* Asks the driver whether an overlay plane takes a format in a color space; S_FALSE when it cannot say */
+    virtual
+    HRESULT
+    STDMETHODCALLTYPE
+    CheckOverlayColorSpace(
+        _In_ UINT VidPnSourceId,
+        _In_ DXGI_FORMAT Format,
+        _In_ DXGI_COLOR_SPACE_TYPE ColorSpace,
+        _Out_ BOOL* Supported) = 0;
+};
+
 /*
  * A ReactX Direct3D 12 command queue answers QueryInterface for this and for IRxPresentDevice.
  * Buffers are ID3D12Resource objects that keep their identities; PresentFlip and SubmitPresent

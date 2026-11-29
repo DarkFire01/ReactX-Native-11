@@ -174,6 +174,26 @@ RxPresentBridge::GetAdapterLuid(
     return S_OK;
 }
 
+RxSharedTextureRecord
+RxMakeCompositorRecord(
+    _In_ const D3D11_TEXTURE2D_DESC& Desc)
+{
+    RxSharedTextureRecord Record = {};
+
+    Record.Size = sizeof(Record);
+    Record.Version = RxSharedRecordVersion;
+    Record.Width = Desc.Width;
+    Record.Height = Desc.Height;
+    Record.Format = Desc.Format;
+    memcpy(Record.Constants, RxSharedRecordConstants, sizeof(Record.Constants));
+    Record.Constants[RxSharedRecordArraySizeIndex] = Desc.ArraySize;
+    Record.Dimension = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+    Record.Desc = Desc;
+    Record.Desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+    Record.Desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    return Record;
+}
+
 HRESULT
 STDMETHODCALLTYPE
 RxPresentBridge::CreatePresentBuffer(
@@ -208,17 +228,7 @@ RxPresentBridge::CreatePresentBuffer(
     /* Flip model buffers are read by the compositor straight from the swapchain */
     if (Desc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || Desc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD)
     {
-        Record.Size = sizeof(Record);
-        Record.Version = RxSharedRecordVersion;
-        Record.Width = TextureDesc.Width;
-        Record.Height = TextureDesc.Height;
-        Record.Format = TextureDesc.Format;
-        memcpy(Record.Constants, RxSharedRecordConstants, sizeof(Record.Constants));
-        Record.Constants[RxSharedRecordArraySizeIndex] = TextureDesc.ArraySize;
-        Record.Dimension = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
-        Record.Desc = TextureDesc;
-        Record.Desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-        Record.Desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        Record = RxMakeCompositorRecord(TextureDesc);
         SharedRecord = &Record;
         MiscFlags |= D3D10_DDI_RESOURCE_MISC_SHARED;
         BindFlags |= D3D10_DDI_BIND_SHADER_RESOURCE;
@@ -518,6 +528,16 @@ RxPresentBridge::PresentFlip(
     _In_ IUnknown* Buffer,
     _In_ RxPresentContext* Context)
 {
+    return PresentSlice(Buffer, 0, Context);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxPresentBridge::PresentSlice(
+    _In_ IUnknown* Buffer,
+    _In_ UINT Slice,
+    _In_ RxPresentContext* Context)
+{
     RxTexture2D* Source = RxUnwrap<RxTexture2D>(Buffer);
     DXGI1_6_1_DDI_ARG_PRESENT Args = {};
     DXGI_DDI_ARG_PRESENTSURFACE Surface = {};
@@ -533,6 +553,7 @@ RxPresentBridge::PresentFlip(
 
         Legacy.hDevice = (DXGI_DDI_HDEVICE)Device.GetDriverDevice().pDrvPrivate;
         Legacy.hSurfaceToPresent = (DXGI_DDI_HRESOURCE)Source->GetDdiResource().GetHandle().pDrvPrivate;
+        Legacy.SrcSubResourceIndex = Slice;
         Legacy.pDXGIContext = Context;
         Legacy.Flags.Blt = 1;
         Legacy.FlipInterval = DXGI_DDI_FLIP_INTERVAL_IMMEDIATE;
@@ -546,6 +567,7 @@ RxPresentBridge::PresentFlip(
 
     /* No destination: the kernel flip takes the buffer itself to the compositor */
     Surface.hSurface = (DXGI_DDI_HRESOURCE)Source->GetDdiResource().GetHandle().pDrvPrivate;
+    Surface.SubResourceIndex = Slice;
     Args.hDevice = (DXGI_DDI_HDEVICE)Device.GetDriverDevice().pDrvPrivate;
     Args.phSurfacesToPresent = &Surface;
     Args.SurfacesToPresent = 1;
@@ -562,6 +584,37 @@ RxPresentBridge::PresentFlip(
         RX_TRACE(L"UMD Present1 failed 0x%08lX", hr);
 
     return RxApiResult(hr);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxPresentBridge::CheckOverlayColorSpace(
+    _In_ UINT VidPnSourceId,
+    _In_ DXGI_FORMAT Format,
+    _In_ DXGI_COLOR_SPACE_TYPE ColorSpace,
+    _Out_ BOOL* Supported)
+{
+    DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT Args = {};
+    HRESULT hr;
+
+    *Supported = FALSE;
+    if (Device.GetDxgiFuncs().pfnCheckMultiplaneOverlayColorSpaceSupport == nullptr)
+        return S_FALSE;
+
+    RxContextGuard Guard(Device);
+
+    Args.hDevice = (DXGI_DDI_HDEVICE)Device.GetDriverDevice().pDrvPrivate;
+    Args.VidPnSourceId = VidPnSourceId;
+    Args.Format = Format;
+    Args.ColorSpace = (D3DDDI_COLOR_SPACE_TYPE)ColorSpace;
+    hr = Device.GetDxgiFuncs().pfnCheckMultiplaneOverlayColorSpaceSupport(&Args);
+    if (SUCCEEDED(hr))
+        hr = Device.TakeDriverError();
+    if (FAILED(hr))
+        return RxApiResult(hr);
+
+    *Supported = Args.Supported;
+    return S_OK;
 }
 
 HRESULT

@@ -52,9 +52,14 @@ RxDescribeResource(
 
         case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
         {
+            RxTexture2D* Texture = RxUnwrap<RxTexture2D>(Resource);
             D3D11_TEXTURE2D_DESC Desc;
 
-            static_cast<ID3D11Texture2D*>(Resource)->GetDesc(&Desc);
+            /* Views are checked against what the texture really is, not what a guard makes it report */
+            if (Texture != nullptr)
+                Desc = Texture->GetCreationDesc();
+            else
+                static_cast<ID3D11Texture2D*>(Resource)->GetDesc(&Desc);
             Info->Width = Desc.Width;
             Info->Height = Desc.Height;
             Info->MipLevels = Desc.MipLevels;
@@ -289,9 +294,21 @@ RxTexture<Traits>::Create(
     else if constexpr (Traits::Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
     {
         if (Resolved.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)
+        {
             NewTexture->Resource.SetSharedRecord(RxMakeSharedRecord(Resolved), RxShareKind::NtHandle);
+        }
         else if (Resolved.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
+        {
             NewTexture->Resource.SetSharedRecord(RxMakeSharedRecord(Resolved), RxShareKind::GlobalHandle);
+        }
+        else if (Resolved.BindFlags & D3D11_BIND_DECODER)
+        {
+            /* Decoder output can be shown by a decode swapchain, so the compositor must be able to open it */
+            NewTexture->Resource.SetSharedRecord(RxMakeCompositorRecord(Resolved), RxShareKind::SwapChain);
+            ExtraDdiMiscFlags |= D3D10_DDI_RESOURCE_MISC_SHARED;
+            if (Resolved.Format != DXGI_FORMAT_420_OPAQUE)
+                ExtraDdiBindFlags |= D3D10_DDI_BIND_SHADER_RESOURCE;
+        }
     }
     if (PrimaryDesc != nullptr)
         NewTexture->Resource.SetPrimaryDesc(*PrimaryDesc);

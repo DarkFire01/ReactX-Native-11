@@ -560,6 +560,13 @@ RxDevice::QueryInterface(
         return S_OK;
     }
 
+    if (riid == __uuidof(IRxVideoPresentDevice))
+    {
+        *ppvObject = static_cast<IRxVideoPresentDevice*>(&PresentBridge);
+        AddRef();
+        return S_OK;
+    }
+
     if ((riid == __uuidof(ID3D10Device) || riid == __uuidof(ID3D10Device1)) && IsD3D10())
     {
         *ppvObject = static_cast<ID3D10Device1*>(&D3D10Device);

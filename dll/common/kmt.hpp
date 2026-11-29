@@ -135,6 +135,15 @@ struct KmtThunks
     PFND3DKMT_OUTPUTDUPLRELEASEFRAME OutputDuplReleaseFrame;
     PFND3DKMT_OUTPUTDUPLPRESENT OutputDuplPresent;
     PFND3DKMT_OUTPUTDUPLPRESENTTOHWQUEUE OutputDuplPresentToHwQueue;
+
+    /* Presents a compositor or the flip manager schedules, and process wide display properties */
+    NTSTATUS (APIENTRY* PresentRedirected)(_In_ D3DKMT_PRESENT_REDIRECTED*);
+    PFND3DKMT_CANCELPRESENTS CancelPresents;
+    NTSTATUS (APIENTRY* SetProperties)(_In_ VOID*);
+
+    /* What the display's overlay planes can do */
+    PFND3DKMT_GETMULTIPLANEOVERLAYCAPS GetMultiPlaneOverlayCaps;
+    PFND3DKMT_GETPOSTCOMPOSITIONCAPS GetPostCompositionCaps;
 };
 
 _Ret_maybenull_

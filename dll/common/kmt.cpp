@@ -153,6 +153,11 @@ RxLoadKmtThunks(
     RxResolve(Gdi32, "D3DKMTOutputDuplReleaseFrame", Kmt.OutputDuplReleaseFrame);
     RxResolve(Gdi32, "D3DKMTOutputDuplPresent", Kmt.OutputDuplPresent);
     RxResolve(Gdi32, "D3DKMTOutputDuplPresentToHwQueue", Kmt.OutputDuplPresentToHwQueue);
+    RxResolve(Gdi32, "D3DKMTPresentRedirected", Kmt.PresentRedirected);
+    RxResolve(Gdi32, "D3DKMTCancelPresents", Kmt.CancelPresents);
+    RxResolve(Gdi32, "D3DKMTSetProperties", Kmt.SetProperties);
+    RxResolve(Gdi32, "D3DKMTGetMultiPlaneOverlayCaps", Kmt.GetMultiPlaneOverlayCaps);
+    RxResolve(Gdi32, "D3DKMTGetPostCompositionCaps", Kmt.GetPostCompositionCaps);
 
     /* Nothing works without these */
     KmtUsable = (Kmt.CloseAdapter != NULL &&

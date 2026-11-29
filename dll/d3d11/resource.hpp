@@ -249,9 +249,14 @@ public:
     /* The clamp SetResourceMinLOD last set, which GetResourceMinLOD reads back */
     FLOAT MinLod = 0.0f;
 
-    /* Guard state set through the composition partner interface */
+    /* Guard state set through the composition partner interface; guardable from the first empty guard on */
     RxGuard Guard = RxGuard::None;
     RECT GuardRect = {};
+    BOOLEAN IsGuardable = FALSE;
+
+    /* A composition buffer: the composition surface it is bound to, unbound and closed with it */
+    BOOLEAN IsCompositionBuffer = FALSE;
+    HANDLE CompositionSurface = NULL;
 
 private:
     BOOLEAN
@@ -313,6 +318,11 @@ VOID
 RxCheckLayerTextureFormat(
     _In_ RxDevice& Device,
     _In_ DXGI_FORMAT Format);
+
+/* Unbinds a composition buffer from its composition surface and closes the surface */
+VOID
+RxCloseCompositionSurface(
+    _In_ HANDLE Surface);
 
 /* Finds the lifetime of an API resource created by this runtime */
 _Ret_maybenull_
