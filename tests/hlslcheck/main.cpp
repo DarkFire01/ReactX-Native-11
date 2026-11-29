@@ -4076,6 +4076,9 @@ HkLoad(
     Compiler->Compile = reinterpret_cast<pD3DCompile>(GetProcAddress(Compiler->Module, "D3DCompile"));
     Compiler->Disassemble = reinterpret_cast<pD3DDisassemble>(GetProcAddress(Compiler->Module, "D3DDisassemble"));
     Compiler->Reflect = reinterpret_cast<PFN_HK_REFLECT>(GetProcAddress(Compiler->Module, "D3DReflect"));
+    /* d3dcompiler_33 to 39 name it D3DCompileFromMemory, with the same arguments */
+    if (Compiler->Compile == nullptr)
+        Compiler->Compile = reinterpret_cast<pD3DCompile>(GetProcAddress(Compiler->Module, "D3DCompileFromMemory"));
     if (Compiler->Compile == nullptr)
     {
         printf("%ls has no D3DCompile\n", Path);
@@ -4158,6 +4161,7 @@ wmain(
     PCWSTR TestPath = nullptr;
     PCWSTR CorpusPath = nullptr;
     PCWSTR SavePath = nullptr;
+    WCHAR Helper[MAX_PATH];
     std::string Only;
     std::vector<std::wstring> Files;
     std::vector<std::string> CompileFailures;
@@ -4212,6 +4216,22 @@ wmain(
     {
         printf("both paths load the same module, copy one of them under another path\n");
         return 2;
+    }
+
+    /* Older reference compilers reflect through other interfaces: reflect and disassemble with System32's 47 */
+    GetModuleFileNameW(HkRef.Module, Helper, _countof(Helper));
+    if (wcslen(Helper) < 18 || _wcsicmp(Helper + wcslen(Helper) - 18, L"d3dcompiler_47.dll") != 0)
+    {
+        HMODULE Current = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+        if (Current == nullptr)
+        {
+            printf("cannot load System32 d3dcompiler_47.dll for reflection\n");
+            return 2;
+        }
+        HkRef.Reflect = reinterpret_cast<PFN_HK_REFLECT>(GetProcAddress(Current, "D3DReflect"));
+        HkRef.Disassemble = reinterpret_cast<pD3DDisassemble>(GetProcAddress(Current, "D3DDisassemble"));
+        printf("reflecting with System32 d3dcompiler_47.dll\n");
     }
     if (HkRef.Reflect == nullptr || HkRef.Disassemble == nullptr)
     {

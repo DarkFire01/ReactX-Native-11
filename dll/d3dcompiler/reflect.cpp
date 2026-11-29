@@ -972,6 +972,10 @@ HcShaderReflection::GetMinFeatureLevel(
     if (Level == nullptr)
         return E_INVALIDARG;
 
+    /* Before 47 only level 9 code has a model to look up */
+    if (HcVersion.Reflect != HcReflectCurrent && LegacyModel == 0)
+        return E_INVALIDARG;
+
     for (const HC_MODEL_LEVEL& Candidate : HcModelLevels)
     {
         if (Candidate.Model == Model)
@@ -990,6 +994,8 @@ HcShaderReflection::GetMinFeatureLevel(
         return S_FALSE;
 
     /* UAVs outside the pixel and compute stages need 11.0, more than 8 UAVs need 11.1 */
+    if (HcVersion.Reflect != HcReflectCurrent)
+        return S_OK;
     if ((RequiresFlags & D3D_SHADER_REQUIRES_UAVS_AT_EVERY_STAGE) && Found < D3D_FEATURE_LEVEL_11_0)
         Found = D3D_FEATURE_LEVEL_11_0;
     if ((RequiresFlags & D3D_SHADER_REQUIRES_64_UAVS) && Found < D3D_FEATURE_LEVEL_11_1)

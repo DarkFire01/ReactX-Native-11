@@ -437,7 +437,8 @@ HcCandidateParameter(
         size_t Bar = List.find('|', Start);
 
         Result += List.substr(Start, Bar == std::string::npos ? std::string::npos : Bar - Start) + Suffix;
-        if (Bar == std::string::npos)
+        /* Before d3dcompiler_47 only the first type of each list is shown */
+        if (Bar == std::string::npos || HcVersion.Number < 46)
             break;
         Result += "|";
         Start = Bar + 1;
@@ -453,7 +454,18 @@ HcNoMatch(
     _In_z_ PCSTR Name,
     _In_ UINT Count)
 {
-    Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Name, Count);
+    if (HcVersion.Number == 43 && Count > 7)
+    {
+        Parser.Diag.Error(&Location, 3013, "'%s': intrinsic functions are limited to no more than 7 parameters (%u given)",
+                          Name, Count);
+        return;
+    }
+    if (HcVersion.Number < 46)
+        Parser.Diag.Error(&Location, 3013, "'%s': intrinsic function does not take %u parameters", Name, Count);
+    else
+        Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic function", Name, Count);
+    if (HcVersion.Number <= 34)
+        return;
     for (const auto& Candidate : HcCandidates)
     {
         std::string Forms = Candidate.Forms;
@@ -461,7 +473,7 @@ HcNoMatch(
 
         if (strcmp(Candidate.Name, Name) != 0)
             continue;
-        Parser.Diag.Error(&Location, 3013, "Possible intrinsic functions are:");
+        Parser.Diag.Error(&Location, 3013, HcVersion.Number <= 36 ? "Possible intrinsics are:" : "Possible intrinsic functions are:");
         for (;;)
         {
             size_t End = Forms.find(';', Start);
@@ -780,7 +792,7 @@ HcParser::MakeIntrinsic(
 
     for (const HC_INTRINSIC_ENTRY& Candidate : HcIntrinsics)
     {
-        if (Name == Candidate.Name)
+        if (Name == Candidate.Name && HcVersionHasIntrinsic(Candidate.Name))
         {
             Entry = &Candidate;
             break;

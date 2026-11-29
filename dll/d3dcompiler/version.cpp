@@ -40,14 +40,14 @@ HcPickVersion(
 
 constinit const HC_VERSION HcVersion = HcPickVersion(HC_COMPILER_VERSION);
 
-/* Targets that appeared after d3dcompiler_33, with the first version knowing them */
-typedef struct _HC_TARGET_AGE
+/* Names that appeared after d3dcompiler_33, with the first version knowing them */
+typedef struct _HC_NAME_AGE
 {
     PCSTR Name;
     UINT First;
-} HC_TARGET_AGE;
+} HC_NAME_AGE;
 
-static const HC_TARGET_AGE HcTargetAges[] = {
+static const HC_NAME_AGE HcTargetAges[] = {
     { "ps.3.0", 35 },
     { "vs_4_0_level_9_1", 37 },
     { "vs_4_0_level_9_3", 37 },
@@ -83,7 +83,64 @@ HcVersionKnowsTarget(
         return FALSE;
     }
 
-    for (const HC_TARGET_AGE& Age : HcTargetAges)
+    for (const HC_NAME_AGE& Age : HcTargetAges)
+    {
+        if (strcmp(Age.Name, Name) == 0)
+            return HcVersion.Number >= Age.First;
+    }
+    return TRUE;
+}
+
+/* First version knowing each intrinsic that d3dcompiler_33 does not have */
+static const HC_NAME_AGE HcIntrinsicAges[] = {
+    { "countbits", 38 },
+    { "ddx_coarse", 38 },
+    { "ddy_coarse", 38 },
+    { "firstbithigh", 38 },
+    { "firstbitlow", 38 },
+    { "reversebits", 38 },
+    { "f16tof32", 40 },
+    { "f32tof16", 40 },
+    { "rcp", 40 },
+    { "AllMemoryBarrier", 40 },
+    { "AllMemoryBarrierWithGroupSync", 40 },
+    { "DeviceMemoryBarrier", 40 },
+    { "DeviceMemoryBarrierWithGroupSync", 40 },
+    { "GroupMemoryBarrier", 40 },
+    { "GroupMemoryBarrierWithGroupSync", 40 },
+    { "InterlockedAdd", 40 },
+    { "InterlockedAnd", 40 },
+    { "InterlockedCompareExchange", 40 },
+    { "InterlockedCompareStore", 40 },
+    { "InterlockedExchange", 40 },
+    { "InterlockedMax", 40 },
+    { "InterlockedMin", 40 },
+    { "InterlockedOr", 40 },
+    { "InterlockedXor", 40 },
+    { "EvaluateAttributeAtSample", 40 },
+    { "EvaluateAttributeSnapped", 40 },
+    { "Process2DQuadTessFactorsAvg", 40 },
+    { "ProcessQuadTessFactorsMax", 40 },
+    { "ProcessTriTessFactorsAvg", 40 },
+    { "ProcessIsolineTessFactors", 40 },
+    { "asdouble", 41 },
+    { "mad", 41 },
+    { "ddx_fine", 42 },
+    { "ddy_fine", 42 },
+    { "abort", 43 },
+    { "errorf", 43 },
+    { "printf", 43 },
+    { "fma", 46 },
+    { "msad4", 46 },
+    { "NonUniformResourceIndex", 46 },
+    { "CheckAccessFullyMapped", 46 },
+};
+
+BOOL
+HcVersionHasIntrinsic(
+    _In_z_ PCSTR Name)
+{
+    for (const HC_NAME_AGE& Age : HcIntrinsicAges)
     {
         if (strcmp(Age.Name, Name) == 0)
             return HcVersion.Number >= Age.First;

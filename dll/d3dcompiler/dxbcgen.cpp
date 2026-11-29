@@ -274,7 +274,8 @@ HcRdefWriter::EmitType(
         Elements *= Leaf->Count;
         Leaf = Leaf->Element;
     }
-    if (Type->Shape != HcShapeArray)
+    /* Up to d3dcompiler_40 a lone value counts as one element */
+    if (Type->Shape != HcShapeArray && HcVersion.Number >= 41)
         Elements = 0;
 
     if (Sm5)
@@ -450,7 +451,7 @@ HcRdefWriter::Build(VOID)
             }
             else
             {
-                Entry.Samples = Resource.Samples != 0 ? Resource.Samples : 0xFFFFFFFFu;
+                Entry.Samples = Resource.Samples != 0 || HcVersion.Number < 40 ? Resource.Samples : 0xFFFFFFFFu;
                 Entry.Flags = (Resource.Components - 1) << 2;
             }
         }

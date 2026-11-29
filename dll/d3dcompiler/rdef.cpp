@@ -547,8 +547,8 @@ HcReadLegacyVersion(
     if (!HcFetch(Chunk + Header[3], Limit, 1, &Version))
         return E_FAIL;
 
-    /* Level 9 bytecode is counted as the matching 4_0_level_9_x profile */
-    switch (Version)
+    /* Level 9 bytecode is counted as the matching 4_0_level_9_x profile; before 47 the token is looked up as is */
+    switch (HcVersion.Reflect == HcReflectCurrent ? Version : 0)
     {
         case 0xFFFE0200:
             Version = 0xFFFE0201;

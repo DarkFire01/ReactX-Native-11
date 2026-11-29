@@ -62,6 +62,11 @@ BOOL
 HcVersionKnowsTarget(
     _In_z_ PCSTR Name);
 
+/* Intrinsic functions that appeared after d3dcompiler_33 are unknown names before their version */
+BOOL
+HcVersionHasIntrinsic(
+    _In_z_ PCSTR Name);
+
 /* "Microsoft (R) HLSL Shader Compiler" and the version number, when that version gives one */
 PCSTR
 HcVersionCreator(VOID);
