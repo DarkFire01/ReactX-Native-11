@@ -2847,6 +2847,10 @@ HcLegacyTranslator::MapNative(VOID)
         for (CHAR& Letter : Upper)
             Letter = (CHAR)toupper((UCHAR)Letter);
 
+        /* Inputs the profile lacks were left unread, they get no register */
+        if (!Element.Unsupported.empty())
+            continue;
+
         /* ps_3_0 reads the pixel position and the face from the misc registers */
         if (Target.Stage == 'p' && Target.LegacyMajor >= 3 && (Upper == "VPOS" || Upper == "VFACE"))
         {

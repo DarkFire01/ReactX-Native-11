@@ -361,6 +361,9 @@ struct HC_IR_ELEMENT
     /* Elements of an array start a register of their own */
     BOOL Array = FALSE;
     HC_LOCATION Location;
+    /* Pixel shader 2_x inputs with a semantic the profile lacks, an error only once the shader reads them */
+    std::string Unsupported;
+    HC_LOCATION UnsupportedWhere;
 };
 
 /* A texture, buffer, sampler or UAV binding */

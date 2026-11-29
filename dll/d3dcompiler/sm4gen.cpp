@@ -5690,5 +5690,16 @@ HcGenerateCode(
 {
     HcCodegen Generator(Program, Ir, Entry, Target, Diag, Code);
 
-    return Generator.Run();
+    if (!Generator.Run())
+        return FALSE;
+
+    for (const HC_IR_ELEMENT& Element : Ir.Inputs)
+    {
+        if (!Element.Unsupported.empty() && Element.UsedMask != 0)
+        {
+            Diag.Error(&Element.UnsupportedWhere, 4502, "%s", Element.Unsupported.c_str());
+            return FALSE;
+        }
+    }
+    return TRUE;
 }

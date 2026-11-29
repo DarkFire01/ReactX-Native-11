@@ -6131,7 +6131,8 @@ HcLowerer::TryUnroll(
     UnrollTrips = Trips;
     if (!Context.Failed)
     {
-        if (Trips == 1 && !(Stmt->Attributes & HC_ATTR_UNROLL) && Stmt->Kind != HcStmtDo)
+        /* Targets without loops unroll every loop and say nothing */
+        if (Trips == 1 && !(Stmt->Attributes & HC_ATTR_UNROLL) && Stmt->Kind != HcStmtDo && !NoLoops())
         {
             Diag.Warning(&Stmt->HeaderLocation, 3557, "loop only executes for %u iteration(s), forcing loop to unroll", Trips);
         }
@@ -6636,15 +6637,13 @@ HcLowerer::MakeElement(
         if (Model.LegacyMajor != 0 && Output && Model.Stage == 'v' && Upper == "POSITION")
             Element.SystemValue = D3D_NAME_POSITION;
 
-        /* Pixel shaders before 3_0 read texture coordinates and colors only */
+        /* Pixel shaders before 3_0 read texture coordinates and colors only, unread inputs are dropped */
         if (!Output && Model.Stage == 'p' && Model.LegacyMajor != 0 && Model.LegacyMajor < 3 && Upper != "TEXCOORD" &&
             Upper != "COLOR")
         {
-            if (!Mismatched)
-                Diag.Error(&SemanticWhere, 4502, "invalid %s input semantic '%s'", HcProfileName(Model).c_str(),
-                           SemanticText.c_str());
-            Mismatched = TRUE;
-            Failed = TRUE;
+            Element.Unsupported = HcFormat("invalid %s input semantic '%s'", HcProfileName(Model).c_str(),
+                                           SemanticText.c_str());
+            Element.UnsupportedWhere = SemanticWhere;
         }
         if (Output && Model.Stage == 'p' && Element.SystemValue == D3D_NAME_UNDEFINED)
         {
