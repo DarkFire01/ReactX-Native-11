@@ -5278,6 +5278,15 @@ HcLowerer::Method(
             {
                 HC_VALUES Address = Args[0];
 
+                /* Before d3dcompiler_47 typed UAV loads read one component only */
+                if (HcVersion.Number < 47 && Info->Components > 1)
+                {
+                    Diag.Error(&ExprLocation, 3676, HcVersion.Number >= 42 ?
+                               "typed UAV loads are only allowed for single-component 32-bit element types" :
+                               "typed UAV loads are only allowed for single-component element types");
+                    Failed = TRUE;
+                }
+
                 while (Address.size() < 4)
                     Address.push_back(Address.back());
                 Args[0] = Address;
