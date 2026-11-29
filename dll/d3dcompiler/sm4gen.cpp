@@ -3636,6 +3636,16 @@ HcCodegen::EmitLaneOp(
             else if (Inst.Op == HcIrAbs)
                 Modifier |= HC_MOD_ABS;
 
+            /* A reciprocal divides a four component 1.0 */
+            if (Operand == 0 && HcIsReciprocal(Ir, Inst) && Where(Values[0]).File == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
+            {
+                Instruction.push_back(HcOperandToken(D3D10_SB_OPERAND_TYPE_IMMEDIATE32, D3D10_SB_OPERAND_INDEX_0D) |
+                                      ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT));
+                for (UINT Lane = 0; Lane < 4; Lane++)
+                    Instruction.push_back(0x3F800000u);
+                continue;
+            }
+
             Source(Values, Components, Modifier, Components.size() == 1);
         }
         End();

@@ -91,6 +91,10 @@ HcVectorizer::Compatible(
         return FALSE;
     }
 
+    /* The reference keeps reciprocals apart from other divisions */
+    if (Left.Op == HcIrDiv && HcIsReciprocal(Ir, Left) != HcIsReciprocal(Ir, Right))
+        return FALSE;
+
     for (UINT Operand = 0; Operand < Left.ArgCount; Operand++)
     {
         UINT LeftArg = Left.Args[Operand * Left.Width];

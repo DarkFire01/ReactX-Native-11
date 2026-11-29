@@ -774,6 +774,21 @@ HcDoublesToAdds(
     }
 }
 
+BOOL
+HcIsReciprocal(
+    _In_ const HcIr& Ir,
+    _In_ const HC_IR_INST& Inst)
+{
+    if (Inst.Op != HcIrDiv || Inst.Args.size() < Inst.Width)
+        return FALSE;
+    for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+    {
+        if (!Ir.IsConst(Inst.Args[Lane]) || Ir.ConstBits(Inst.Args[Lane]) != 0x3F800000u)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 VOID
 HcOptimize(
     _Inout_ HcIr& Ir,

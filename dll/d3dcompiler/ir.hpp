@@ -671,6 +671,12 @@ VOID
 HcSchedulePatchPhases(
     _Inout_ HcIr& Ir);
 
+/* A division of 1.0 by its operand in every lane, which the reference treats as a reciprocal */
+BOOL
+HcIsReciprocal(
+    _In_ const HcIr& Ir,
+    _In_ const HC_IR_INST& Inst);
+
 /* Merges independent lane ops that read the same registers into wider ones */
 VOID
 HcVectorize(
