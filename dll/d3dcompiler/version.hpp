@@ -42,7 +42,7 @@ HcVersionColumnRanges(VOID)
 inline UINT
 HcVersionInvalidFlags(VOID)
 {
-    if (HcVersion.Number >= 46)
+    if (HcVersion.Number >= 47)
         return 0xDF0301C0u;
     return HcVersion.Number >= 42 ? 0xDFFB01C0u : 0xDFFF01C0u;
 }

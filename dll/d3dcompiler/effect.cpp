@@ -812,7 +812,8 @@ HcCompileEffect(
         return HcCompileEffect9(pSrcData, SrcDataSize, pSourceName, pDefines, pInclude, Flags1, ppCode, ppErrorMsgs);
 
     /* Effects keep warnings as warnings, D3DCOMPILE_WARNINGS_ARE_ERRORS has no effect on them */
-    Diag.Warning(nullptr, 4717, "Effects deprecated for D3DCompiler_47");
+    if (HcVersion.Number >= 47)
+        Diag.Warning(nullptr, 4717, "Effects deprecated for D3DCompiler_47");
 
     Input.Source = pSrcData;
     Input.SourceSize = SrcDataSize;

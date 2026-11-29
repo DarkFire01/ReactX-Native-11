@@ -672,7 +672,16 @@ HcNoMatchMethod(
     if (Inner.empty() && (Type->Object == HcObjectByteAddressBuffer || Type->Object == HcObjectRWByteAddressBuffer))
         Inner = "<uint>";
 
-    Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic method", Name.c_str(), Count);
+    /* Before d3dcompiler_46 objects are shown without their element type */
+    if (HcVersion.Number < 46)
+        Inner.clear();
+
+    if (HcVersion.Number < 46)
+        Parser.Diag.Error(&Location, 3013, "'%s': intrinsic method does not take %u parameters", Name.c_str(), Count);
+    else
+        Parser.Diag.Error(&Location, 3013, "'%s': no matching %u parameter intrinsic method", Name.c_str(), Count);
+    if (HcVersion.Number <= 34)
+        return;
     for (const auto& Candidate : HcMethodCandidates)
     {
         std::string Object = Candidate.Object;
@@ -695,6 +704,17 @@ HcNoMatchMethod(
             std::string Form = Forms.substr(Start, End == std::string::npos ? std::string::npos : End - Start);
             std::string Line = Shown + Inner + "." + Name + "(";
             size_t Next = 0;
+            size_t Offset = Form.find("=int");
+
+            /* Status and clamp arguments came with d3dcompiler_47 */
+            if (HcVersion.Number < 47 && (Form.find("status") != std::string::npos ||
+                                          (Offset != std::string::npos && Form.find(",F", Offset) != std::string::npos)))
+            {
+                if (End == std::string::npos)
+                    break;
+                Start = End + 1;
+                continue;
+            }
 
             while (!Form.empty() && Next != std::string::npos)
             {

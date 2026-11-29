@@ -1888,8 +1888,9 @@ HcCompileEffect9(
     {
         HcFx9Builder Builder(Diag, Pp, Program, Flags1);
 
-        /* The reference warns once the source parsed */
-        Diag.Warning(nullptr, 4717, "Effects deprecated for D3DCompiler_47");
+        /* The reference warns once the source parsed, from d3dcompiler_47 on */
+        if (HcVersion.Number >= 47)
+            Diag.Warning(nullptr, 4717, "Effects deprecated for D3DCompiler_47");
         if (!Builder.Initialize())
         {
             Diag.Error(nullptr, 0, "ID3DXEffectCompiler: There was an error initializing the compiler");

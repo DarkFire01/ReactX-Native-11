@@ -346,7 +346,7 @@ HcCompileShader(
         }
         else if (pEntrypoint == nullptr)
         {
-            if (HcVersion.Number >= 46)
+            if (HcVersion.Number >= 47)
                 Diag.Error(nullptr, 0, "D3DCompile: pEntrypoint pointer is invalid");
             hr = HC_E_INVALIDCALL;
         }

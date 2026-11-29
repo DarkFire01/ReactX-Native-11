@@ -23,6 +23,11 @@ static constexpr HC_VERSION HcVersions[] = {
     { 41, "Microsoft (R) HLSL Shader Compiler 9.26.952.2844", HcReflectBeta },
     { 42, "Microsoft (R) HLSL Shader Compiler 9.27.952.3022", HcReflectBeta },
     { 43, "Microsoft (R) HLSL Shader Compiler 9.29.952.3111", HcReflectJune2010 },
+#ifdef _WIN64
+    { 46, "Microsoft (R) HLSL Shader Compiler 9.30.9200.20546", HcReflectCurrent },
+#else
+    { 46, "Microsoft (R) HLSL Shader Compiler 9.30.9200.20499", HcReflectCurrent },
+#endif
     { 47, "Microsoft (R) HLSL Shader Compiler 10.1", HcReflectCurrent },
 };
 
@@ -76,9 +81,9 @@ HcVersionKnowsTarget(
     if (HcVersion.Number >= 47)
         return TRUE;
 
-    /* Shader model 5.1, libraries and root signatures are d3dcompiler_47 only */
-    if ((Length > 4 && strcmp(Name + Length - 4, "_5_1") == 0) || strncmp(Name, "lib_", 4) == 0 ||
-        strncmp(Name, "rootsig_", 8) == 0)
+    /* Shader model 5.1 and root signatures are d3dcompiler_47 only, libraries came with 46 */
+    if ((Length > 4 && strcmp(Name + Length - 4, "_5_1") == 0) || strncmp(Name, "rootsig_", 8) == 0 ||
+        (strncmp(Name, "lib_", 4) == 0 && HcVersion.Number < 46))
     {
         return FALSE;
     }
@@ -143,8 +148,8 @@ static const HC_NAME_AGE HcIntrinsicAges[] = {
     { "printf", 43 },
     { "fma", 46 },
     { "msad4", 46 },
-    { "NonUniformResourceIndex", 46 },
-    { "CheckAccessFullyMapped", 46 },
+    { "NonUniformResourceIndex", 47 },
+    { "CheckAccessFullyMapped", 47 },
 };
 
 BOOL

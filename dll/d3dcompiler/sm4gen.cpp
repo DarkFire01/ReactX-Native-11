@@ -4928,10 +4928,10 @@ HcCodegen::CountStat(
             if (HcVersion.Number >= 46)
                 Out.Stat[HcStatLoads]++;
             return;
-        /* Nor are mad and imad counted as arithmetic */
+        /* Before d3dcompiler_47 mad and imad are not counted as arithmetic */
         case D3D10_SB_OPCODE_MAD:
         case D3D10_SB_OPCODE_IMAD:
-            if (HcVersion.Number < 46)
+            if (HcVersion.Number < 47)
                 return;
             break;
         case D3D10_SB_OPCODE_IF:

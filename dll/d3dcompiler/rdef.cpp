@@ -547,8 +547,8 @@ HcReadLegacyVersion(
     if (!HcFetch(Chunk + Header[3], Limit, 1, &Version))
         return E_FAIL;
 
-    /* Level 9 bytecode is counted as the matching 4_0_level_9_x profile; d3dcompiler_43 looks the token up as is */
-    switch (HcVersion.Number != 43 ? Version : 0)
+    /* Level 9 bytecode is counted as the matching 4_0_level_9_x profile; d3dcompiler_43 and 46 look the token up as is */
+    switch (HcVersion.Number != 43 && HcVersion.Number != 46 ? Version : 0)
     {
         case 0xFFFE0200:
             Version = 0xFFFE0201;
