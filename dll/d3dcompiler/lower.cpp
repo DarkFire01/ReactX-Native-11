@@ -22,6 +22,14 @@
 
 typedef std::vector<UINT> HC_VALUES;
 
+/* Up to d3dcompiler_36 missing semantics are reported without a location */
+static const HC_LOCATION*
+HcSignatureWhere(
+    _In_ const HC_LOCATION* Where)
+{
+    return HcVersion.Number > 36 ? Where : nullptr;
+}
+
 /* Values of each variable, walked in the order the variables were first bound */
 class HC_ENV
 {
@@ -3771,8 +3779,12 @@ HcLowerer::Inline(
 
             Where.EndLine = Function->CloseLocation.EndLine;
             Where.EndColumn = Function->CloseLocation.EndColumn;
-            Diag.Error(&Where, 3500, "'%s': recursive functions not allowed in %cs_%u_%u", Function->Name.c_str(), Model.Stage,
-                       Model.Major, Model.Minor);
+            if (HcVersion.Number <= 42)
+                Diag.Error(HcVersion.Number > 36 ? &Where : nullptr, 3500, "'%s': recursive functions not yet implemented",
+                           Function->Name.c_str());
+            else
+                Diag.Error(&Where, 3500, "'%s': recursive functions not allowed in %cs_%u_%u", Function->Name.c_str(), Model.Stage,
+                           Model.Major, Model.Minor);
             Ir.Failure = E_NOTIMPL;
             Failed = TRUE;
             return Zeroes(Function->ReturnType);
@@ -7408,7 +7420,7 @@ HcLowerer::AddElements(
                         continue;
                     }
 
-                    Diag.Error(&Field.Location, 3502, "'%s': input parameter '%s' missing semantics",
+                    Diag.Error(HcSignatureWhere(&Field.Location), 3502, "'%s': input parameter '%s' missing semantics",
                                Frames.empty() ? "" : Frames[0].Function->Name.c_str(), Field.Name.c_str());
                     Failed = TRUE;
                     return FALSE;
@@ -7619,7 +7631,7 @@ HcLowerer::Run(
             /* The stream's vertex type becomes the output signature */
             if (!AddElements(Parameter->Type->Inner, Parameter->Semantic, 0, TRUE, Parameter->Location, Ignored, Slot, FALSE))
             {
-                Diag.Error(&Parameter->Location, 3502, "'%s': output parameter '%s' missing semantics", Entry->Name.c_str(),
+                Diag.Error(HcSignatureWhere(&Parameter->Location), 3502, "'%s': output parameter '%s' missing semantics", Entry->Name.c_str(),
                            Parameter->Name.c_str());
                 Failed = TRUE;
                 break;
@@ -7659,7 +7671,7 @@ HcLowerer::Run(
             if (!AddElements(Parameter->Type->Element, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location,
                              First, Index, FALSE))
             {
-                Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Entry->Name.c_str(),
+                Diag.Error(HcSignatureWhere(&Parameter->Location), 3502, "'%s': input parameter '%s' missing semantics", Entry->Name.c_str(),
                            Parameter->Name.c_str());
                 Failed = TRUE;
                 break;
@@ -7701,7 +7713,7 @@ HcLowerer::Run(
             {
                 if (!Failed)
                 {
-                    Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics",
+                    Diag.Error(HcSignatureWhere(&Parameter->Location), 3502, "'%s': input parameter '%s' missing semantics",
                                Entry->Name.c_str(), Parameter->Name.c_str());
                     Failed = TRUE;
                 }
@@ -7756,7 +7768,7 @@ HcLowerer::Run(
             Where.Column = Where.EndColumn;
             Where.EndLine = Entry->CloseLocation.EndLine;
             Where.EndColumn = Entry->CloseLocation.EndColumn;
-            Diag.Error(&Where, 3503, "'%s': function return value missing semantics", Entry->Name.c_str());
+            Diag.Error(HcSignatureWhere(&Where), 3503, "'%s': function return value missing semantics", Entry->Name.c_str());
             return FALSE;
         }
 
@@ -7787,7 +7799,7 @@ HcLowerer::Run(
         if (!AddElements(Parameter->Type, Parameter->Semantic, Parameter->Storage, TRUE, Parameter->Location, Ignored,
                          Index, FALSE))
         {
-            Diag.Error(&Parameter->Location, 3502, "'%s': output parameter '%s' missing semantics", Entry->Name.c_str(),
+            Diag.Error(HcSignatureWhere(&Parameter->Location), 3502, "'%s': output parameter '%s' missing semantics", Entry->Name.c_str(),
                        Parameter->Name.c_str());
             return FALSE;
         }
@@ -7881,7 +7893,7 @@ HcLowerer::PatchParameters(
                              FALSE))
             {
                 ValueSpace = HC_SPACE_INPUT;
-                Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
+                Diag.Error(HcSignatureWhere(&Parameter->Location), 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
                            Parameter->Name.c_str());
                 Failed = TRUE;
                 return FALSE;
@@ -7911,7 +7923,7 @@ HcLowerer::PatchParameters(
             if (!AddElements(Type, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location, Values, Index, FALSE))
             {
                 ToPatch = FALSE;
-                Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
+                Diag.Error(HcSignatureWhere(&Parameter->Location), 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
                            Parameter->Name.c_str());
                 Failed = TRUE;
                 return FALSE;
@@ -8041,7 +8053,7 @@ HcLowerer::LowerPatchFunction(
         if (!AddElements(Parameter->Type, Parameter->Semantic, Parameter->Storage, FALSE, Parameter->Location, Values, Index,
                          FALSE))
         {
-            Diag.Error(&Parameter->Location, 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
+            Diag.Error(HcSignatureWhere(&Parameter->Location), 3502, "'%s': input parameter '%s' missing semantics", Function->Name.c_str(),
                        Parameter->Name.c_str());
             Failed = TRUE;
             return;
@@ -8079,7 +8091,7 @@ HcLowerer::LowerPatchFunction(
         if (!AddElements(Function->ReturnType, Function->Semantic, 0, TRUE, Function->NameLocation, Ignored, Index, FALSE))
         {
             ToPatch = FALSE;
-            Diag.Error(&Function->NameLocation, 3503, "'%s': function return value missing semantics", Function->Name.c_str());
+            Diag.Error(HcSignatureWhere(&Function->NameLocation), 3503, "'%s': function return value missing semantics", Function->Name.c_str());
             Failed = TRUE;
             return;
         }

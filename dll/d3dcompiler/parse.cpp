@@ -2283,10 +2283,11 @@ HcParser::ParseStatement(VOID)
         {
             const HC_TYPE* Return = CurrentFunction->ReturnType;
 
-            /* A value that failed to type check leaves the function without one */
+            /* A value that failed to type check leaves the function without one; up to d3dcompiler_36 silently */
             if (Statement->Expr != nullptr && Statement->Expr->Undeclared && Return->Shape != HcShapeVoid)
             {
-                Diag.Error(&Statement->Location, 3080, "'%s': function must return a value", CurrentFunction->Name.c_str());
+                if (HcVersion.Number > 36)
+                    Diag.Error(&Statement->Location, 3080, "'%s': function must return a value", CurrentFunction->Name.c_str());
             }
             else if (Statement->Expr != nullptr && Return->Shape == HcShapeVoid)
             {
@@ -2423,7 +2424,8 @@ HcParser::ParseAssignment(VOID)
     if (Right == nullptr)
         return nullptr;
 
-    return MakeAssign(Op, Left, Right, SpanAt(Start, OpWhere));
+    /* Up to d3dcompiler_36 the value assigned is pointed at */
+    return MakeAssign(Op, Left, Right, SpanAt(Start, HcVersion.Number <= 36 ? Right->Location : OpWhere));
 }
 
 HC_EXPR*
@@ -2505,7 +2507,7 @@ HcParser::ParseBinary(
         Right = ParseBinary(Level + 1);
         if (Right == nullptr)
             return nullptr;
-        Left = MakeBinary(Op, Left, Right, SpanAt(Start, OpWhere));
+        Left = MakeBinary(Op, Left, Right, SpanAt(Start, HcVersion.Number <= 36 ? Right->Location : OpWhere));
     }
 
     return Left;
@@ -2590,7 +2592,7 @@ HcParser::ParseUnary(VOID)
             Operand = ParseUnary();
             if (Operand == nullptr)
                 return nullptr;
-            return MakeCast(Type, Operand, SpanAt(Start, TypeWhere));
+            return MakeCast(Type, Operand, SpanAt(Start, HcVersion.Number <= 36 ? Operand->Location : TypeWhere));
         }
     }
 
@@ -2776,7 +2778,7 @@ HcParser::ParsePrimary(VOID)
             }
             if (!ParseArguments(Args))
                 return nullptr;
-            return MakeConstruct(Type, Args, SpanFrom(Start));
+            return MakeConstruct(Type, Args, HcVersion.Number <= 36 ? SpanAt(Start, LastEnd) : SpanFrom(Start));
         }
     }
 

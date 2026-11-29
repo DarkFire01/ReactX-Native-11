@@ -437,6 +437,18 @@ HcIsBitwise(
     return Op == HcOpBitAnd || Op == HcOpBitOr || Op == HcOpBitXor || Op == HcOpShl || Op == HcOpShr;
 }
 
+/* Indexing something that cannot be indexed; d3dcompiler_39 and earlier say it shorter */
+static VOID
+HcIndexTypeError(
+    _Inout_ HcDiagnostics& Diag,
+    _In_ const HC_LOCATION& Location)
+{
+    if (HcVersion.Number <= 39)
+        Diag.Error(&Location, 3021, "array expected");
+    else
+        Diag.Error(&Location, 3121, "array, matrix, vector, or indexable object type expected in index expression");
+}
+
 HC_EXPR*
 HcParser::MakeBinary(
     _In_ HC_OP Op,
@@ -472,7 +484,7 @@ HcParser::MakeBinary(
     {
         if (HcIsFloatBase(Common->Base))
         {
-            Diag.Error(&Location, 3082, "int or unsigned int type required");
+            Diag.Error(&Location, 3082, HcVersion.Number <= 36 ? "int, or unsigned int type required for bitwise operators" : "int or unsigned int type required");
             return HcMissing(MakeError(Location));
         }
         if (Common->Base == HcBaseBool)
@@ -613,7 +625,7 @@ HcParser::MakeUnary(
         case HcOpBitNot:
             if (HcIsFloatBase(Type->Base))
             {
-                Diag.Error(&Location, 3082, "int or unsigned int type required");
+                Diag.Error(&Location, 3082, HcVersion.Number <= 36 ? "int, or unsigned int type required for bitwise operators" : "int or unsigned int type required");
                 return HcMissing(MakeError(Location));
             }
             if (Type->Base == HcBaseBool)
@@ -977,7 +989,7 @@ HcParser::MakeIndex(
         else if (!HcIsTextureObject(Object) && !(Object >= HcObjectRWTexture1D && Object <= HcObjectRWTexture3D) &&
                  Object != HcObjectInputPatch && Object != HcObjectOutputPatch)
         {
-            Diag.Error(&Location, 3121, "array, matrix, vector, or indexable object type expected in index expression");
+            HcIndexTypeError(Diag, Location);
             return MakeError(Location);
         }
 
@@ -1013,7 +1025,7 @@ HcParser::MakeIndex(
             Expr->Type = Program.Vector(Type->Base, Type->Columns);
             break;
         default:
-            Diag.Error(&Location, 3121, "array, matrix, vector, or indexable object type expected in index expression");
+            HcIndexTypeError(Diag, Location);
             return MakeError(Location);
     }
 
