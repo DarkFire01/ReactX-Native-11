@@ -3293,7 +3293,7 @@ HcCodegen::EmitLaneOp(
             else if (Inst.Op == HcIrAbs)
                 Modifier |= HC_MOD_ABS;
 
-            Source(Values, Components, Modifier, Components.size() == 1 && !HcIsScalarFile(DestLoc.File) ? TRUE : FALSE);
+            Source(Values, Components, Modifier, Components.size() == 1);
         }
         End();
     }
@@ -3552,7 +3552,7 @@ HcCodegen::EmitMove(
 
         Begin(D3D10_SB_OPCODE_MOV);
         DestRegister(DestLoc, Mask);
-        Source(Values, Components, 0, Components.size() == 1 && !HcIsScalarFile(DestLoc.File));
+        Source(Values, Components, 0, Components.size() == 1);
         End();
     }
 }
