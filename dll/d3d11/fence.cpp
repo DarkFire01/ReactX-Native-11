@@ -92,14 +92,23 @@ RxFence::Open(
     if (Opened == nullptr)
         return E_OUTOFMEMORY;
 
+    /* A shared fence is opened without a GPU mapping first; a fence that needs one is opened again with it */
     Open.hNtHandle = SharedHandle;
     Open.hDevice = Device.GetKmDevice();
+    Open.Flags.Shared = TRUE;
+    Open.Flags.NtSecuritySharing = TRUE;
+    Open.Flags.NoGPUAccess = TRUE;
     Status = Kmt->OpenSyncObjectFromNtHandle2(&Open);
+    if (Status == STATUS_INVALID_PARAMETER)
+    {
+        Open.Flags.NoGPUAccess = FALSE;
+        Status = Kmt->OpenSyncObjectFromNtHandle2(&Open);
+    }
     if (!NT_SUCCESS(Status))
     {
         RX_TRACE(L"D3DKMTOpenSyncObjectFromNtHandle2 failed 0x%08lX", Status);
         Opened->Release();
-        return E_INVALIDARG;
+        return RxHresultFromStatus(Status);
     }
 
     Opened->SyncObject = Open.hSyncObject;
