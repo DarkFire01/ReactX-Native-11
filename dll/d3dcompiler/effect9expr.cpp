@@ -917,9 +917,9 @@ HcFx9Expression::Evaluate(
             {
                 if (Leaf != Found->Type || Leaf->Shape == HcShapeMatrix || Value->Swizzle.size() < 2 || Value->Swizzle.size() > 5)
                     return Unsupported(Value);
-                for (size_t Index = 1; Index < Value->Swizzle.size(); Index++)
+                for (size_t Letter = 1; Letter < Value->Swizzle.size(); Letter++)
                 {
-                    INT Component = HcFx9SwizzleIndex(Value->Swizzle[Index]);
+                    INT Component = HcFx9SwizzleIndex(Value->Swizzle[Letter]);
 
                     if (Component < 0 || (UINT)Component >= All.size())
                         return Unsupported(Value);

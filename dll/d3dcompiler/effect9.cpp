@@ -148,8 +148,7 @@ private:
     BOOL AddTechnique(_In_ const HC_FX_TECHNIQUE& Technique);
     BOOL PutBlock(_In_ const HC_FX_BLOCK& Block, _In_ BOOL Sampler, _In_ UINT Where0, _In_ UINT Where1,
                   _In_ UINT Where2, _Inout_ std::vector<UINT>& States, _Out_ UINT* Count);
-    BOOL EvaluateRhs(_In_ const HC_FX9_STATE* State, _In_ UINT Number, _In_ const HC_FX_ASSIGN& Assign,
-                     _Out_ HC_FX9_RHS& Rhs);
+    BOOL EvaluateRhs(_In_ const HC_FX9_STATE* State, _In_ const HC_FX_ASSIGN& Assign, _Out_ HC_FX9_RHS& Rhs);
     BOOL Shape(_In_ const HC_FX9_STATE* State, _In_ const HC_FX_ASSIGN& Assign, _Out_ HC_FX9_SHAPE* Out);
     BOOL TypeCheck(_In_ const HC_FX9_STATE* State, _In_ const HC_FX9_SHAPE& Rhs, _In_ const HC_FX_ASSIGN& Assign);
     BOOL Constant(_In_ const HC_FX9_STATE* State, _In_ const HC_FX_VALUE* Value, _Inout_ std::vector<HC_SCALAR>& Out,
@@ -180,8 +179,6 @@ private:
     std::vector<HC_FX9_OWNER> TechniqueOwners;
     /* Assignment records in the order the reference creates them */
     HC_FX9_RECORDS Assigns;
-    /* Records the current owner collects */
-    HC_FX9_RECORDS* PassRecords = nullptr;
 };
 
 VOID
@@ -629,7 +626,6 @@ HcFx9Builder::AddParameter(
 
             if (SamplerBlocks != nullptr && Element < SamplerBlocks->size())
             {
-                PassRecords = &Assigns;
                 if (!PutBlock((*SamplerBlocks)[Element], TRUE, HC_FX9_NO_INDEX, Parameters, Element, States, &States9))
                     return FALSE;
             }
@@ -727,7 +723,6 @@ HcFx9Builder::AddTechnique(
 
         if (!PutAnnotations(&Pass.Annotations, PassRefs, PassAnnotations))
             Ok = FALSE;
-        PassRecords = &Assigns;
         if (Ok && !PutBlock(Pass.Assigns, FALSE, Techniques, Index, HC_FX9_NO_INDEX, States, &Count))
             Ok = FALSE;
         if (!Ok)
@@ -1041,7 +1036,8 @@ HcFx9Builder::TypeCheck(
             }
             else
             {
-                Kind = Rhs.Type == (State->Type == HcFx9StatePixelShader ? HC_FX9_TYPE_PIXELSHADER : HC_FX9_TYPE_VERTEXSHADER);
+                Kind = Rhs.Type == (State->Type == HcFx9StatePixelShader ? (UINT)HC_FX9_TYPE_PIXELSHADER
+                                                                         : (UINT)HC_FX9_TYPE_VERTEXSHADER);
                 Message = "ID3DXEffectCompiler: State '%s' was assigned an incompatible type";
             }
             if (Single && (Kind || Rhs.Type == HC_FX9_TYPE_INT))
@@ -1090,7 +1086,6 @@ HcFx9Builder::TypeCheck(
 BOOL
 HcFx9Builder::EvaluateRhs(
     _In_ const HC_FX9_STATE* State,
-    _In_ UINT Number,
     _In_ const HC_FX_ASSIGN& Assign,
     _Out_ HC_FX9_RHS& Rhs)
 {
@@ -1100,7 +1095,6 @@ HcFx9Builder::EvaluateRhs(
     BOOL ObjectState = State->Type == HcFx9StateTexture || State->Type == HcFx9StateSampler ||
                        State->Type == HcFx9StatePixelShader || State->Type == HcFx9StateVertexShader;
 
-    UNREFERENCED_PARAMETER(Number);
     Rhs = HC_FX9_RHS();
     Rhs.Class = Columns ? HC_FX9_CLASS_MATRIX_COLUMNS : HC_FX9_CLASS_MATRIX_ROWS;
 
@@ -1371,7 +1365,7 @@ HcFx9Builder::PutBlock(
         if (Later)
             continue;
 
-        if (!EvaluateRhs(Entry.State, Entry.Number, *Entry.Assign, Rhs))
+        if (!EvaluateRhs(Entry.State, *Entry.Assign, Rhs))
         {
             Ok = FALSE;
             continue;
@@ -1410,7 +1404,7 @@ HcFx9Builder::PutBlock(
             Record.Last = Rhs.Last;
             Record.Inline = TRUE;
             Record.Location = Entry.Assign->Location;
-            PassRecords->push_back(Record);
+            Assigns.push_back(Record);
         }
 
         TypeAt = Offset();
