@@ -67,6 +67,11 @@ struct HC_FX9_OPERAND
     UINT Offset;
     double Literal;
     UINT Input = MAXUINT;
+    /* Elements picked at run time: the scalar holding the element index */
+    BOOL Indexed = FALSE;
+    UINT IndexFile = 0;
+    UINT IndexOffset = 0;
+    UINT IndexInput = MAXUINT;
 };
 
 /* An evaluated value, its scalars in component order and its HLSL component type */
@@ -189,7 +194,7 @@ HcFx9Expression::Prepare(
     _In_ const HC_FX_VALUE* Value)
 {
     std::vector<const HC_FX_VALUE*> Pending = { Value };
-    std::vector<BOOL> Named(Inputs.size(), FALSE);
+    std::vector<UINT> Needed(Inputs.size(), 0);
 
     while (!Pending.empty())
     {
@@ -200,13 +205,34 @@ HcFx9Expression::Prepare(
         if (Next->Kind != HcFxValueName && Next->Kind != HcFxValueIndex)
             continue;
         for (size_t Index = 0; Index < Inputs.size(); Index++)
-            Named[Index] = Named[Index] || Inputs[Index].Name == Next->Name;
+        {
+            const HC_TYPE* Type = Inputs[Index].Type;
+            UINT Count = HcFx9Registers(Type);
+
+            if (Inputs[Index].Name != Next->Name)
+                continue;
+
+            /* A constant element of an array needs the registers up to its end only */
+            if (Next->Kind == HcFxValueIndex && Type->Shape == HcShapeArray && Next->Args[0]->Kind == HcFxValueNumber &&
+                !HcIsFloatBase(Next->Args[0]->Base) && Next->Args[0]->Number.Uint < Type->Count)
+            {
+                Count = (Next->Args[0]->Number.Uint + 1) * HcFx9Registers(Type->Element);
+            }
+            Needed[Index] = std::max(Needed[Index], Count);
+        }
     }
 
     for (size_t Index = 0; Index < Inputs.size(); Index++)
     {
-        if (Named[Index])
-            Use(&Inputs[Index]);
+        HC_FX9_USE Entry;
+
+        if (Needed[Index] == 0)
+            continue;
+        Entry.Input = &Inputs[Index];
+        Entry.Register = NextRegister;
+        Entry.Registers = Needed[Index];
+        NextRegister += Entry.Registers;
+        Uses.push_back(Entry);
     }
 }
 
@@ -360,7 +386,13 @@ HcFx9Expression::Instruction(
 
         if (Source->Input != MAXUINT)
             Offset += Use(&Inputs[Source->Input])->Register * 4;
-        Code.push_back(0);
+        Code.push_back(Source->Indexed ? 1 : 0);
+        if (Source->Indexed)
+        {
+            Code.push_back(Source->IndexFile);
+            Code.push_back(Source->IndexOffset +
+                           (Source->IndexInput != MAXUINT ? Use(&Inputs[Source->IndexInput])->Register * 4 : 0));
+        }
         Code.push_back(Source->File);
         Code.push_back(Offset);
     }
@@ -378,7 +410,8 @@ HcFx9Contiguous(
     for (size_t Index = 1; Index < Parts.size(); Index++)
     {
         if (Parts[Index].File != Parts[0].File || Parts[Index].Input != Parts[0].Input ||
-            Parts[Index].Offset != Parts[0].Offset + Index)
+            Parts[Index].Offset != Parts[0].Offset + Index || Parts[Index].Indexed != Parts[0].Indexed ||
+            Parts[Index].IndexOffset != Parts[0].IndexOffset || Parts[Index].IndexInput != Parts[0].IndexInput)
             return FALSE;
     }
     return TRUE;
@@ -772,6 +805,76 @@ HcFx9Expression::Evaluate(
                                                                                    : (double)Value->Number.Int });
             return TRUE;
 
+        /* A constant element of a numeric array */
+        case HcFxValueIndex:
+        {
+            const HC_FX_VALUE* At = Value->Args[0];
+
+            for (UINT Index = 0; Index < Inputs.size(); Index++)
+            {
+                const HC_TYPE* Type = Inputs[Index].Type;
+                std::vector<UINT> Dest;
+                UINT First;
+
+                if (Inputs[Index].Name != Value->Name || Type->Shape != HcShapeArray)
+                    continue;
+                if (!Value->Swizzle.empty() || HcFxElementType(Type)->Shape < HcShapeScalar ||
+                    HcFxElementType(Type)->Shape > HcShapeMatrix)
+                {
+                    break;
+                }
+
+                /* An index computed at run time reads elements of one register through the index scalar */
+                if (At->Kind != HcFxValueNumber || HcIsFloatBase(At->Base))
+                {
+                    HC_FX9_RESULT Where;
+                    UINT Skip = 0;
+                    const HC_FX_VALUE* Base = At;
+
+                    if (HcFx9Registers(Type->Element) != 1)
+                        break;
+                    if (At->Kind == HcFxValueBinary && At->Op == "+" && At->Args[1]->Kind == HcFxValueNumber &&
+                        !HcIsFloatBase(At->Args[1]->Base))
+                    {
+                        Base = At->Args[0];
+                        Skip = At->Args[1]->Number.Uint;
+                    }
+                    if (!Evaluate(Base, FALSE, Where) || Where.Parts.size() != 1 || Where.Parts[0].File == HC_FX9_FILE_VALUE)
+                        break;
+                    Flatten(Type->Element, Index, Skip, Out.Parts);
+                    for (HC_FX9_OPERAND& Part : Out.Parts)
+                    {
+                        Part.Indexed = TRUE;
+                        Part.IndexFile = Where.Parts[0].File;
+                        Part.IndexOffset = Where.Parts[0].Offset;
+                        Part.IndexInput = Where.Parts[0].Input;
+                    }
+                    Out.Base = HcIsFloatBase(HcFxElementType(Type)->Base) ? HcBaseFloat : HcBaseInt;
+                    if (Root)
+                    {
+                        Emit(Out.Parts);
+                        Out.Leaf = TRUE;
+                    }
+                    return TRUE;
+                }
+                if (At->Number.Uint >= Type->Count)
+                    break;
+                First = At->Number.Uint * HcFx9Registers(Type->Element);
+                Flatten(Type->Element, Index, First, Out.Parts);
+                Out.Base = HcFxElementType(Type)->Base == HcBaseBool ? HcBaseBool
+                         : HcIsFloatBase(HcFxElementType(Type)->Base) ? HcBaseFloat : HcBaseInt;
+                if (Root)
+                {
+                    for (const HC_FX9_OPERAND& Part : Out.Parts)
+                        Dest.push_back(Part.Offset - First * 4);
+                    Emit(Out.Parts, &Dest);
+                    Out.Leaf = TRUE;
+                }
+                return TRUE;
+            }
+            return Unsupported(Value);
+        }
+
         case HcFxValueName:
         {
             const HC_FX9_EXPR_INPUT* Found = nullptr;
@@ -1045,7 +1148,8 @@ HcFx9Expression::Table(
         /* Defaults per register, as floats */
         Words[4] = (UINT)Out.size();
         Default = Out.size();
-        Out.resize(Out.size() + 16 * Entry->Registers, 0);
+        /* Defaults cover the whole parameter even when the expression reads only its first registers */
+        Out.resize(Out.size() + 16 * HcFx9Registers(Entry->Input->Type), 0);
         if (!Entry->Input->Default.empty())
         {
             UINT Lines = 1;
