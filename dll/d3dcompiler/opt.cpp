@@ -645,18 +645,7 @@ HcMadFactors(
     const HC_IR_INST* Source = &Ir.Insts[Info.Inst];
     UINT Lane = Info.Lane;
 
-    /* a - (b + b) takes a doubled factor of -2 */
-    if (!Integer && Source->Op == HcIrNeg && !Source->Dead)
-    {
-        const HC_IR_VALUE& Inner = Ir.Values[Ir.Resolve(Source->Args[Lane])];
-
-        if (Inner.Kind != HcValueInst || Ir.Insts[Inner.Inst].Op != HcIrAdd)
-            return FALSE;
-        Source = &Ir.Insts[Inner.Inst];
-        Lane = Inner.Lane;
-        Negate = TRUE;
-    }
-
+    /* a - (b + b) waits for code generation, which negates b as a source modifier */
     if (Source->Dead || (Source->Flags & HC_INST_PRECISE))
         return FALSE;
     if (Source->Op != (Integer ? HcIrIMul : HcIrMul) && Source->Op != (Integer ? HcIrIAdd : HcIrAdd))

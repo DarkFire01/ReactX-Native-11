@@ -826,7 +826,7 @@ HcCodegen::SwapOperands(
     return Keys[0] >= Keys[1];
 }
 
-/* x - a * b becomes mad with a negated factor once negation is a source modifier, even with other readers */
+/* x - a * b and x - (a + a) become mad with a negated factor once negation is a source modifier, even with other readers */
 VOID
 HcCodegen::NegatedMads(VOID)
 {
@@ -876,9 +876,18 @@ HcCodegen::NegatedMads(VOID)
                 const HC_IR_VALUE& Info = Ir.Values[Value];
 
                 if (Add.Mods[Side * Width + Lane] != HC_MOD_NEG || Info.Kind != HcValueInst || Count[Value] == 0)
+                {
                     Fits = FALSE;
-                else if (Ir.Insts[Info.Inst].Op != HcIrMul || Ir.Insts[Info.Inst].Dead || Ir.Insts[Info.Inst].Saturate)
-                    Fits = FALSE;
+                }
+                else
+                {
+                    const HC_IR_INST& Product = Ir.Insts[Info.Inst];
+                    BOOL Doubled = Product.Op == HcIrAdd && Product.Args[Info.Lane] == Product.Args[Product.Width + Info.Lane] &&
+                                   Product.Mods[Info.Lane] == Product.Mods[Product.Width + Info.Lane];
+
+                    if ((Product.Op != HcIrMul && !Doubled) || Product.Dead || Product.Saturate || (Product.Flags & HC_INST_PRECISE))
+                        Fits = FALSE;
+                }
             }
 
             if (!Fits)
@@ -896,6 +905,11 @@ HcCodegen::NegatedMads(VOID)
                 Mods[Lane] = (UCHAR)(Mul.Mods[Info.Lane] ^ HC_MOD_NEG);
                 Args[Width + Lane] = Mul.Args[Mul.Width + Info.Lane];
                 Mods[Width + Lane] = Mul.Mods[Mul.Width + Info.Lane];
+                if (Mul.Op == HcIrAdd)
+                {
+                    Args[Width + Lane] = Ir.Float(2.0f);
+                    Mods[Width + Lane] = 0;
+                }
                 Args[2 * Width + Lane] = Add.Args[(1 - Side) * Width + Lane];
                 Mods[2 * Width + Lane] = Add.Mods[(1 - Side) * Width + Lane];
                 if (Mul.Mods[Info.Lane] & HC_MOD_ABS)
