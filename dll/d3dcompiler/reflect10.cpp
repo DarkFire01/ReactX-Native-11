@@ -246,13 +246,13 @@ HcShaderReflection10::QueryInterface(
 STDMETHODIMP_(ULONG)
 HcShaderReflection10::AddRef(VOID)
 {
-    return ++RefCount;
+    return (ULONG)InterlockedIncrement(&RefCount);
 }
 
 STDMETHODIMP_(ULONG)
 HcShaderReflection10::Release(VOID)
 {
-    ULONG Remaining = --RefCount;
+    ULONG Remaining = (ULONG)InterlockedDecrement(&RefCount);
 
     if (Remaining == 0)
         delete this;
