@@ -35,19 +35,23 @@ D3DAssemble(
     return HcClearOutputs(ppCode, ppErrorMsgs);
 }
 
-/* Exported by ordinal 2 and does nothing in release builds */
+/* Does nothing in release builds; cdecl like the reference, which matters on x86 */
 extern "C"
 VOID
-WINAPI
+__cdecl
 DebugSetMute(
     _In_ INT Mute)
 {
 }
 
+/* A stub returning zero; on x86 it takes three arguments off the stack */
 extern "C"
-HRESULT
+BOOL
 WINAPI
-D3DReturnFailure1(VOID)
+D3DReturnFailure1(
+    _In_opt_z_ PCSTR Text,
+    _In_ UINT Value,
+    _In_opt_z_ PCSTR Other)
 {
-    return S_OK;
+    return FALSE;
 }

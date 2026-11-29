@@ -64,6 +64,11 @@ target_link_libraries(d3dcompiler_core PUBLIC dxguid uuid)
 
 function(add_d3dcompiler_version VERSION FILE_VERSION DESCRIPTION)
     set(_target d3dcompiler_${VERSION})
+    # x86 builds of 40 and later number a few exports differently
+    set(_def ${_target}.def)
+    if(NT_ARCH STREQUAL "x86" AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_target}_x86.def)
+        set(_def ${_target}_x86.def)
+    endif()
     set(_numbers "")
     string(REPLACE "." ";" _parts ${FILE_VERSION})
     foreach(_part ${_parts})
@@ -72,7 +77,7 @@ function(add_d3dcompiler_version VERSION FILE_VERSION DESCRIPTION)
     endforeach()
     string(REPLACE ";" "," _numbers "${_numbers}")
     nt_add_usermode_dll(${_target}
-        DEF ${_target}.def
+        DEF ${_def}
         SOURCES
             version.cpp
             d3dcompiler.rc)
