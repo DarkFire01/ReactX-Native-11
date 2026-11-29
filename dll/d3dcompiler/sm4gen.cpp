@@ -2929,8 +2929,6 @@ HcCodegen::Allocate(VOID)
         if (Info.Kind != HcValueInst || Info.Inst >= Ir.Insts.size())
             return FALSE;
         Inst = &Ir.Insts[Info.Inst];
-        if (Inst->Op == HcIrSin || Inst->Op == HcIrCos || Inst->Op == HcIrIMul)
-            return FALSE;
         if (!HcIsLaneOp(Inst->Op))
             return Inst->Op >= HcIrDp2 && Inst->Op <= HcIrLoadIndexable;
         for (UINT Operand = 0; Operand < Inst->ArgCount; Operand++)
