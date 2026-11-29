@@ -1213,16 +1213,24 @@ HcCodegen::AssignSlots(VOID)
         for (auto Entry = Out.UsedVariables.begin(); Entry != Out.UsedVariables.end();)
         {
             if (!Kept.count(*Entry))
+            {
+                Out.UnmarkedReads.insert(*Entry);
                 Entry = Out.UsedVariables.erase(Entry);
+            }
             else
+            {
                 ++Entry;
+            }
         }
     }
     else
     {
         /* Variables only instanced fork phases read stay unmarked, as the reference leaves them */
         for (const HC_VARIABLE* Variable : Ir.ForkOnly)
-            Out.UsedVariables.erase(const_cast<HC_VARIABLE*>(Variable));
+        {
+            if (Out.UsedVariables.erase(const_cast<HC_VARIABLE*>(Variable)))
+                Out.UnmarkedReads.insert(Variable);
+        }
     }
 
     /* Class instances can be reached through any interface slot */

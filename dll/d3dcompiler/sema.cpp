@@ -275,6 +275,7 @@ HcParser::Convert(
     Cast = Program.NewExpr(HcExprCast, Value->Location);
     Cast->Type = Type;
     Cast->Args.push_back(Value);
+    Cast->Inserted = TRUE;
     return Cast;
 }
 

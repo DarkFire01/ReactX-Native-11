@@ -23,6 +23,15 @@
 /* Modifier bits of LF_MODIFIER_EX */
 #define HC_CV_MOD_CONST 0x0001
 #define HC_CV_MOD_UNIFORM 0x0200
+#define HC_CV_MOD_LINE 0x0201
+#define HC_CV_MOD_TRIANGLE 0x0202
+#define HC_CV_MOD_LINEADJ 0x0203
+#define HC_CV_MOD_TRIANGLEADJ 0x0204
+#define HC_CV_MOD_LINEAR 0x0205
+#define HC_CV_MOD_CENTROID 0x0206
+#define HC_CV_MOD_CONSTINTERP 0x0207
+#define HC_CV_MOD_NOPERSPECTIVE 0x0208
+#define HC_CV_MOD_SAMPLE 0x0209
 
 /* Built in HLSL type kinds of LF_HLSL */
 #define HC_CV_BI_TEXTURE1D 0x0201
@@ -119,6 +128,7 @@ private:
     UINT LayoutSize(_In_ const HC_TYPE* Type) const;
     UINT ArrayStride(_In_ const HC_TYPE* Element) const;
     UINT Modified(_In_ UINT Type, _In_ UINT Modifier);
+    UINT ParameterType(_In_ const HC_VARIABLE* Parameter);
     UINT ConstOf(_In_ const HC_TYPE* Type);
     UINT FunctionType(_In_ const HC_FUNCTION* Function);
     UINT FileOf(_In_ const std::string* File) const;
@@ -226,6 +236,43 @@ HcPdbBuilder::Modified(
     Record.Uint(Type);
     Record.Ushort(1);
     Record.Ushort(Modifier);
+    return AddType(Record);
+}
+
+/* Entry point parameters carry their primitive and interpolation modifiers, in the order the kinds are numbered */
+UINT
+HcPdbBuilder::ParameterType(
+    _In_ const HC_VARIABLE* Parameter)
+{
+    static const UINT Kinds[][2] = {
+        { HC_STORE_LINE, HC_CV_MOD_LINE },
+        { HC_STORE_TRIANGLE, HC_CV_MOD_TRIANGLE },
+        { HC_STORE_LINEADJ, HC_CV_MOD_LINEADJ },
+        { HC_STORE_TRIANGLEADJ, HC_CV_MOD_TRIANGLEADJ },
+        { HC_STORE_LINEAR, HC_CV_MOD_LINEAR },
+        { HC_STORE_CENTROID, HC_CV_MOD_CENTROID },
+        { HC_STORE_NOINTERPOLATION, HC_CV_MOD_CONSTINTERP },
+        { HC_STORE_NOPERSPECTIVE, HC_CV_MOD_NOPERSPECTIVE },
+        { HC_STORE_SAMPLE, HC_CV_MOD_SAMPLE },
+    };
+    HcCvBuffer Record;
+    UINT Type = TypeOf(Parameter->Type);
+    UINT Count = 0;
+
+    Record.Ushort(0);
+    Record.Ushort(HC_CV_LF_MODIFIER_EX);
+    Record.Uint(Type);
+    Record.Ushort(0);
+    for (const UINT* Kind : Kinds)
+    {
+        if (!(Parameter->Storage & Kind[0]))
+            continue;
+        Record.Ushort(Kind[1]);
+        Count++;
+    }
+    if (Count == 0)
+        return Type;
+    Record.PutUshort(8, Count);
     return AddType(Record);
 }
 
@@ -490,7 +537,17 @@ HcPdbBuilder::TypeOf(
             Record.Ushort(HC_CV_LF_HLSL);
             Record.Uint(Inner);
             Record.Ushort(Kind);
-            Record.Ushort(0);
+
+            /* Multisampled textures carry their sample count as a property */
+            if (Type->Object == HcObjectTexture2DMS || Type->Object == HcObjectTexture2DMSArray)
+            {
+                Record.Ushort(1);
+                HcCvNumeric(Record, Type->Samples);
+            }
+            else
+            {
+                Record.Ushort(0);
+            }
             HcCvNumeric(Record, 0);
             return AddType(Record);
         }
@@ -1712,7 +1769,7 @@ HcPdbBuilder::EmitSignatureVariables(
                 continue;
             if (Rank[Index] == 3)
                 Aggregate = FALSE;
-            EmitVariable(Symbols, Parameter->Name, TypeOf(Parameter->Type), 0x1, Aggregate, PerParameter[Index]);
+            EmitVariable(Symbols, Parameter->Name, ParameterType(Parameter), 0x1, Aggregate, PerParameter[Index]);
         }
     }
 }
@@ -1741,7 +1798,10 @@ HcPdbBuilder::BuildLocals(VOID)
 {
     std::set<const HC_VARIABLE*> Known;
     std::vector<UINT> Defined;
+    std::vector<UINT> DefinedMark;
     std::vector<UINT> LastRead;
+    std::vector<UINT> MarkEnd;
+    std::vector<std::set<UINT>> Overwrites;
     std::set<std::pair<UINT, UINT>> Claimed;
     UINT CodeEnd = CodeSize;
 
@@ -1754,16 +1814,25 @@ HcPdbBuilder::BuildLocals(VOID)
 
     /* Where each value is ready and where its last reader ends */
     Defined.assign(Ir.Values.size(), HC_NONE);
+    DefinedMark.assign(Ir.Values.size(), HC_NONE);
     LastRead.assign(Ir.Values.size(), 0);
+    MarkEnd.assign(Out.Sites.size(), CodeEnd);
+    Overwrites.resize(Out.Sites.size());
     for (UINT Index = 0; Index < Out.Sites.size(); Index++)
     {
         const HC_CODE_MARK& Mark = Out.Sites[Index];
         UINT End = Index + 1 < Out.Sites.size() ? Out.Sites[Index + 1].Token * (UINT)sizeof(UINT) : CodeEnd;
 
+        MarkEnd[Index] = End;
         for (UINT Value : Mark.Writes)
         {
             if (Value < Defined.size() && Defined[Value] == HC_NONE)
+            {
                 Defined[Value] = End;
+                DefinedMark[Value] = Index;
+            }
+            if (Value < Out.TempOf.size() && Out.TempOf[Value].first != HC_NONE)
+                Overwrites[Index].insert(Out.TempOf[Value].first * 4 + Out.TempOf[Value].second);
         }
         for (UINT Value : Mark.Reads)
         {
@@ -1826,7 +1895,29 @@ HcPdbBuilder::BuildLocals(VOID)
             Piece.Index = Piece.Register * 16 + Piece.Component * 4;
             Piece.Offset = HcPdbTightOffset(Type, Component);
             Piece.Start = Defined[Value];
-            Piece.Length = LastRead[Value] - Defined[Value];
+
+            /* The value stays where it is until something else takes the register or its scope ends */
+            {
+                UINT Key = Piece.Register * 4 + Piece.Component;
+                UINT End = Frame != 0 ? FrameEnd(Frame) : CodeEnd;
+
+                for (const std::pair<UINT, UINT>& Phase : PatchPhases)
+                {
+                    if (Piece.Start > Phase.first && Piece.Start <= Phase.second)
+                        End = std::min(End, Phase.second);
+                }
+                if (ControlPhase && Piece.Start <= ControlEnd)
+                    End = std::min(End, ControlEnd);
+                for (UINT Mark = DefinedMark[Value] + 1; Mark < Out.Sites.size() && MarkEnd[Mark] < End; Mark++)
+                {
+                    if (Overwrites[Mark].count(Key))
+                    {
+                        End = MarkEnd[Mark];
+                        break;
+                    }
+                }
+                Piece.Length = End - Piece.Start;
+            }
             for (const HC_PDB_PIECE_RANGE& Other : Local->Pieces)
                 Seen = Seen || (Other.Offset == Piece.Offset && Other.Start == Piece.Start);
 
@@ -2090,7 +2181,8 @@ HcPdbBuilder::BuildGlobals(VOID)
             for (UINT Index = 0; Index < Program.Buffers.size(); Index++)
             {
                 if (Program.Buffers[Index] == Variable->Buffer && Index < Out.BufferSlot.size() &&
-                    Out.BufferSlot[Index] != HC_NONE && Out.UsedVariables.count(Variable))
+                    Out.BufferSlot[Index] != HC_NONE &&
+                    (Out.UsedVariables.count(Variable) || Out.UnmarkedReads.count(Variable)))
                 {
                     Kind = D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER;
                     DataSlot = Out.BufferSlot[Index];

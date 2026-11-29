@@ -47,6 +47,8 @@ struct HC_PLACE
     std::vector<UINT> Dwords;
     /* Local arrays kept in an indexable temp: the x# number; Index and Dwords pick the lanes */
     UINT Indexable = HC_NONE;
+    /* The element access a load from it is reported at */
+    HC_EXPR* Element = nullptr;
 };
 
 struct HC_FRAME
@@ -2751,7 +2753,11 @@ HcLowerer::ExprNode(
             if (SharedPath(Node, Shared))
                 return SharedRead(Shared);
             if (IndexablePath(Node, Shared))
+            {
+                HcExprScope Access(Ir, Shared.Element != nullptr ? Shared.Element : Node);
+
                 return IndexRead(Shared);
+            }
 
             if (Leaf->Shape == HcShapeObject && Variable->Kind == HcVarGlobal)
             {
@@ -2821,7 +2827,11 @@ HcLowerer::ExprNode(
             if (SharedPath(Node, Shared))
                 return SharedRead(Shared);
             if (IndexablePath(Node, Shared))
+            {
+                HcExprScope Access(Ir, Shared.Element != nullptr ? Shared.Element : Node);
+
                 return IndexRead(Shared);
+            }
 
             if (Root != nullptr && ((HC_VARIABLE*)Root)->Buffer != nullptr && !((HC_VARIABLE*)Root)->HasConstant)
             {
@@ -6885,6 +6895,7 @@ HcLowerer::IndexablePath(
 
     if (Path.back()->Kind != HcExprIndex)
         return FALSE;
+    Out.Element = Path.back();
     Out.Index = Expr(Path.back()->Args[1])[0];
     for (UINT Dword = 0; Dword < Each; Dword++)
         Dwords.push_back(Dword);

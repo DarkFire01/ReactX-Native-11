@@ -32,6 +32,8 @@ struct HC_SHADER_CODE
     /* Shader model 5.1 range ids of the constant buffers */
     std::vector<UINT> BufferRange;
     std::set<const HC_VARIABLE*> UsedVariables;
+    /* Hull shaders: variables the code reads that reflection still leaves unmarked */
+    std::set<const HC_VARIABLE*> UnmarkedReads;
     UINT Stat[HcStatFieldCount] = {};
     UINT TempCount = 0;
     /* D3D_SHADER_REQUIRES_* flags for the SFI0 chunk */

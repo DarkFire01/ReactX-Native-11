@@ -80,7 +80,8 @@ HcExprScope::HcExprScope(
     const HC_LOCATION& Where = Expr->Location;
     HC_IR_SITE Site;
 
-    if (Ir.Site == HC_NONE || Where.Line == 0)
+    /* Conversions the compiler inserted belong to the expression that needed them */
+    if (Ir.Site == HC_NONE || Where.Line == 0 || (Expr->Kind == HcExprCast && Expr->Inserted))
         return;
 
     Site = Ir.Sites[Ir.Site];

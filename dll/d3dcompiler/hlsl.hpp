@@ -322,6 +322,8 @@ struct HC_EXPR
     BOOL Undeclared = FALSE;
     /* A method call: Args[0] is the object the method runs on */
     BOOL ThisCall = FALSE;
+    /* A conversion the compiler inserted rather than one the source spelled */
+    BOOL Inserted = FALSE;
 };
 
 enum HC_STMT_KIND
