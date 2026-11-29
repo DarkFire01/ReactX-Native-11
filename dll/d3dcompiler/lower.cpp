@@ -3119,6 +3119,14 @@ HcLowerer::BinaryValues(
             case HcOpMul:
                 return Doubles(HcIrDMul, Left, Right);
             case HcOpDiv:
+                /* Double division at run time came with d3dcompiler_46; constants still fold */
+                if (HcVersion.Number < 46 &&
+                    !(std::all_of(Left.begin(), Left.end(), [&](UINT Value) { return Ir.IsConst(Value); }) &&
+                      std::all_of(Right.begin(), Right.end(), [&](UINT Value) { return Ir.IsConst(Value); })))
+                {
+                    Diag.Error(&ExprLocation, 3684, "divide cannot be used with doubles, cast to float first");
+                    Failed = TRUE;
+                }
                 return Doubles(HcIrDDiv, Left, Right);
             case HcOpLess:
                 return Doubles(HcIrDLt, Left, Right);
@@ -3608,7 +3616,8 @@ HcLowerer::InterfaceCall(
         }
         else if (!IsUniform(Index[0], 0))
         {
-            Diag.Error(&Node->Location, 4603, "interface calls cannot be indexed with varying values");
+            /* Before d3dcompiler_47 this message has no number */
+            Diag.Error(&Node->Location, HcVersion.Number < 47 ? 0 : 4603, "interface calls cannot be indexed with varying values");
             Failed = TRUE;
             return Zeroes(Node->Type);
         }
@@ -7824,6 +7833,10 @@ HcLowerer::Run(
     {
         HC_LOCATION Where = Entry->NameLocation;
 
+        /* Older versions report it at the name */
+        Where.HasPoint = TRUE;
+        Where.PointLine = Where.Line;
+        Where.PointColumn = Where.Column;
         Where.Column = Where.EndColumn;
         Where.EndLine = Entry->Semantic.Text.empty() ? Entry->CloseLocation.EndLine : Entry->Semantic.Location.EndLine;
         Where.EndColumn = Entry->Semantic.Text.empty() ? Entry->CloseLocation.EndColumn : Entry->Semantic.Location.EndColumn;
@@ -8117,6 +8130,9 @@ HcLowerer::LowerPatchFunction(
         {
             HC_LOCATION Where = Function->NameLocation;
 
+            Where.HasPoint = TRUE;
+            Where.PointLine = Where.Line;
+            Where.PointColumn = Where.Column;
             Where.Column = Where.EndColumn;
             Where.EndLine = Function->Semantic.Text.empty() ? Function->CloseLocation.EndLine : Function->Semantic.Location.EndLine;
             Where.EndColumn =

@@ -905,6 +905,15 @@ HcBuildContainer(
         if (Target.Stage == 'p' && Element.SystemValue == D3D_NAME_TARGET)
             Element.SystemValue = D3D_NAME_UNDEFINED;
         (VOID)HcSystemValueForSignature(Element, FALSE, Target.Stage);
+
+        /* Before d3dcompiler_47 a position in control points is no system value */
+        if (Target.Stage == 'd' && Element.SystemValue == D3D_NAME_POSITION && HcVersion.Number < 47)
+            Element.SystemValue = D3D_NAME_UNDEFINED;
+    }
+    for (HC_IR_ELEMENT& Element : Ir.Outputs)
+    {
+        if (Target.Stage == 'h' && Element.SystemValue == D3D_NAME_POSITION && HcVersion.Number < 47)
+            Element.SystemValue = D3D_NAME_UNDEFINED;
     }
 
     Rdef.Build();
