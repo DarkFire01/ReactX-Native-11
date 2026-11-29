@@ -557,6 +557,8 @@ struct HC_TARGET
     UINT Flags2 = 0;
     /* Values effects give uniform entry point parameters, one scalar per component */
     const std::map<const HC_VARIABLE*, std::vector<HC_SCALAR>>* Uniforms = nullptr;
+    /* Flags word of the constant table of fx_2_0 effect shaders, MAXUINT outside them */
+    UINT LegacyTableFlags = MAXUINT;
 };
 
 /* The profile name of a shader model 1 to 3 target as messages and constant tables spell it */

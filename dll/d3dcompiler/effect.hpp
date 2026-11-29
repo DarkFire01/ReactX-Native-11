@@ -24,6 +24,8 @@ enum HC_FX_VALUE_KIND
     HcFxValueStreamOut,
     HcFxValueUnary,
     HcFxValueBinary,
+    /* { a, b, ... } of a Direct3D 9 state */
+    HcFxValueList,
 };
 
 struct HC_FX_VALUE

@@ -19,6 +19,9 @@ nt_add_usermode_dll(d3dcompiler_47
         disasmtrace.cpp
         dxbcgen.cpp
         effect.cpp
+        effect9.cpp
+        effect9expr.cpp
+        effect9state.cpp
         effectassign.cpp
         effectexpr.cpp
         effectlink.cpp

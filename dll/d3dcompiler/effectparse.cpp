@@ -199,6 +199,18 @@ HcFxParsePrimary(
     switch (Token.Kind)
     {
         case HcTokenInteger:
+            /* Names like 2WEIGHTS lex as a number and a word that touch */
+            if (P.Program.Options.LegacyMajor != 0 && P.Peek(1).Kind == HcTokenIdentifier &&
+                P.Peek(1).Location.Line == Token.Location.Line &&
+                P.Peek(1).Location.Column == Token.Location.Column + Token.Text.size())
+            {
+                Value = Source.NewValue(HcFxValueName, Start);
+                Value->Name = Token.Text + P.Peek(1).Text;
+                P.Advance();
+                P.Advance();
+                Value->Location = P.SpanFrom(Start);
+                return Value;
+            }
             Value = Source.NewValue(HcFxValueNumber, Start);
             Value->Number.Uint = (UINT)Token.IntValue;
             /* Hexadecimal and suffixed literals are unsigned */
@@ -232,6 +244,25 @@ HcFxParsePrimary(
                 Value = HcFxParseValue(P);
                 if (Value == nullptr || !P.ExpectPunct(")"))
                     return nullptr;
+                return Value;
+            }
+            /* { a, b, ... } gives a Direct3D 9 state several values */
+            if (P.Program.Options.LegacyMajor != 0 && P.AcceptPunct("{"))
+            {
+                Value = Source.NewValue(HcFxValueList, Start);
+                while (!P.Failed() && !P.IsPunct("}"))
+                {
+                    HC_FX_VALUE* Item = HcFxParseValue(P);
+
+                    if (Item == nullptr)
+                        return nullptr;
+                    Value->Args.push_back(Item);
+                    if (!P.AcceptPunct(","))
+                        break;
+                }
+                if (!P.ExpectPunct("}"))
+                    return nullptr;
+                Value->Location = P.SpanFrom(Start);
                 return Value;
             }
             /* <Name> names an object the way Direct3D 9 effects write it */
@@ -478,11 +509,13 @@ HcFxParseBlocks(
     _Out_ std::vector<HC_FX_BLOCK>& Blocks)
 {
     Blocks.clear();
-    if (Array && P.IsPunct("{") && P.IsPunct("{", 1))
+    if (Array && P.IsPunct("{") && (P.IsPunct("{", 1) || P.IsWord("sampler_state", 1)))
     {
         P.Advance();
-        while (!P.Failed() && P.IsPunct("{"))
+        while (!P.Failed() && (P.IsPunct("{") || P.IsWord("sampler_state")))
         {
+            if (P.IsWord("sampler_state"))
+                P.Advance();
             Blocks.emplace_back();
             if (!HcFxParseBlock(P, FALSE, Blocks.back()))
                 return FALSE;

@@ -1287,6 +1287,8 @@ HcParser::ParseDeclarators(
                 Advance();
                 HcFxParseStateBlocks(*this, Variable);
             }
+            else if (IsPunct("{") && IsWord("sampler_state", 1))
+                HcFxParseStateBlocks(*this, Variable);
             else if (!HcFxParseStrings(*this, Variable))
             {
                 Variable->Init = ParseInitializer();

@@ -3402,7 +3402,7 @@ HcLegacyTranslator::ConstantTable(
     Header[2] = Version;
     Header[3] = (UINT)Sorted.size();
     Header[4] = Sorted.empty() ? 0 : 28;
-    Header[5] = Target.Flags1 | D3DCOMPILE_NO_PRESHADER;
+    Header[5] = Target.LegacyTableFlags != MAXUINT ? Target.LegacyTableFlags : Target.Flags1 | D3DCOMPILE_NO_PRESHADER;
     memcpy(Table.data(), Header, sizeof(Header));
 
     Tokens.push_back(D3DSIO_COMMENT | ((UINT)(Table.size() / 4 + 1) << 16));
