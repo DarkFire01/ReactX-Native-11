@@ -11,8 +11,7 @@
 /* Returned when a compile succeeded but warnings were treated as errors */
 #define HC_E_WARNINGS_AS_ERRORS ((HRESULT)0x88760B59L)
 
-/* Flags D3DCompile refuses outright */
-#define HC_FLAGS1_INVALID 0xDF0301C0u
+/* Flags D3DCompile refuses together */
 #define HC_FLAGS1_DEBUG_NAMES (D3DCOMPILE_DEBUG_NAME_FOR_SOURCE | D3DCOMPILE_DEBUG_NAME_FOR_BINARY)
 
 /* How the compiler can handle a target name */
@@ -51,6 +50,8 @@ HcClassifyTarget(
         return HcTargetUnknown;
 
     Text = Name;
+    if (!HcVersionKnowsTarget(Name))
+        return HcTargetUnknown;
     if (Text == "fx_2_0" || Text == "fx_4_0" || Text == "fx_4_1" || Text == "fx_5_0")
         return HcTargetEffect;
 
@@ -281,9 +282,11 @@ HcCompileShader(
     hr = Pp.Initialize(Input);
     if (SUCCEEDED(hr))
     {
-        if (Target.Flags1 & HC_FLAGS1_INVALID)
+        /* Versions before 43 refuse bad flags and a missing entry point without a message */
+        if (Target.Flags1 & HcVersionInvalidFlags())
         {
-            Diag.Error(nullptr, 0, "D3DCompile: Invalid flags specified");
+            if (HcVersion.Number >= 43)
+                Diag.Error(nullptr, 0, "D3DCompile: Invalid flags specified");
             hr = HC_E_INVALIDCALL;
         }
         else if ((Target.Flags1 & HC_FLAGS1_DEBUG_NAMES) == HC_FLAGS1_DEBUG_NAMES)
@@ -293,7 +296,8 @@ HcCompileShader(
         }
         else if (pEntrypoint == nullptr)
         {
-            Diag.Error(nullptr, 0, "D3DCompile: pEntrypoint pointer is invalid");
+            if (HcVersion.Number >= 46)
+                Diag.Error(nullptr, 0, "D3DCompile: pEntrypoint pointer is invalid");
             hr = HC_E_INVALIDCALL;
         }
     }

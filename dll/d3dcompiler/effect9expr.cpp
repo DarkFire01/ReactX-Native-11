@@ -1107,7 +1107,7 @@ std::vector<BYTE>
 HcFx9Expression::Table(
     _In_ UINT TableFlags)
 {
-    static const CHAR Creator[] = "Microsoft (R) HLSL Shader Compiler 10.1";
+    PCSTR Creator = HcVersionTableCreator();
     std::vector<BYTE> Out;
     std::vector<const HC_FX9_USE*> Sorted;
     std::vector<size_t> EntryAt;

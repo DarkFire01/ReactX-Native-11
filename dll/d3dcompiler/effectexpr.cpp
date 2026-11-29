@@ -109,7 +109,7 @@ HcFxExpressionTable(
     Out.push_back('t');
     Out.push_back('x');
     Out.push_back(0);
-    HcFxPutPadded(Out, "Microsoft (R) HLSL Shader Compiler 10.1");
+    HcFxPutPadded(Out, HcVersionTableCreator());
     return Out;
 }
 

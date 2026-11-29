@@ -3359,7 +3359,7 @@ HcLegacyTranslator::ConstantTable(
     std::vector<BYTE> Table(28, 0);
     std::vector<const HC_L9_CONSTANT*> Sorted;
     std::vector<std::pair<UINT, BOOL>> Written;
-    static const char Creator[] = "Microsoft (R) HLSL Shader Compiler 10.1";
+    PCSTR Creator = HcVersionTableCreator();
     std::string Profile = HcLegacyProfileName(Target);
     UINT Header[7];
 
@@ -3399,7 +3399,7 @@ HcLegacyTranslator::ConstantTable(
     Header[6] = (UINT)Table.size();
     Table.insert(Table.end(), Profile.c_str(), Profile.c_str() + Profile.size() + 1);
     Header[1] = (UINT)Table.size();
-    Table.insert(Table.end(), Creator, Creator + sizeof(Creator));
+    Table.insert(Table.end(), Creator, Creator + strlen(Creator) + 1);
     HcTableAlign(Table);
 
     Header[0] = 28;

@@ -44,9 +44,39 @@ public:
     STDMETHODIMP_(ID3D12ShaderReflectionVariable*) GetVariableByName(_In_ LPCSTR Name) override;
 };
 
+/* ID3D11ShaderReflection of the August 2009 SDK (d3dcompiler_40 to 42) and of the June 2010 SDK (43) */
+static const GUID HcIidBetaShaderReflection = { 0x17f27486, 0xa342, 0x4d10, { 0x88, 0x42, 0xab, 0x08, 0x74, 0xe7, 0xf6, 0x70 } };
+static const GUID HcIid2010ShaderReflection = { 0x0a233719, 0x3960, 0x4578, { 0x9d, 0x7c, 0x20, 0x3b, 0x8b, 0x1d, 0x9c, 0xc1 } };
+
+/* The shader reflection interface this version hands out */
+static BOOL
+HcIsReflectionInterface(
+    _In_ REFIID Riid)
+{
+    switch (HcVersion.Reflect)
+    {
+        case HcReflectBeta:
+            return IsEqualGUID(Riid, HcIidBetaShaderReflection);
+        case HcReflectJune2010:
+            return IsEqualGUID(Riid, HcIid2010ShaderReflection);
+        default:
+            return IsEqualGUID(Riid, IID_ID3D12ShaderReflection) || IsEqualGUID(Riid, IID_ID3D11ShaderReflection);
+    }
+}
+
 static HcNullType HcMissingType;
-static HcNullVariable HcMissingVariable;
+static HcNullVariable HcMissingNullVariable;
+static HcBetaVariable HcMissingBetaVariable(&HcMissingNullVariable);
 static HcNullBuffer HcMissingBuffer;
+
+/* The stand in variable in the shape this version hands variables out */
+static ID3D12ShaderReflectionVariable*
+HcMissingVariableHandle(VOID)
+{
+    if (HcVersion.Number == 40)
+        return reinterpret_cast<ID3D12ShaderReflectionVariable*>(&HcMissingBetaVariable);
+    return &HcMissingNullVariable;
+}
 
 STDMETHODIMP
 HcNullType::GetDesc(
@@ -159,14 +189,14 @@ STDMETHODIMP_(ID3D12ShaderReflectionVariable*)
 HcNullBuffer::GetVariableByIndex(
     _In_ UINT Index)
 {
-    return &HcMissingVariable;
+    return HcMissingVariableHandle();
 }
 
 STDMETHODIMP_(ID3D12ShaderReflectionVariable*)
 HcNullBuffer::GetVariableByName(
     _In_ LPCSTR Name)
 {
-    return &HcMissingVariable;
+    return HcMissingVariableHandle();
 }
 
 ID3D12ShaderReflectionConstantBuffer*
@@ -178,7 +208,7 @@ HcGetMissingBuffer(VOID)
 ID3D12ShaderReflectionVariable*
 HcGetMissingVariable(VOID)
 {
-    return &HcMissingVariable;
+    return HcMissingVariableHandle();
 }
 
 UINT64
@@ -316,9 +346,50 @@ HcReflectionType::ImplementsInterface(
     return BaseClass->ImplementsInterface(Base);
 }
 
-HcReflectionVariable::HcReflectionVariable(VOID)
+HcReflectionVariable::HcReflectionVariable(VOID) : Beta(this)
 {
     memset(&Desc, 0, sizeof(Desc));
+}
+
+ID3D12ShaderReflectionVariable*
+HcReflectionVariable::Handle(VOID)
+{
+    if (HcVersion.Number == 40)
+        return reinterpret_cast<ID3D12ShaderReflectionVariable*>(&Beta);
+    return this;
+}
+
+/* The beta description stops before the texture and sampler ranges */
+HRESULT
+STDMETHODCALLTYPE
+HcBetaVariable::GetDesc(
+    _Out_ D3D12_SHADER_VARIABLE_DESC* Desc)
+{
+    D3D12_SHADER_VARIABLE_DESC Full;
+    HRESULT hr;
+
+    if (Desc == nullptr)
+        return E_FAIL;
+
+    hr = Inner->GetDesc(&Full);
+    if (SUCCEEDED(hr))
+        memcpy(Desc, &Full, offsetof(D3D12_SHADER_VARIABLE_DESC, StartTexture));
+    return hr;
+}
+
+ID3D12ShaderReflectionType*
+STDMETHODCALLTYPE
+HcBetaVariable::GetType(VOID)
+{
+    return Inner->GetType();
+}
+
+UINT
+STDMETHODCALLTYPE
+HcBetaVariable::GetInterfaceSlot(
+    _In_ UINT ArrayIndex)
+{
+    return Inner->GetInterfaceSlot(ArrayIndex);
 }
 
 STDMETHODIMP
@@ -376,9 +447,9 @@ HcReflectionBuffer::GetVariableByIndex(
     _In_ UINT Index)
 {
     if (Index >= Variables.size())
-        return &HcMissingVariable;
+        return HcMissingVariableHandle();
 
-    return Variables[Index];
+    return Variables[Index]->Handle();
 }
 
 STDMETHODIMP_(ID3D12ShaderReflectionVariable*)
@@ -386,15 +457,15 @@ HcReflectionBuffer::GetVariableByName(
     _In_ LPCSTR Name)
 {
     if (Name == nullptr)
-        return &HcMissingVariable;
+        return HcMissingVariableHandle();
 
     for (HcReflectionVariable* Variable : Variables)
     {
         if (strcmp(Variable->Desc.Name, Name) == 0)
-            return Variable;
+            return Variable->Handle();
     }
 
-    return &HcMissingVariable;
+    return HcMissingVariableHandle();
 }
 
 HcShaderReflection::HcShaderReflection(VOID)
@@ -578,7 +649,10 @@ HcShaderReflection::Initialize(
     UINT Size;
     HRESULT hr;
 
-    if (IsEqualGUID(Riid, IID_ID3D11ShaderReflection))
+    /* Older versions build the object first and only refuse the interface when asked for it */
+    if (HcVersion.Reflect != HcReflectCurrent)
+        Version11 = TRUE;
+    else if (IsEqualGUID(Riid, IID_ID3D11ShaderReflection))
         Version11 = TRUE;
     else if (!IsEqualGUID(Riid, IID_ID3D12ShaderReflection))
         return E_NOINTERFACE;
@@ -647,8 +721,7 @@ HcShaderReflection::QueryInterface(
     if (Object == nullptr)
         return E_FAIL;
 
-    if (!IsEqualGUID(Riid, IID_ID3D12ShaderReflection) && !IsEqualGUID(Riid, IID_ID3D11ShaderReflection) &&
-        !IsEqualGUID(Riid, __uuidof(IUnknown)))
+    if (!HcIsReflectionInterface(Riid) && !IsEqualGUID(Riid, __uuidof(IUnknown)))
     {
         *Object = nullptr;
         return E_NOINTERFACE;
@@ -767,7 +840,11 @@ HcCopyParameter(
     if (Result == nullptr || Index >= Elements.size())
         return E_INVALIDARG;
 
-    *Result = Elements[Index];
+    /* Before d3dcompiler_47 the description ends before MinPrecision */
+    if (HcVersion.Reflect != HcReflectCurrent)
+        memcpy(Result, &Elements[Index], offsetof(D3D12_SIGNATURE_PARAMETER_DESC, MinPrecision));
+    else
+        *Result = Elements[Index];
     return S_OK;
 }
 
@@ -802,16 +879,16 @@ HcShaderReflection::GetVariableByName(
     ID3D12ShaderReflectionVariable* Variable;
 
     if (Name == nullptr)
-        return &HcMissingVariable;
+        return HcMissingVariableHandle();
 
     for (HcReflectionBuffer* Buffer : Buffers)
     {
         Variable = Buffer->GetVariableByName(Name);
-        if (Variable != &HcMissingVariable)
+        if (Variable != HcMissingVariableHandle())
             return Variable;
     }
 
-    return &HcMissingVariable;
+    return HcMissingVariableHandle();
 }
 
 STDMETHODIMP_(UINT)
@@ -965,7 +1042,7 @@ D3DReflect(
     if (Reflection == nullptr)
         return E_OUTOFMEMORY;
 
-    /* Any parse failure, an unknown interface included, is reported as a bad argument */
+    /* Parse failures are bad arguments; unknown interfaces too from d3dcompiler_47 on */
     hr = Reflection->Initialize(Container, pInterface);
     if (SUCCEEDED(hr))
         hr = Reflection->QueryInterface(pInterface, ppReflector);

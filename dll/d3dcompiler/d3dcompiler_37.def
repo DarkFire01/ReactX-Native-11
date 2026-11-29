@@ -1,0 +1,12 @@
+LIBRARY d3dcompiler_37.dll
+EXPORTS
+    D3DCompileFromMemory @1
+    D3DDisassembleCode @2
+    D3DDisassembleEffect @3
+    D3DGetCodeDebugInfo @4
+    D3DGetInputAndOutputSignatureBlob @5
+    D3DGetInputSignatureBlob @6
+    D3DGetOutputSignatureBlob @7
+    D3DPreprocessFromMemory @8
+    D3DReflectCode @9
+    DebugSetMute @10

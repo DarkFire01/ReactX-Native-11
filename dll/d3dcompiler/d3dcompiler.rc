@@ -1,0 +1,37 @@
+/*
+ * PROJECT:     ReactX HLSL compiler
+ * LICENSE:     MIT (https://spdx.org/licenses/MIT)
+ * PURPOSE:     Version resource, numbered like the d3dcompiler_NN it stands in for
+ * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
+ */
+
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION HC_RC_VERSION
+PRODUCTVERSION HC_RC_VERSION
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "ReactX"
+            VALUE "FileDescription", HC_RC_DESCRIPTION
+            VALUE "FileVersion", HC_RC_VERSION_TEXT
+            VALUE "InternalName", HC_RC_NAME
+            VALUE "LegalCopyright", "Copyright 2026 Justin Miller"
+            VALUE "OriginalFilename", HC_RC_NAME
+            VALUE "ProductName", "ReactX"
+            VALUE "ProductVersion", HC_RC_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

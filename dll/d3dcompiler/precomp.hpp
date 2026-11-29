@@ -19,6 +19,8 @@
 #include <string>
 #include <algorithm>
 
+#include "version.hpp"
+
 /* Returned for bad arguments and malformed input, like D3DERR_INVALIDCALL */
 #define HC_E_INVALIDCALL ((HRESULT)0x8876086CL)
 

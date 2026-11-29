@@ -52,10 +52,26 @@ public:
     HcReflectionType* BaseClass = nullptr;
 };
 
+/* The variable interface d3dcompiler_40 hands out: no GetBuffer and the shorter description */
+class HcBetaVariable
+{
+public:
+    constexpr HcBetaVariable(_In_opt_ ID3D12ShaderReflectionVariable* Variable) : Inner(Variable) {}
+
+    virtual HRESULT STDMETHODCALLTYPE GetDesc(_Out_ D3D12_SHADER_VARIABLE_DESC* Desc);
+    virtual ID3D12ShaderReflectionType* STDMETHODCALLTYPE GetType(VOID);
+    virtual UINT STDMETHODCALLTYPE GetInterfaceSlot(_In_ UINT ArrayIndex);
+
+    ID3D12ShaderReflectionVariable* Inner;
+};
+
 class HcReflectionVariable final : public ID3D12ShaderReflectionVariable
 {
 public:
     HcReflectionVariable(VOID);
+
+    /* What callers get: this object, or its beta shape for d3dcompiler_40 */
+    ID3D12ShaderReflectionVariable* Handle(VOID);
 
     STDMETHODIMP GetDesc(_Out_ D3D12_SHADER_VARIABLE_DESC* Desc) override;
     STDMETHODIMP_(ID3D12ShaderReflectionType*) GetType(VOID) override;
@@ -65,6 +81,7 @@ public:
     D3D12_SHADER_VARIABLE_DESC Desc;
     HcReflectionType* Type = nullptr;
     ID3D12ShaderReflectionConstantBuffer* Owner = nullptr;
+    HcBetaVariable Beta;
 };
 
 class HcReflectionBuffer final : public ID3D12ShaderReflectionConstantBuffer

@@ -1,0 +1,14 @@
+LIBRARY d3dcompiler_40.dll
+EXPORTS
+    D3DCompile @2
+    D3DDisassemble @3
+    D3DDisassemble10Effect @4
+    D3DGetDebugInfo @5
+    D3DGetInputAndOutputSignatureBlob @6
+    D3DGetInputSignatureBlob @7
+    D3DGetOutputSignatureBlob @8
+    D3DPreprocess @9
+    D3DReflect @10
+    D3DReturnFailure1 @11
+    D3DStripShader @12
+    DebugSetMute @1

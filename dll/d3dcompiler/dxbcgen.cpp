@@ -9,7 +9,6 @@
 
 #include <map>
 
-#define HC_CREATOR "Microsoft (R) HLSL Shader Compiler 10.1"
 
 /* Growing chunk body with 0xAB padding the way the compiler pads */
 class HcChunkBuilder
@@ -656,7 +655,7 @@ HcRdefWriter::Build(VOID)
     }
 
     {
-        UINT Creator = Chunk.String(HC_CREATOR);
+        UINT Creator = Chunk.String(HcVersionCreator());
 
         Chunk.Align();
         Chunk.Put(0, BufferCount);
