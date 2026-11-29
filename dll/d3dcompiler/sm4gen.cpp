@@ -5298,7 +5298,6 @@ HcCodegen::BuildPhase(
     HC_VINST Final;
     /* Hull shader patch phases end where the patch function returns */
     UINT ReturnSite = EntryBlock == Ir.Entry ? Ir.ReturnSite : Ir.PatchReturnSite;
-    UINT CopySite = ReturnSite;
     size_t First;
     size_t EarlyEnd;
 
@@ -5366,7 +5365,8 @@ HcCodegen::BuildPhase(
             Final.Src.push_back((*WriteList)[Index].Value);
         }
     }
-    /* Index copies the early output writes need go with the first computation, the others with the writes */
+    /* Index copies the early output writes need go with the next instruction reading through them, the others
+       with the writes */
     GatherScopes.emplace_back();
     First = Code.size();
     for (UINT& Value : Early.Src)
@@ -5375,18 +5375,33 @@ HcCodegen::BuildPhase(
         Code.push_back(Early);
     EarlyEnd = Code.size();
     LinearizeNodes(EntryBlock);
-    for (size_t Index = EarlyEnd; Index < Code.size(); Index++)
-    {
-        if (Code[Index].Site != HC_NONE)
-        {
-            CopySite = Code[Index].Site;
-            break;
-        }
-    }
     for (size_t Index = First; Index < EarlyEnd; Index++)
     {
-        if (Code[Index].Site == HC_NONE)
-            Code[Index].Site = CopySite;
+        UINT CopySite = ReturnSite;
+
+        if (Code[Index].Site != HC_NONE)
+            continue;
+        if (Code[Index].Kind == HcVMove && !Code[Index].Dest.empty())
+        {
+            UINT Temp = Code[Index].Dest[0];
+            auto Through = [&](UINT Value) { return Value < Ir.Values.size() && Ir.Values[Value].Index == Temp; };
+
+            for (size_t Later = EarlyEnd; Later < Code.size(); Later++)
+            {
+                const HC_VINST& Entry = Code[Later];
+                BOOL Reads = std::any_of(Entry.Src.begin(), Entry.Src.end(), Through);
+
+                if (Entry.Kind == HcVOp)
+                    Reads = Reads || std::any_of(Ir.Insts[Entry.Inst].Args.begin(), Ir.Insts[Entry.Inst].Args.end(), Through);
+                if (Reads)
+                {
+                    if (Entry.Site != HC_NONE)
+                        CopySite = Entry.Site;
+                    break;
+                }
+            }
+        }
+        Code[Index].Site = CopySite;
     }
     First = Code.size();
     for (UINT& Value : Final.Src)
