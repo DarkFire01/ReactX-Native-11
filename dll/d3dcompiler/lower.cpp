@@ -1006,10 +1006,10 @@ HcLowerer::LaneOp(
                 Zero = FALSE;
         }
         if (Zero)
-            return Lanes(HcIrAnd, *Operands[1], *Operands[0]);
+            return Lanes(HcIrAnd, *Operands[0], *Operands[1]);
     }
 
-    /* Constants go last in commutative ops, the way the reference compiler orders them */
+    /* Constants go last in commutative ops; code generation orders the rest the way the reference does */
     std::vector<const HC_VALUES*> Ordered = Operands;
     if (Ordered.size() >= 2 && HcIsCommutative(Op))
     {
@@ -1022,39 +1022,8 @@ HcLowerer::LaneOp(
             return TRUE;
         };
 
-        /* Computed values first, then inputs, then constant buffers, each by register; reads of one register
-           keep their order, which code generation turns around */
-        auto Rank = [&](const HC_VALUES* Operand) -> UINT64 {
-            UINT Leaf = Ir.Resolve((*Operand)[0]);
-
-            /* A negated or absolute operand ranks as what it modifies */
-            while (Ir.Values[Leaf].Kind == HcValueInst &&
-                   (Ir.Insts[Ir.Values[Leaf].Inst].Op == HcIrNeg || Ir.Insts[Ir.Values[Leaf].Inst].Op == HcIrAbs))
-            {
-                Leaf = Ir.Resolve(Ir.Insts[Ir.Values[Leaf].Inst].Args[Ir.Values[Leaf].Lane]);
-            }
-
-            const HC_IR_VALUE& Value = Ir.Values[Leaf];
-
-            switch (Value.Kind)
-            {
-                case HcValueInput:
-                    /* Control points picked at run time come after buffers */
-                    return ((Value.Index != HC_NONE ? 3ull : 1ull) << 60) | ((UINT64)Value.Space << 48) | ((UINT64)Value.Element << 16);
-                case HcValueBuffer:
-                    return (2ull << 60) | ((UINT64)Value.Element << 32) | (Value.Offset / 16);
-                default:
-                    return 0;
-            }
-        };
-
         if (AllConstant(Ordered[0]) && !AllConstant(Ordered[1]))
             std::swap(Ordered[0], Ordered[1]);
-        else if (!AllConstant(Ordered[0]) && !AllConstant(Ordered[1]) && !Ordered[0]->empty() && !Ordered[1]->empty() &&
-                 Rank(Ordered[0]) > Rank(Ordered[1]))
-        {
-            std::swap(Ordered[0], Ordered[1]);
-        }
     }
 
     return OrderedLaneOp(Op, Ordered, Width);

@@ -105,7 +105,7 @@ public:
 
 private:
     VOID FoldModifiers(VOID);
-    VOID SwapSameRegister(VOID);
+    BOOL SwapOperands(_In_ const HC_IR_INST& Inst, _In_ const std::vector<UINT>& Lanes);
     VOID NegatedMads(VOID);
     VOID WidenOutputs(VOID);
     BOOL AssignSlots(VOID);
@@ -207,6 +207,9 @@ private:
     UINT ScheduledBlock = HC_NONE;
     std::vector<std::pair<UINT, UINT>> OutputSlots;
     size_t NextOutputSlot = 0;
+    /* Position in the linear code of the last write to each temp component emitted so far */
+    std::vector<UINT> TempWrites;
+    VOID NoteWrites(_In_ UINT Position);
 };
 
 static UINT
@@ -727,90 +730,100 @@ HcCodegen::FoldModifiers(VOID)
     }
 }
 
-/* Commutative ops reading two parts of one register take them the other way round, as the reference does */
-VOID
-HcCodegen::SwapSameRegister(VOID)
+/*
+ * Operand order of a symmetric op, decided on the final code like the reference: when the second operand's last
+ * component is written before any component of the first they trade places; otherwise they go in order of
+ * register file (temps, inputs, constant buffers, literals) and register, an equal pair trading places.
+ */
+BOOL
+HcCodegen::SwapOperands(
+    _In_ const HC_IR_INST& Inst,
+    _In_ const std::vector<UINT>& Lanes)
 {
-    auto Register = [&](UINT Value) -> UINT64 {
-        /* Negation and absolute value end up as modifiers on the operand */
-        while (Ir.Values[Value].Kind == HcValueInst && (Ir.Insts[Ir.Values[Value].Inst].Op == HcIrNeg ||
-                                                        Ir.Insts[Ir.Values[Value].Inst].Op == HcIrAbs))
-        {
-            Value = Ir.Resolve(Ir.Insts[Ir.Values[Value].Inst].Args[Ir.Values[Value].Lane]);
-        }
+    UINT First = HC_NONE;
+    UINT Last = HC_NONE;
+    UINT64 Keys[2];
+    UINT Classes[2];
 
-        const HC_IR_VALUE& Info = Ir.Values[Value];
+    switch (Inst.Op)
+    {
+        case HcIrAdd:
+        case HcIrMul:
+        case HcIrMin:
+        case HcIrMax:
+        case HcIrEq:
+        case HcIrNe:
+        case HcIrIAdd:
+        case HcIrIMul:
+        case HcIrIMin:
+        case HcIrIMax:
+        case HcIrUMin:
+        case HcIrUMax:
+        case HcIrAnd:
+        case HcIrOr:
+        case HcIrXor:
+        case HcIrIEq:
+        case HcIrINe:
+            break;
+        default:
+            return FALSE;
+    }
+    if (Inst.ArgCount != 2 || Lanes.empty())
+        return FALSE;
 
-        if (Info.Kind == HcValueBuffer)
-            return (1ull << 60) | ((UINT64)Info.Element << 32) | (Info.Offset / 16);
-        if (Info.Kind != HcValueInput || Info.Space == HC_SPACE_ICB)
-            return 0;
+    auto Writer = [&](UINT Value) -> UINT {
+        HC_LOC Loc = Where(Value);
+        UINT Slot = Loc.Index * 4 + Loc.Component;
 
-        const HC_IR_ELEMENT& Element = Info.Space == HC_SPACE_PATCH         ? Ir.Patch[Info.Element]
-                                       : Info.Space == HC_SPACE_CONTROL_OUT ? Ir.Outputs[Info.Element]
-                                                                            : Ir.Inputs[Info.Element];
-
-        if (Element.Special)
-            return 0;
-        return (2ull << 60) | ((UINT64)Info.Space << 32) | Element.Register;
+        if (Loc.File != D3D10_SB_OPERAND_TYPE_TEMP || Slot >= TempWrites.size())
+            return HC_NONE;
+        return TempWrites[Slot];
     };
 
-    for (HC_IR_INST& Inst : Ir.Insts)
+    for (UINT Lane : Lanes)
+        First = std::min(First, Writer(Inst.Args[Lane]));
+    Last = Writer(Inst.Args[Inst.Width + Lanes.back()]);
+    if (Last != HC_NONE && (First == HC_NONE || Last < First))
+        return TRUE;
+
+    for (UINT Operand = 0; Operand < 2; Operand++)
     {
-        BOOL Swap = Inst.ArgCount == 2 && !Inst.Dead;
+        UINT Value = Inst.Args[Operand * Inst.Width + Lanes[0]];
+        const HC_IR_VALUE& Info = Ir.Values[Ir.Resolve(Value)];
+        HC_LOC Loc = Where(Value);
 
-        switch (Inst.Op)
+        /* Reads through an index, per vertex inputs and patch constants come after literals */
+        if (Info.Index != HC_NONE || Info.Vertex != HC_NONE || Loc.Relative || Loc.PointIndex != HC_NONE ||
+            (Info.Kind == HcValueInput && Info.Space == HC_SPACE_PATCH))
         {
-            case HcIrAdd:
-            case HcIrMul:
-            case HcIrMin:
-            case HcIrMax:
-            case HcIrEq:
-            case HcIrNe:
-            case HcIrIAdd:
-            case HcIrIMul:
-            case HcIrIMin:
-            case HcIrIMax:
-            case HcIrUMin:
-            case HcIrUMax:
-            case HcIrAnd:
-            case HcIrOr:
-            case HcIrXor:
-            case HcIrIEq:
-            case HcIrINe:
-                break;
-            default:
-                Swap = FALSE;
-                break;
+            Classes[Operand] = 4;
+            Keys[Operand] = ((UINT64)Loc.File << 32) | Loc.Index;
         }
-        /* A literal goes before a read through a relative index, a patch constant or a per vertex input */
-        BOOL Literal = Swap;
-        for (UINT Lane = 0; Literal && Lane < Inst.Width; Lane++)
+        else if (Loc.File == D3D10_SB_OPERAND_TYPE_TEMP)
         {
-            const HC_IR_VALUE& Left = Ir.Values[Ir.Resolve(Inst.Args[Lane])];
-            BOOL Late = Left.Index != HC_NONE ||
-                        (Left.Kind == HcValueInput && (Left.Space == HC_SPACE_PATCH || Left.Vertex != HC_NONE));
-
-            if (!Ir.IsConst(Inst.Args[Inst.Width + Lane]) || !Late)
-                Literal = FALSE;
+            Classes[Operand] = 0;
+            Keys[Operand] = Loc.Index;
         }
-
-        for (UINT Lane = 0; Swap && !Literal && Lane < Inst.Width; Lane++)
+        else if (Loc.File == D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER)
         {
-            UINT64 Left = Register(Ir.Resolve(Inst.Args[Lane]));
-
-            if (Left == 0 || Left != Register(Ir.Resolve(Inst.Args[Inst.Width + Lane])))
-                Swap = FALSE;
+            Classes[Operand] = 2;
+            Keys[Operand] = ((UINT64)Loc.Index << 32) | Loc.Register;
         }
-        if (!Swap)
-            continue;
-        for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+        else if (Loc.File == D3D10_SB_OPERAND_TYPE_IMMEDIATE32)
         {
-            std::swap(Inst.Args[Lane], Inst.Args[Inst.Width + Lane]);
-            if (Inst.Mods.size() >= 2 * Inst.Width)
-                std::swap(Inst.Mods[Lane], Inst.Mods[Inst.Width + Lane]);
+            Classes[Operand] = 3;
+            Keys[Operand] = 0;
+        }
+        else
+        {
+            Classes[Operand] = 1;
+            Keys[Operand] = ((UINT64)(Loc.File != D3D10_SB_OPERAND_TYPE_INPUT) << 40) | ((UINT64)Loc.File << 32) | Loc.Index;
         }
     }
+
+    if (Classes[0] != Classes[1])
+        return Classes[0] > Classes[1];
+    return Keys[0] >= Keys[1];
 }
 
 /* x - a * b becomes mad with a negated factor once negation is a source modifier, even with other readers */
@@ -3602,8 +3615,15 @@ HcCodegen::EmitLaneOp(
             DestRegister(DestLoc, Mask);
         }
 
-        for (UINT Operand = 0; Operand < Inst.ArgCount; Operand++)
+        std::vector<UINT> Ordered = Group2;
+        BOOL Swap;
+
+        std::sort(Ordered.begin(), Ordered.end(),
+                  [&](UINT Left, UINT Right) { return Where(Inst.Result[Left]).Component < Where(Inst.Result[Right]).Component; });
+        Swap = SwapOperands(Inst, Ordered);
+        for (UINT Slot = 0; Slot < Inst.ArgCount; Slot++)
         {
+            UINT Operand = Swap && Slot < 2 ? 1 - Slot : Slot;
             std::vector<UINT> Values;
             UCHAR Modifier = 0;
 
@@ -5501,6 +5521,39 @@ HcCodegen::Emit(
                 End();
                 break;
         }
+        NoteWrites(Position);
+    }
+}
+
+/* Records the temp components the entry at Position wrote */
+VOID
+HcCodegen::NoteWrites(
+    _In_ UINT Position)
+{
+    const HC_VINST& Entry = Code[Position];
+    auto Write = [&](UINT Value) {
+        if (Value >= Placed.size() || !Placed[Value] || Location[Value].File != D3D10_SB_OPERAND_TYPE_TEMP)
+            return;
+
+        UINT Slot = Location[Value].Index * 4 + Location[Value].Component;
+
+        if (Slot >= TempWrites.size())
+            TempWrites.resize(Slot + 1, HC_NONE);
+        TempWrites[Slot] = Position;
+    };
+
+    if (Entry.Kind == HcVOp)
+    {
+        for (UINT Lane = 0; Lane < Ir.Insts[Entry.Inst].Width; Lane++)
+        {
+            if (Ir.Insts[Entry.Inst].Result[Lane] != HC_NONE)
+                Write(Ir.Insts[Entry.Inst].Result[Lane]);
+        }
+    }
+    else if (Entry.Kind != HcVOutput)
+    {
+        for (UINT Value : Entry.Dest)
+            Write(Value);
     }
 }
 
@@ -5812,6 +5865,7 @@ HcCodegen::BuildPhase(
 
     EmitDeclarations();
     Deferred.clear();
+    TempWrites.clear();
     Emit(0, (UINT)Code.size());
     {
         HC_CODE_MARK Mark;
@@ -5883,8 +5937,6 @@ HcCodegen::Run(VOID)
     PackSignature(Ir.Inputs, Target.Stage == 'v' || Target.LegacyMajor != 0, FALSE);
     PackSignature(Ir.Outputs, Target.LegacyMajor != 0 && Target.Stage == 'v', Target.Stage == 'p');
     PackSignature(Ir.Patch, FALSE, FALSE);
-    if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
-        SwapSameRegister();
 
     BuildGroups();
 

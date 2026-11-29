@@ -859,7 +859,7 @@ HcPhaseSplitter::Reorder(
     }
 }
 
-/* In an instanced phase the work that does not depend on the instance comes first, and is the first operand */
+/* In an instanced phase the work that does not depend on the instance comes first */
 VOID
 HcPhaseSplitter::Schedule(
     _In_ UINT Block,
@@ -900,17 +900,6 @@ HcPhaseSplitter::Schedule(
             {
                 if (Inst.Result[Lane] != HC_NONE)
                     Varies.insert(Inst.Result[Lane]);
-            }
-            if ((Inst.Op == HcIrAdd || Inst.Op == HcIrMul) && Inst.ArgCount == 2)
-            {
-                for (UINT Lane = 0; Lane < Inst.Width; Lane++)
-                {
-                    UINT& Left = Inst.Args[Lane];
-                    UINT& Right = Inst.Args[Inst.Width + Lane];
-
-                    if (Depends(Left) && !Depends(Right) && Ir.Values[Ir.Resolve(Right)].Kind == HcValueInst)
-                        std::swap(Left, Right);
-                }
             }
             Moving.push_back(NodeId);
         }
