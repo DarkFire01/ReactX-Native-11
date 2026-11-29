@@ -108,6 +108,7 @@ private:
     BOOL SwapOperands(_In_ const HC_IR_INST& Inst, _In_ const std::vector<UINT>& Lanes);
     VOID NegatedMads(VOID);
     VOID WidenOutputs(VOID);
+    VOID NarrowResults(VOID);
     BOOL AssignSlots(VOID);
     VOID PackSignature(_Inout_ std::vector<HC_IR_ELEMENT>& Elements, _In_ BOOL PerRegister, _In_ BOOL Targets);
     BOOL Schedule(_In_ UINT Block);
@@ -118,7 +119,7 @@ private:
     VOID LoopEdgeMoves(_In_ UINT LoopNode, _In_ UINT Edge, _In_ BOOL Exit);
     VOID MarkSites(_In_ size_t First, _In_ UINT Site);
     UINT NewTemp(VOID);
-    VOID GatherOperands(_In_ UINT Inst);
+    VOID GatherOperands(_In_ UINT Inst, _In_ BOOL LaneOp);
     UINT SourceKey(_In_ UINT Value);
     UINT LocalIndex(_In_ UINT Index);
     UINT LocalPoint(_In_ UINT Value);
@@ -956,6 +957,80 @@ HcCodegen::NegatedMads(VOID)
             Kept.push_back(Node);
         }
         Block.Nodes = Kept;
+    }
+}
+
+/* From shader model 4.1 on, texture reads write only the components something reads */
+VOID
+HcCodegen::NarrowResults(VOID)
+{
+    std::vector<UINT> Readers(Ir.Values.size(), 0);
+
+    if (Target.Major == 4 && Target.Minor == 0)
+        return;
+
+    for (const HC_IR_INST& Inst : Ir.Insts)
+    {
+        if (Inst.Dead)
+            continue;
+        for (UINT Arg : Inst.Args)
+        {
+            Readers[Ir.Resolve(Arg)]++;
+            if (Ir.Values[Arg].Index != HC_NONE)
+                Readers[Ir.Resolve(Ir.Values[Arg].Index)]++;
+        }
+    }
+    for (const HC_IR_NODE& Node : Ir.Nodes)
+    {
+        if (Node.Condition != HC_NONE)
+            Readers[Ir.Resolve(Node.Condition)]++;
+        for (const HC_IR_PHI& Phi : Node.Phis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Readers[Ir.Resolve(Input)]++;
+        }
+        for (const HC_IR_PHI& Phi : Node.ExitPhis)
+        {
+            for (UINT Input : Phi.Inputs)
+                Readers[Ir.Resolve(Input)]++;
+        }
+    }
+    for (const HC_IR_OUTPUT& Write : Ir.Writes)
+        Readers[Ir.Resolve(Write.Value)]++;
+    for (const HC_IR_OUTPUT& Write : Ir.PatchWrites)
+        Readers[Ir.Resolve(Write.Value)]++;
+
+    for (HC_IR_INST& Inst : Ir.Insts)
+    {
+        BOOL Any = FALSE;
+
+        if (Inst.Dead)
+            continue;
+        switch (Inst.Op)
+        {
+            case HcIrSample:
+            case HcIrSampleL:
+            case HcIrSampleB:
+            case HcIrSampleD:
+            case HcIrSampleC:
+            case HcIrSampleCLz:
+            case HcIrLd:
+            case HcIrLdMs:
+            case HcIrGather4:
+            case HcIrGather4C:
+                break;
+            default:
+                continue;
+        }
+        for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+            Any = Any || (Inst.Result[Lane] != HC_NONE && Readers[Inst.Result[Lane]] != 0);
+        if (!Any)
+            continue;
+        for (UINT Lane = 0; Lane < Inst.Width; Lane++)
+        {
+            if (Inst.Result[Lane] != HC_NONE && Readers[Inst.Result[Lane]] == 0)
+                Inst.Result[Lane] = HC_NONE;
+        }
     }
 }
 
@@ -1848,7 +1923,8 @@ HcCodegen::LocalPoint(
 /* Non lane instructions need each operand in one register */
 VOID
 HcCodegen::GatherOperands(
-    _In_ UINT Index)
+    _In_ UINT Index,
+    _In_ BOOL LaneOp)
 {
     /* Instructions may be added below, so always index afresh */
     UINT Start = 0;
@@ -1858,6 +1934,7 @@ HcCodegen::GatherOperands(
         UINT Width = Ir.Insts[Index].ArgWidth[Operand];
         UINT First = SourceKey(Ir.Insts[Index].Args[Start]);
         BOOL Mixed = FALSE;
+        BOOL Modified = FALSE;
         BOOL AllConstant = TRUE;
         BOOL Double = HcIsDoubleOp(Ir.Insts[Index].Op) && HcTakesDouble(Ir.Insts[Index].Op, Operand);
 
@@ -1870,7 +1947,54 @@ HcCodegen::GatherOperands(
             if (Ir.Values[Value].Kind != HcValueConst)
                 AllConstant = FALSE;
             if (Ir.Insts[Index].Mods.size() > Start + Lane && Ir.Insts[Index].Mods[Start + Lane] != Ir.Insts[Index].Mods[Start])
+            {
                 Mixed = TRUE;
+                Modified = TRUE;
+            }
+        }
+
+        /* A lane op splits lanes with different modifiers instead. Lanes that are each a lone result share
+           one register from the start, the way the reference coalesces a vector built from them */
+        if (LaneOp && Mixed && !Modified)
+        {
+            BOOL Lone = TRUE;
+
+            for (UINT Lane = 0; Lane < Width; Lane++)
+            {
+                UINT Value = Ir.Insts[Index].Args[Start + Lane];
+
+                if (Ir.Values[Value].Kind != HcValueInst || Group[Value] == HC_NONE || Groups[Group[Value]].size() != 1 ||
+                    Paired.count(Group[Value]))
+                {
+                    Lone = FALSE;
+                }
+                for (UINT Other = 0; Other < Lane; Other++)
+                {
+                    if (Ir.Insts[Index].Args[Start + Other] == Value)
+                        Lone = FALSE;
+                }
+            }
+            if (Lone)
+            {
+                UINT GroupId = (UINT)Groups.size();
+
+                Groups.emplace_back();
+                for (UINT Lane = 0; Lane < Width; Lane++)
+                {
+                    UINT Value = Ir.Insts[Index].Args[Start + Lane];
+
+                    Groups[Group[Value]].clear();
+                    Group[Value] = GroupId;
+                    Groups[GroupId].push_back(Value);
+                }
+                Start += Width;
+                continue;
+            }
+        }
+        if (LaneOp && Modified)
+        {
+            Start += Width;
+            continue;
         }
 
         /* Relative indices have to come from a temp register */
@@ -1903,6 +2027,8 @@ HcCodegen::GatherOperands(
             {
                 if (Double)
                     Wanted.push_back(0x100);
+                else if (LaneOp)
+                    Wanted.push_back(0x200);
                 else
                     Wanted.push_back(Ir.Insts[Index].Mods.size() > Start + Lane ? Ir.Insts[Index].Mods[Start + Lane] : 0);
             }
@@ -1917,7 +2043,7 @@ HcCodegen::GatherOperands(
                     for (UINT Lane = 0; Lane < Width; Lane++)
                     {
                         Ir.Insts[Index].Args[Start + Lane] = Found->second[Lane];
-                        if (!Double)
+                        if (!Double && !LaneOp)
                             Ir.Insts[Index].Mods[Start + Lane] = 0;
                     }
                     Reused = TRUE;
@@ -2003,8 +2129,8 @@ HcCodegen::GatherOperands(
                 MoveLanes.push_back(Lane);
             }
 
-            /* Keep the modifiers on the move; a double keeps its own on the instruction */
-            for (UINT Entry = 0; Entry < MoveLanes.size() && !Double; Entry++)
+            /* Keep the modifiers on the move; a double or a lane op keeps its own on the instruction */
+            for (UINT Entry = 0; Entry < MoveLanes.size() && !Double && !LaneOp; Entry++)
             {
                 UINT Lane = MoveLanes[Entry];
 
@@ -2498,9 +2624,15 @@ HcCodegen::LinearizeNodes(
                     break;
                 for (UINT Lane = 0; Lane < Ir.Insts[Node.Inst].Args.size(); Lane++)
                     Ir.Insts[Node.Inst].Args[Lane] = LocalPoint(Ir.Insts[Node.Inst].Args[Lane]);
-                /* Emit writes each output with its own moves, so its operands may come from anywhere */
+                /* Emit writes each output with its own moves, so its operands may come from anywhere; a vector
+                   lane op reads each operand from one register like the reference, gathering lanes built from parts */
                 if (!HcIsLaneOp(Inst.Op) && Inst.Op != HcIrEmit)
-                    GatherOperands(Node.Inst);
+                    GatherOperands(Node.Inst, FALSE);
+                else if (HcIsLaneOp(Inst.Op) && Inst.Width > 1 && Target.LegacyMajor == 0 &&
+                         !(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
+                {
+                    GatherOperands(Node.Inst, TRUE);
+                }
                 Entry.Kind = HcVOp;
                 Entry.Inst = Node.Inst;
                 Entry.Site = Inst.Site;
@@ -5946,6 +6078,7 @@ HcCodegen::Run(VOID)
         return FALSE;
 
     FoldModifiers();
+    NarrowResults();
     if (!(Target.Flags1 & D3DCOMPILE_SKIP_OPTIMIZATION))
     {
         NegatedMads();
