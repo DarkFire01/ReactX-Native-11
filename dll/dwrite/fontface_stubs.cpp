@@ -30,18 +30,6 @@ RxFontFace::HasVerticalGlyphVariants(VOID)
 
 HRESULT
 STDMETHODCALLTYPE
-RxFontFace::GetFontFaceReference(
-    _COM_Outptr_ IDWriteFontFaceReference** fontFaceReference)
-{
-    if (fontFaceReference != nullptr)
-        *fontFaceReference = nullptr;
-
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
-}
-
-HRESULT
-STDMETHODCALLTYPE
 RxFontFace::GetGlyphImageData(
     _In_ UINT16 glyphId,
     UINT32 pixelsPerEm,

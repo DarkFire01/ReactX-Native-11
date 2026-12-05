@@ -9,6 +9,7 @@
 #include "factory.hpp"
 
 extern const WCHAR RxTraceModule[] = L"dwrite";
+extern const BOOLEAN RxCoreModule = FALSE;
 
 /* The shared factory lives until the process ends */
 static RxWriteFactory* RxSharedFactory;

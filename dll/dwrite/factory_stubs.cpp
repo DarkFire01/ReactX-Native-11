@@ -23,37 +23,6 @@ RxWriteFactory::CreateTextAnalyzer(
 
 HRESULT
 STDMETHODCALLTYPE
-RxWriteFactory::CreateFontFaceReference(
-    _In_z_ WCHAR const* filePath,
-    _In_opt_ FILETIME const* lastWriteTime,
-    UINT32 faceIndex,
-    DWRITE_FONT_SIMULATIONS fontSimulations,
-    _COM_Outptr_ IDWriteFontFaceReference** fontFaceReference)
-{
-    if (fontFaceReference != nullptr)
-        *fontFaceReference = nullptr;
-
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
-}
-
-HRESULT
-STDMETHODCALLTYPE
-RxWriteFactory::CreateFontFaceReference(
-    _In_ IDWriteFontFile* fontFile,
-    UINT32 faceIndex,
-    DWRITE_FONT_SIMULATIONS fontSimulations,
-    _COM_Outptr_ IDWriteFontFaceReference** fontFaceReference)
-{
-    if (fontFaceReference != nullptr)
-        *fontFaceReference = nullptr;
-
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
-}
-
-HRESULT
-STDMETHODCALLTYPE
 RxWriteFactory::GetSystemFontSet(
     _COM_Outptr_ IDWriteFontSet** fontSet)
 {
@@ -161,23 +130,6 @@ RxWriteFactory::UnpackFontFile(
 {
     if (unpackedFontStream != nullptr)
         *unpackedFontStream = nullptr;
-
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
-}
-
-HRESULT
-STDMETHODCALLTYPE
-RxWriteFactory::CreateFontFaceReference(
-    _In_ IDWriteFontFile* fontFile,
-    UINT32 faceIndex,
-    DWRITE_FONT_SIMULATIONS fontSimulations,
-    _In_reads_(fontAxisValueCount) DWRITE_FONT_AXIS_VALUE const* fontAxisValues,
-    UINT32 fontAxisValueCount,
-    _COM_Outptr_ IDWriteFontFaceReference1** fontFaceReference)
-{
-    if (fontFaceReference != nullptr)
-        *fontFaceReference = nullptr;
 
     RX_UNIMPLEMENTED();
     return E_NOTIMPL;

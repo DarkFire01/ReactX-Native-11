@@ -7,6 +7,7 @@
 
 #include "precomp.hpp"
 #include "fontresource.hpp"
+#include "fontreference.hpp"
 #include "fontface.hpp"
 #include "factory.hpp"
 
@@ -243,7 +244,6 @@ RxFontResource::CreateFontFaceReference(
         fontAxisValueCount >= 0x10000 || (fontAxisValueCount != 0 && fontAxisValues == nullptr))
         return E_INVALIDARG;
 
-    /* Font face references are not implemented yet */
-    RX_UNIMPLEMENTED();
-    return E_NOTIMPL;
+    return RxFontFaceReference::Create(File.Get(), FaceIndex, fontSimulations, fontAxisValues, fontAxisValueCount,
+                                       fontFaceReference);
 }

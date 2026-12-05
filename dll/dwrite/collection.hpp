@@ -46,10 +46,11 @@ struct RxFamilyData
 class RxFontSetData
 {
 public:
-    /* The installed fonts, as the registry lists them */
+    /* The installed fonts, as the registry lists them, or none for a factory that offers none */
     static
     HRESULT
     CreateSystem(
+        _In_ BOOLEAN Installed,
         _Outptr_ RxFontSetData** Data);
 
     /* Faces of the given files, in order */

@@ -312,6 +312,7 @@ RxFontSetData::BuildFamilies(
 
 HRESULT
 RxFontSetData::CreateSystem(
+    _In_ BOOLEAN Installed,
     _Outptr_ RxFontSetData** Data)
 {
     std::vector<std::wstring> Paths;
@@ -322,7 +323,8 @@ RxFontSetData::CreateSystem(
     if (Result == nullptr)
         return E_OUTOFMEMORY;
 
-    RxInstalledFontPaths(Paths);
+    if (Installed)
+        RxInstalledFontPaths(Paths);
     for (const auto& Path : Paths)
     {
         WIN32_FILE_ATTRIBUTE_DATA Attributes;
@@ -642,32 +644,88 @@ RxFindMatchingItem(
     return BestIndex;
 }
 
-/* Simulated faces a WWS family adds so bold and oblique requests have something to match */
+/* A family member with the weight, stretch and style its simulations give it */
+struct RxSimRecord
+{
+    RxFontItem Item;
+    BYTE Style;
+    BYTE Stretch;
+    USHORT Weight;
+};
+
+/*
+ * DWriteCore's rule: one bold per stretch and style, made from the last face of that group,
+ * and one oblique per weight and stretch that has no slanted face after the upright one.
+ */
 static
 VOID
-RxAddCompletenessSimulations(
-    _In_ const RxFontSetData* Data,
-    _Inout_ std::vector<RxFontItem>& Items)
+RxCoreCompleteness(
+    _Inout_ std::vector<RxSimRecord>& Records,
+    _Inout_ std::vector<RxSimRecord>& Added)
 {
-    struct Record
-    {
-        RxFontItem Item;
-        BYTE Style;
-        BYTE Stretch;
-        USHORT Weight;
-    };
-    std::vector<Record> Records;
-    std::vector<Record> Added;
-    SIZE_T Original;
+    SIZE_T Count = Records.size();
+    std::vector<BOOLEAN> Grouped(Count, FALSE);
 
-    for (const auto& Item : Items)
+    for (SIZE_T Index = 0; Index < Count; Index++)
     {
-        const RxFontEntry& Entry = Data->Entries[Item.Entry];
+        SIZE_T Last = Index;
 
-        Records.push_back({ Item, RxEffectiveStyle(Entry, Item.Simulations), Entry.Description.Stretch,
-                            RxEffectiveWeight(Entry, Item.Simulations) });
+        if (Grouped[Index])
+            continue;
+        for (SIZE_T Other = Index + 1; Other < Count; Other++)
+        {
+            if (Records[Other].Style != Records[Index].Style || Records[Other].Stretch != Records[Index].Stretch)
+                continue;
+            Grouped[Other] = TRUE;
+            Last = Other;
+        }
+        if (Records[Last].Weight < 350 || Records[Last].Weight > 550)
+            continue;
+
+        RxSimRecord Bold = Records[Last];
+        Bold.Weight = DWRITE_FONT_WEIGHT_BOLD;
+        Bold.Item.Simulations = static_cast<DWRITE_FONT_SIMULATIONS>(Bold.Item.Simulations | DWRITE_FONT_SIMULATIONS_BOLD);
+        Records.push_back(Bold);
+        Added.push_back(Bold);
     }
-    Original = Records.size();
+
+    /* The bolds just made take part here */
+    Count = Records.size();
+    std::vector<BOOLEAN> Seen(Count, FALSE);
+    for (SIZE_T Index = 0; Index < Count; Index++)
+    {
+        BOOLEAN Slanted = FALSE;
+
+        if (Seen[Index] || Records[Index].Style != DWRITE_FONT_STYLE_NORMAL)
+            continue;
+        for (SIZE_T Other = Index + 1; Other < Count; Other++)
+        {
+            if (Records[Other].Weight != Records[Index].Weight || Records[Other].Stretch != Records[Index].Stretch)
+                continue;
+            Seen[Other] = TRUE;
+            if (Records[Other].Style != DWRITE_FONT_STYLE_NORMAL)
+                Slanted = TRUE;
+        }
+        if (Slanted)
+            continue;
+
+        RxSimRecord Oblique = Records[Index];
+        Oblique.Style = DWRITE_FONT_STYLE_OBLIQUE;
+        Oblique.Item.Simulations = static_cast<DWRITE_FONT_SIMULATIONS>(Oblique.Item.Simulations |
+                                                                         DWRITE_FONT_SIMULATIONS_OBLIQUE);
+        Records.push_back(Oblique);
+        Added.push_back(Oblique);
+    }
+}
+
+/* dwrite.dll's rule: a bold for each face's heaviest group mate and an oblique unless one exists */
+static
+VOID
+RxDwriteCompleteness(
+    _Inout_ std::vector<RxSimRecord>& Records,
+    _Inout_ std::vector<RxSimRecord>& Added)
+{
+    SIZE_T Original = Records.size();
 
     for (SIZE_T Index = 0; Index < Original; Index++)
     {
@@ -681,7 +739,7 @@ RxAddCompletenessSimulations(
         }
         if (Records[Heaviest].Weight >= 350 && Records[Heaviest].Weight <= 550)
         {
-            Record Bold = Records[Heaviest];
+            RxSimRecord Bold = Records[Heaviest];
 
             Bold.Weight = 700;
             Bold.Item.Simulations = static_cast<DWRITE_FONT_SIMULATIONS>(Bold.Item.Simulations | DWRITE_FONT_SIMULATIONS_BOLD);
@@ -709,7 +767,7 @@ RxAddCompletenessSimulations(
         }
         if (!HasOblique)
         {
-            Record Oblique = Records[Index];
+            RxSimRecord Oblique = Records[Index];
 
             Oblique.Style = DWRITE_FONT_STYLE_OBLIQUE;
             Oblique.Item.Simulations = static_cast<DWRITE_FONT_SIMULATIONS>(Oblique.Item.Simulations |
@@ -718,8 +776,31 @@ RxAddCompletenessSimulations(
             Added.push_back(Oblique);
         }
     }
+}
 
-    std::stable_sort(Added.begin(), Added.end(), [](const Record& A, const Record& B)
+/* Simulated faces a WWS family adds so bold and oblique requests have something to match */
+static
+VOID
+RxAddCompletenessSimulations(
+    _In_ const RxFontSetData* Data,
+    _Inout_ std::vector<RxFontItem>& Items)
+{
+    std::vector<RxSimRecord> Records;
+    std::vector<RxSimRecord> Added;
+
+    for (const auto& Item : Items)
+    {
+        const RxFontEntry& Entry = Data->Entries[Item.Entry];
+
+        Records.push_back({ Item, RxEffectiveStyle(Entry, Item.Simulations), Entry.Description.Stretch,
+                            RxEffectiveWeight(Entry, Item.Simulations) });
+    }
+    if (RxCoreModule)
+        RxCoreCompleteness(Records, Added);
+    else
+        RxDwriteCompleteness(Records, Added);
+
+    std::stable_sort(Added.begin(), Added.end(), [](const RxSimRecord& A, const RxSimRecord& B)
     {
         if (A.Weight != B.Weight)
             return A.Weight < B.Weight;

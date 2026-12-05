@@ -1,0 +1,5 @@
+LIBRARY DWriteCore.dll
+EXPORTS
+    DWriteCoreCreateFactory
+    DWriteCoreRegisterEventSink
+    DWriteCoreUnregisterEventSink

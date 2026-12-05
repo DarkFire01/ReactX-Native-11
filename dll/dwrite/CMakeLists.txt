@@ -1,7 +1,5 @@
-nt_add_usermode_dll(dwrite
-    DEF dwrite.def
-    SOURCES
-        dwmain.cpp
+# One source tree for dwrite.dll and DWriteCore.dll; each entry file picks the module's behavior
+nt_add_usermode_lib(dwrite_common
         facetables.cpp
         fallback.cpp
         factory.cpp
@@ -14,6 +12,7 @@ nt_add_usermode_dll(dwrite
         fontfile.cpp
         fontgdi.cpp
         fontmode.cpp
+        fontreference.cpp
         fontresource.cpp
         gdiinterop.cpp
         glyphraster.cpp
@@ -35,6 +34,20 @@ nt_add_usermode_dll(dwrite
         textlayout.cpp
         variations.cpp)
 
-target_link_libraries(dwrite PRIVATE rxcommon user32 advapi32 dxguid)
+target_link_libraries(dwrite_common PUBLIC rxcommon user32 advapi32 dxguid)
 
-set_target_properties(dwrite PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/reactx")
+nt_add_usermode_dll(dwrite
+    DEF dwrite.def
+    SOURCES
+        dwmain.cpp)
+
+target_link_libraries(dwrite PRIVATE dwrite_common)
+
+nt_add_usermode_dll(DWriteCore
+    DEF dwritecore.def
+    SOURCES
+        dwcore.cpp)
+
+target_link_libraries(DWriteCore PRIVATE dwrite_common)
+
+set_target_properties(dwrite DWriteCore PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/reactx")

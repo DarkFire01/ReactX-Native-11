@@ -8,6 +8,7 @@
 #include "precomp.hpp"
 #include "factory.hpp"
 #include "fallback.hpp"
+#include "fontreference.hpp"
 
 HRESULT
 RxWriteFactory::Create(
@@ -80,7 +81,7 @@ RxWriteFactory::SystemCollectionOf(
         }
         else
         {
-            hr = RxFontSetData::CreateSystem(&Data);
+            hr = RxFontSetData::CreateSystem(Type != RxFactoryIsolated2, &Data);
             if (SUCCEEDED(hr))
             {
                 hr = RxFontCollection::Create(Data, Model, &System[Model]);
@@ -414,6 +415,65 @@ RxWriteFactory::CreateFontFace(
 
     *fontFace = Face;
     return S_OK;
+}
+
+/* Font face references */
+
+HRESULT
+STDMETHODCALLTYPE
+RxWriteFactory::CreateFontFaceReference(
+    _In_ IDWriteFontFile* fontFile,
+    UINT32 faceIndex,
+    DWRITE_FONT_SIMULATIONS fontSimulations,
+    _COM_Outptr_ IDWriteFontFaceReference** fontFaceReference)
+{
+    if (fontFaceReference == nullptr)
+        return E_INVALIDARG;
+
+    return RxFontFaceReference::Create(fontFile, faceIndex, fontSimulations, nullptr, 0,
+                                       reinterpret_cast<IDWriteFontFaceReference1**>(fontFaceReference));
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxWriteFactory::CreateFontFaceReference(
+    _In_ IDWriteFontFile* fontFile,
+    UINT32 faceIndex,
+    DWRITE_FONT_SIMULATIONS fontSimulations,
+    _In_reads_(fontAxisValueCount) DWRITE_FONT_AXIS_VALUE const* fontAxisValues,
+    UINT32 fontAxisValueCount,
+    _COM_Outptr_ IDWriteFontFaceReference1** fontFaceReference)
+{
+    if (fontFaceReference == nullptr)
+        return E_INVALIDARG;
+
+    return RxFontFaceReference::Create(fontFile, faceIndex, fontSimulations, fontAxisValues, fontAxisValueCount,
+                                       fontFaceReference);
+}
+
+/* A local file reference first, so a missing file fails before the flags are looked at */
+HRESULT
+STDMETHODCALLTYPE
+RxWriteFactory::CreateFontFaceReference(
+    _In_z_ WCHAR const* filePath,
+    _In_opt_ FILETIME const* lastWriteTime,
+    UINT32 faceIndex,
+    DWRITE_FONT_SIMULATIONS fontSimulations,
+    _COM_Outptr_ IDWriteFontFaceReference** fontFaceReference)
+{
+    RxComPtr<IDWriteFontFile> File;
+    HRESULT hr;
+
+    if (fontFaceReference == nullptr)
+        return E_INVALIDARG;
+    *fontFaceReference = nullptr;
+
+    hr = CreateFontFileReference(filePath, lastWriteTime, File.Put());
+    if (FAILED(hr))
+        return hr;
+
+    return RxFontFaceReference::Create(File.Get(), faceIndex, fontSimulations, nullptr, 0,
+                                       reinterpret_cast<IDWriteFontFaceReference1**>(fontFaceReference));
 }
 
 /* Rendering parameters */

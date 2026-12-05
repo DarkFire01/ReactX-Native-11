@@ -428,7 +428,7 @@ $Classes = @(
             'CreateMonitorRenderingParams', 'CreateCustomRenderingParams', 'CreateGlyphRunAnalysis',
             'GetSystemFontCollection', 'CreateTextFormat',
             'CreateTextLayout', 'CreateGdiCompatibleTextLayout', 'CreateEllipsisTrimmingSign', 'CreateTypography',
-            'GetSystemFontFallback', 'CreateFontFallbackBuilder', 'CreateFontResource'
+            'GetSystemFontFallback', 'CreateFontFallbackBuilder', 'CreateFontResource', 'CreateFontFaceReference'
         )
     },
     @{
@@ -449,7 +449,7 @@ $Classes = @(
             'AreCharactersLocal', 'GetFontAxisValueCount', 'HasVariations', 'Equals', 'GetRecommendedRenderingMode',
             'GetGlyphRunOutline', 'GetGdiCompatibleMetrics', 'GetGdiCompatibleGlyphMetrics', 'GetGdiCompatibleGlyphAdvances',
             'GetFamilyNames', 'GetFaceNames', 'GetInformationalStrings', 'GetUnicodeRanges', 'GetPaletteEntries',
-            'GetFontAxisValues', 'GetFontResource'
+            'GetFontAxisValues', 'GetFontResource', 'GetFontFaceReference'
         )
     },
     @{

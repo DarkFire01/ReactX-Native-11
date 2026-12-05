@@ -10,6 +10,7 @@
 #include "glyphraster.hpp"
 #include "names.hpp"
 #include "fontresource.hpp"
+#include "fontreference.hpp"
 
 /* Private interface our faces answer to, so internal code can find the tables behind one */
 static constexpr GUID RxFontFaceIid = { 0x5a0f8b31, 0x7c2e, 0x4d6a, { 0x9e, 0x13, 0x48, 0xb2, 0x0c, 0x7f, 0xd1, 0x66 } };
@@ -63,6 +64,8 @@ RxFontFace::Create(
     }
 
     Result->Simulations = Simulations;
+    if (Values != nullptr)
+        Result->RequestedValues.assign(Values, Values + ValueCount);
     /* Each fvar axis takes the first value given for it, kept in range; other tags are dropped */
     RxNamedInstanceValues(Result->Data->Sfnt(), 0xFFFF, Result->AxisValues);
     if (Values != nullptr && !Result->AxisValues.empty())
@@ -175,6 +178,13 @@ RxFontFace::QueryInterface(
         riid == __uuidof(IDWriteFontFace5))
     {
         *ppvObject = static_cast<IDWriteFontFace5*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    if (riid == __uuidof(IDWriteFontFaceReference) || riid == __uuidof(IDWriteFontFaceReference1))
+    {
+        *ppvObject = static_cast<IDWriteFontFaceReference1*>(this);
         AddRef();
         return S_OK;
     }
@@ -860,4 +870,180 @@ RxFontFace::Equals(
 
     File = static_cast<RxFontFile*>(Data->File());
     return File->Matches(Other->Data->File());
+}
+
+/* The face as its own reference */
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::GetFontFaceReference(
+    _COM_Outptr_ IDWriteFontFaceReference** fontFaceReference)
+{
+    if (fontFaceReference == nullptr)
+        return E_INVALIDARG;
+
+    *fontFaceReference = static_cast<IDWriteFontFaceReference1*>(this);
+    AddRef();
+    return S_OK;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::CreateFontFace(
+    _COM_Outptr_ IDWriteFontFace3** fontFace)
+{
+    if (fontFace == nullptr)
+        return E_INVALIDARG;
+
+    *fontFace = this;
+    AddRef();
+    return S_OK;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::CreateFontFace(
+    _COM_Outptr_ IDWriteFontFace5** fontFace)
+{
+    if (fontFace == nullptr)
+        return E_INVALIDARG;
+
+    *fontFace = this;
+    AddRef();
+    return S_OK;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::CreateFontFaceWithSimulations(
+    DWRITE_FONT_SIMULATIONS fontFaceSimulationFlags,
+    _COM_Outptr_ IDWriteFontFace3** fontFace)
+{
+    RxFontFace* Face;
+    HRESULT hr;
+
+    if (fontFace == nullptr)
+        return E_INVALIDARG;
+    *fontFace = nullptr;
+
+    hr = Create(Data->File(), Data->Index(), fontFaceSimulationFlags, RequestedValues.data(),
+                static_cast<UINT32>(RequestedValues.size()), &Face);
+    if (SUCCEEDED(hr))
+        *fontFace = Face;
+    return hr;
+}
+
+/* Other faces match in both modules; standalone references only match in dwrite.dll */
+BOOL
+STDMETHODCALLTYPE
+RxFontFace::Equals(
+    IDWriteFontFaceReference* fontFaceReference)
+{
+    RxFontFaceReference* Reference = RxFontFaceReference::FromInterface(fontFaceReference);
+    RxFontFace* Other;
+
+    if (Reference != nullptr)
+        return !RxCoreModule && Reference->SameInstance(Data->File(), Data->Index(), Simulations, RequestedValues);
+
+    Other = FromInterface(fontFaceReference);
+    if (Other == nullptr)
+        return FALSE;
+    if (Other == this)
+        return TRUE;
+    if (Other->Data->Index() != Data->Index() || Other->Simulations != Simulations ||
+        Other->RequestedValues.size() != RequestedValues.size())
+        return FALSE;
+    for (SIZE_T Index = 0; Index < RequestedValues.size(); Index++)
+    {
+        if (Other->RequestedValues[Index].Tag != RequestedValues[Index].Tag ||
+            Other->RequestedValues[Index].Value != RequestedValues[Index].Value)
+            return FALSE;
+    }
+    return RxSameFontFile(Data->File(), Other->Data->File());
+}
+
+UINT32
+STDMETHODCALLTYPE
+RxFontFace::GetFontFaceIndex(VOID)
+{
+    return Data->Index();
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::GetFontFile(
+    _COM_Outptr_ IDWriteFontFile** fontFile)
+{
+    if (fontFile == nullptr)
+        return E_INVALIDARG;
+
+    *fontFile = Data->File();
+    (*fontFile)->AddRef();
+    return S_OK;
+}
+
+UINT64
+STDMETHODCALLTYPE
+RxFontFace::GetLocalFileSize(VOID)
+{
+    return RxReferenceFileSize(Data->File(), TRUE);
+}
+
+UINT64
+STDMETHODCALLTYPE
+RxFontFace::GetFileSize(VOID)
+{
+    return RxReferenceFileSize(Data->File(), FALSE);
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::GetFileTime(
+    _Out_ FILETIME* lastWriteTime)
+{
+    if (lastWriteTime == nullptr)
+        return E_INVALIDARG;
+    return RxReferenceFileTime(Data->File(), lastWriteTime);
+}
+
+DWRITE_LOCALITY
+STDMETHODCALLTYPE
+RxFontFace::GetLocality(VOID)
+{
+    return RxReferenceLocality(Data->File());
+}
+
+/* Faces are always local, so there is nothing to fetch */
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::EnqueueFontDownloadRequest(VOID)
+{
+    return S_OK;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::EnqueueCharacterDownloadRequest(
+    _In_reads_(characterCount) WCHAR const* characters,
+    UINT32 characterCount)
+{
+    return S_OK;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::EnqueueGlyphDownloadRequest(
+    _In_reads_(glyphCount) UINT16 const* glyphIndices,
+    UINT32 glyphCount)
+{
+    return S_OK;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+RxFontFace::EnqueueFileFragmentDownloadRequest(
+    UINT64 fileOffset,
+    UINT64 fragmentSize)
+{
+    return S_OK;
 }

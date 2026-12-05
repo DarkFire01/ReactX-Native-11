@@ -13,7 +13,8 @@
 
 class RxGlyphRasterizer;
 
-class RxFontFace final : public IDWriteFontFace5
+/* A face is also the reference to itself, as GetFontFaceReference hands it out */
+class RxFontFace final : public IDWriteFontFace5, public IDWriteFontFaceReference1
 {
 public:
     static
@@ -30,6 +31,76 @@ public:
 
 #include "fontface.inl"
 
+    /* IDWriteFontFaceReference1; GetSimulations and the axis value methods are shared with the face */
+    HRESULT
+    STDMETHODCALLTYPE
+    CreateFontFace(
+        _COM_Outptr_ IDWriteFontFace3** fontFace) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    CreateFontFaceWithSimulations(
+        DWRITE_FONT_SIMULATIONS fontFaceSimulationFlags,
+        _COM_Outptr_ IDWriteFontFace3** fontFace) override;
+
+    BOOL
+    STDMETHODCALLTYPE
+    Equals(
+        IDWriteFontFaceReference* fontFaceReference) override;
+
+    UINT32
+    STDMETHODCALLTYPE
+    GetFontFaceIndex(VOID) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    GetFontFile(
+        _COM_Outptr_ IDWriteFontFile** fontFile) override;
+
+    UINT64
+    STDMETHODCALLTYPE
+    GetLocalFileSize(VOID) override;
+
+    UINT64
+    STDMETHODCALLTYPE
+    GetFileSize(VOID) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    GetFileTime(
+        _Out_ FILETIME* lastWriteTime) override;
+
+    DWRITE_LOCALITY
+    STDMETHODCALLTYPE
+    GetLocality(VOID) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    EnqueueFontDownloadRequest(VOID) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    EnqueueCharacterDownloadRequest(
+        _In_reads_(characterCount) WCHAR const* characters,
+        UINT32 characterCount) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    EnqueueGlyphDownloadRequest(
+        _In_reads_(glyphCount) UINT16 const* glyphIndices,
+        UINT32 glyphCount) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    EnqueueFileFragmentDownloadRequest(
+        UINT64 fileOffset,
+        UINT64 fragmentSize) override;
+
+    HRESULT
+    STDMETHODCALLTYPE
+    CreateFontFace(
+        _COM_Outptr_ IDWriteFontFace5** fontFace) override;
+
     RxFaceTables*
     Tables(VOID) const
     {
@@ -45,6 +116,13 @@ public:
     Coordinates(VOID) const
     {
         return AxisValues;
+    }
+
+    /* Axis values as the face was asked for them, before clamping */
+    const std::vector<RxAxisValue>&
+    Requested(VOID) const
+    {
+        return RequestedValues;
     }
 
     /* Latin kern feature pairs, read on first use */
@@ -69,6 +147,7 @@ private:
     RxFaceTables* Data;
     DWRITE_FONT_SIMULATIONS Simulations;
     std::vector<RxAxisValue> AxisValues;
+    std::vector<RxAxisValue> RequestedValues;
     /* What GetFontAxisValues reports: design axes, then the standard ones */
     std::vector<RxAxisValue> ReportedValues;
     DWRITE_FONT_METRICS1 Metrics;

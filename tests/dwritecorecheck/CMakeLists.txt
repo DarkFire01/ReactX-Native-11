@@ -1,0 +1,3 @@
+nt_add_console_exe(dwritecorecheck main.cpp)
+target_link_libraries(dwritecorecheck PRIVATE dxguid)
+add_dependencies(dwritecorecheck DWriteCore)
