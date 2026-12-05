@@ -441,6 +441,18 @@ RxDxgiDevice::SetMaximumFrameLatency(
 
     /* Zero restores the default */
     MaximumFrameLatency = (MaxLatency == 0) ? RxDefaultFrameLatency : MaxLatency;
+    ApplicationSetLatency = TRUE;
+    return S_OK;
+}
+
+HRESULT
+RxDxgiDevice::SetDriverFrameLatency(
+    _In_ UINT MaxLatency)
+{
+    if (ApplicationSetLatency || MaxLatency == 0 || MaxLatency > RxMaximumFrameLatency)
+        return E_INVALIDARG;
+
+    MaximumFrameLatency = MaxLatency;
     return S_OK;
 }
 

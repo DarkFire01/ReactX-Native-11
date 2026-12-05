@@ -158,6 +158,29 @@ RxEscapeCb(
 {
     RxDevice* Device = static_cast<RxDevice*>(Args->hDevice);
     D3DKMT_ESCAPE Escape = {};
+    UINT* Value;
+
+    if (Args->Flags.DeviceStatusQuery && Args->Flags.ChangeFrameLatency)
+        return E_INVALIDARG;
+
+    /* These two are answered by the runtime and never reach the kernel */
+    if (Args->Flags.DeviceStatusQuery || Args->Flags.ChangeFrameLatency)
+    {
+        if (Args->Flags.HardwareAccess || Args->pPrivateDriverData == nullptr ||
+            Args->PrivateDriverDataSize != sizeof(*Value) || Device == nullptr)
+        {
+            return E_INVALIDARG;
+        }
+
+        Value = static_cast<UINT*>(Args->pPrivateDriverData);
+        if (Args->Flags.DeviceStatusQuery)
+        {
+            *Value = (UINT)Device->GetEscapeDeviceStatus();
+            return S_OK;
+        }
+
+        return Device->GetDxgiDevice().SetDriverFrameLatency(*Value);
+    }
 
     /* The first argument is the runtime adapter; the device inside the arguments is optional */
     if (Device != nullptr)
@@ -220,6 +243,34 @@ RxPresentCb(
     return E_NOTIMPL;
 }
 
+/* Sends nothing once the device is lost; a removal from the kernel is latched and reported through the device status */
+static
+HRESULT
+APIENTRY
+RxSubmitCommand11Cb(
+    _In_ HANDLE hDevice,
+    _In_ const D3DDDICB_SUBMITCOMMAND* Args)
+{
+    RxDevice& Device = RxDeviceFromHandle(hDevice);
+    HRESULT hr;
+
+    if ((Args->Flags.Value & ~1u) != 0 ||
+        Args->BroadcastContextCount > D3DDDI_MAX_BROADCAST_CONTEXT ||
+        Args->NumPrimaries > D3DDDI_MAX_WRITTEN_PRIMARIES)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (Args->CommandLength == 0 || Device.IsKernelDeviceRemoved())
+        return S_OK;
+
+    hr = RxSubmitCommandCb(hDevice, Args);
+    if (hr == D3DDDIERR_DEVICEREMOVED)
+        return S_OK;
+
+    return hr;
+}
+
 static
 HRESULT
 APIENTRY
@@ -273,7 +324,7 @@ static const D3DDDI_DEVICECALLBACKS ImplementedKernelCallbacks =
     .pfnFreeGpuVirtualAddressCb = RxFreeGpuVirtualAddressCb,
     .pfnUpdateGpuVirtualAddressCb = RxUpdateGpuVirtualAddressCb,
     .pfnCreateContextVirtualCb = RxCreateContextVirtualCb,
-    .pfnSubmitCommandCb = RxSubmitCommandCb,
+    .pfnSubmitCommandCb = RxSubmitCommand11Cb,
     .pfnDeallocate2Cb = RxDeallocate2Cb,
     .pfnSignalSynchronizationObjectFromGpu2Cb = RxSignalSynchronizationObjectFromGpu2Cb,
     .pfnReclaimAllocations2Cb = RxReclaimAllocations2Cb,

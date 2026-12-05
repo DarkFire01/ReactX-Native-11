@@ -578,9 +578,15 @@ public:
         return MaximumFrameLatency;
     }
 
+    /* A ChangeFrameLatency escape from the UMD; refused once the application chose a latency */
+    HRESULT
+    SetDriverFrameLatency(
+        _In_ UINT MaxLatency);
+
 private:
     RxDevice& Device;
     UINT MaximumFrameLatency = 3;
+    BOOLEAN ApplicationSetLatency = FALSE;
     INT GpuThreadPriority = 0;
 };
 
@@ -964,6 +970,12 @@ public:
         return DxgiDevice;
     }
 
+    RxDxgiDevice&
+    GetDxgiDevice()
+    {
+        return DxgiDevice;
+    }
+
     RxVideoDevice&
     GetVideoDevice()
     {
@@ -1086,6 +1098,16 @@ public:
     IsKernelDeviceRemoved() const override
     {
         return RemovedReason < 0;
+    }
+
+    /* What a DeviceStatusQuery escape reads: stopped once removed, else the kernel's execution state */
+    D3DKMT_DEVICEEXECUTION_STATE
+    GetEscapeDeviceStatus() const
+    {
+        if (RemovedReason < 0)
+            return D3DKMT_DEVICEEXECUTION_STOPPED;
+
+        return QueryExecutionState();
     }
 
     /* Latches the device as removed; the first reason sticks, Status and Call say what saw it */
