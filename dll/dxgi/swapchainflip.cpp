@@ -52,7 +52,7 @@ constexpr SIZE_T RxBindInfoSize = 0x518;
 constexpr SIZE_T RxBindIdOffset = 0x000;
 constexpr SIZE_T RxBindAlphaOffset = 0x008;
 #ifdef _WIN64
-constexpr SIZE_T RxBindDecodeOffset = 0x018;
+constexpr SIZE_T RxBindScalingOffset = 0x018;
 constexpr SIZE_T RxBindYuvOffset = 0x034;
 constexpr SIZE_T RxBindColorSpaceOffset = 0x038;
 constexpr SIZE_T RxBindEnabledOffset = 0x04C;
@@ -64,7 +64,7 @@ constexpr SIZE_T RxBindWindowOffset = 0x480;
 constexpr SIZE_T RxBindLimitOffset = 0x488;
 constexpr SIZE_T RxBindFenceOffset = 0x490;
 #else
-constexpr SIZE_T RxBindDecodeOffset = 0x014;
+constexpr SIZE_T RxBindScalingOffset = 0x014;
 constexpr SIZE_T RxBindYuvOffset = 0x030;
 constexpr SIZE_T RxBindColorSpaceOffset = 0x034;
 constexpr SIZE_T RxBindEnabledOffset = 0x048;
@@ -253,9 +253,13 @@ RxSwapChain::BindBuffers()
     RxPutBindField(Bind.Info, RxBindColorSpaceOffset, (UINT)CurrentColorSpace);
     RxPutBindField(Bind.Info, RxBindEnabledOffset, (UINT)1);
     RxPutBindField(Bind.Info, RxBindFlagsOffset, BindFlags);
+
+    /* How DWM fits the buffers to the window */
+    RxPutBindField(Bind.Info, RxBindScalingOffset, (UINT)Desc.Scaling);
     if (IsVideo())
     {
-        RxPutBindField(Bind.Info, IsDecode() ? RxBindDecodeOffset : RxBindYuvOffset, (UINT)1);
+        if (!IsDecode())
+            RxPutBindField(Bind.Info, RxBindYuvOffset, (UINT)1);
         RxPutBindField(Bind.Info, RxBindKindOffset, RxBindKindVideo);
     }
     else
@@ -280,8 +284,8 @@ RxSwapChain::BindBuffers()
     IsBound = TRUE;
     CurrentIndex = 0;
     PresentedIndex = 0;
-    RX_TRACE(L"flip swapchain bound: %u buffers, binding %llu%s", Desc.BufferCount, BindingId,
-             IsDecode() ? L" (decode)" : L"");
+    RX_TRACE(L"flip swapchain bound: %u buffers of %ux%u, scaling %u, window %p, binding %llu%s", Desc.BufferCount,
+             Desc.Width, Desc.Height, (UINT)Desc.Scaling, Window, BindingId, IsDecode() ? L" (decode)" : L"");
     return S_OK;
 }
 
@@ -373,13 +377,16 @@ RxSwapChain::PresentFlip(
     Flip->DirtyRegions.NumRects = 1;
     Flip->DirtyRegions.Rects[0] = Flip->SourceRect;
 
+    /* What the buffer leaves of the window shows the background color unless it is stretched over all of it */
+    if (Desc.Scaling != DXGI_SCALING_STRETCH)
+        memcpy(Flip->RevealColor, &Background, sizeof(Flip->RevealColor));
+
     /* Video says where its picture goes; a decode swapchain also scales it there and redraws the whole slice */
     if (IsVideo())
         Flip->TargetRect = Flip->SourceRect;
     if (IsDecode())
     {
         Flip->SwapChainIndex = Slice;
-        Flip->RevealColor[3] = 1.0f;
         Flip->SourceRect = DecodeSource;
         Flip->TargetRect = DecodeTarget;
         Flip->DestWidth = DecodeWidth;

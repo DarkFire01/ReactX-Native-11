@@ -1337,14 +1337,14 @@ RxDxgiFactory::CreateDecodeSwapChainForCompositionSurfaceHandle(
         return DXGI_ERROR_INVALID_CALL;
     }
 
-    /* One buffer per slice of the texture, flipped in sequence and never blended */
+    /* One buffer per slice of the texture, flipped in sequence, never blended and never stretched */
     Desc.Width = Texture.Width;
     Desc.Height = Texture.Height;
     Desc.Format = Texture.Format;
     Desc.SampleDesc.Count = 1;
     Desc.BufferUsage = DXGI_USAGE_BACK_BUFFER;
     Desc.BufferCount = Texture.ArraySize;
-    Desc.Scaling = DXGI_SCALING_STRETCH;
+    Desc.Scaling = DXGI_SCALING_NONE;
     Desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     Desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     Desc.Flags = pDesc->Flags;
