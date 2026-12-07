@@ -99,28 +99,6 @@ XiDisabledGetSystemButtons(
 }
 
 HRESULT
-XiGetCapabilities(
-    _Inout_ PXI_DEVICE Device,
-    _Inout_opt_ PVOID Context)
-{
-    if (!(Device->Flags & XI_DEVICE_CONNECTED))
-        return E_FAIL;
-    return XiQueryCapabilities(Device, static_cast<XI_CAPABILITIES_EX*>(Context));
-}
-
-HRESULT
-XiGetBattery(
-    _Inout_ PXI_DEVICE Device,
-    _Inout_opt_ PVOID Context)
-{
-    XI_BATTERY_REQUEST* Request = static_cast<XI_BATTERY_REQUEST*>(Context);
-
-    if (!(Device->Flags & XI_DEVICE_CONNECTED))
-        return E_FAIL;
-    return XiQueryBattery(Device, Request->DeviceType, Request->Battery);
-}
-
-HRESULT
 XiGetKeystroke(
     _Inout_ PXI_DEVICE Device,
     _Inout_opt_ PVOID Context)
@@ -131,17 +109,6 @@ XiGetKeystroke(
         return E_FAIL;
     Request->Result = XiNextKeystroke(Device, Request->Keystroke);
     return S_OK;
-}
-
-/* Only interfaces answer this one */
-HRESULT
-XiGetBaseBus(
-    _Inout_ PXI_DEVICE Device,
-    _Inout_opt_ PVOID Context)
-{
-    if (!(Device->Flags & XI_DEVICE_CONNECTED) || !(Device->Flags & XI_DEVICE_BUS))
-        return E_FAIL;
-    return XiQueryBaseBus(Device, static_cast<XI_BASE_BUS_INFORMATION*>(Context));
 }
 
 HRESULT
@@ -226,9 +193,9 @@ XiStartGuideWait(
     {
         if (CreateThread(nullptr, 0, XiGuideWaitThread, Wait, 0, nullptr) == nullptr)
         {
-            XI_TRACE(L"guide wait: no thread (%lu)", GetLastError());
-            HeapFree(GetProcessHeap(), 0, Wait);
             Request->Result->Status = GetLastError();
+            XI_TRACE(L"guide wait: no thread (%lu)", Request->Result->Status);
+            HeapFree(GetProcessHeap(), 0, Wait);
             return E_FAIL;
         }
         return S_OK;

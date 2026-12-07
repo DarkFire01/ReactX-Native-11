@@ -6,7 +6,9 @@ nt_add_usermode_dll(xinput1_4
         core.cpp
         device.cpp
         driver.cpp
-        keystroke.cpp)
+        interface.cpp
+        keystroke.cpp
+        query.cpp)
 
 target_link_libraries(xinput1_4 PRIVATE setupapi advapi32)
 

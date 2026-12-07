@@ -111,7 +111,7 @@ typedef struct _XI_INTERFACE_INFORMATION
     USHORT ProductId;
 } XI_INTERFACE_INFORMATION;
 
-/* core.cpp */
+/* core.cpp: the request lock and the port table, one per library */
 
 extern PXI_REQUEST_ROUTINE XiGetStateRoutine;
 extern PXI_REQUEST_ROUTINE XiSetVibrationRoutine;
@@ -156,6 +156,40 @@ XiCreateDevice(
     _In_opt_ HDEVINFO List,
     _In_opt_ PSP_DEVINFO_DATA DeviceData);
 
+BOOLEAN
+XiIsEmbedded(
+    _In_opt_ HDEVINFO List,
+    _In_opt_ PSP_DEVINFO_DATA DeviceData);
+
+PVOID
+XiDeviceProperty(
+    _In_ HDEVINFO List,
+    _In_ PSP_DEVINFO_DATA DeviceData,
+    _In_ const DEVPROPKEY* Key);
+
+VOID
+XiFreeProperty(
+    _In_opt_ PVOID Value);
+
+/* interface.cpp: finding and opening the driver's interfaces */
+
+extern const GUID XiInterfaceClass;
+
+PVOID
+XiAllocate(
+    _In_ SIZE_T Size);
+
+VOID
+XiFree(
+    _In_opt_ PVOID Memory);
+
+BOOLEAN
+XiFetchDetail(
+    _In_ HDEVINFO List,
+    _In_ PSP_DEVICE_INTERFACE_DATA Interface,
+    _Inout_ PSP_DEVICE_INTERFACE_DETAIL_DATA_W* Detail,
+    _Inout_ DWORD* DetailSize);
+
 VOID
 XiDestroyDevice(
     _In_opt_ PXI_DEVICE Device);
@@ -191,21 +225,6 @@ private:
     DWORD DetailSize = 0;
 };
 
-BOOLEAN
-XiIsEmbedded(
-    _In_opt_ HDEVINFO List,
-    _In_opt_ PSP_DEVINFO_DATA DeviceData);
-
-PVOID
-XiDeviceProperty(
-    _In_ HDEVINFO List,
-    _In_ PSP_DEVINFO_DATA DeviceData,
-    _In_ const DEVPROPKEY* Key);
-
-VOID
-XiFreeProperty(
-    _In_opt_ PVOID Value);
-
 /* device.cpp: what each request does to one controller */
 
 HRESULT
@@ -238,21 +257,11 @@ XiDisabledGetSystemButtons(
     _Inout_ PXI_DEVICE Device,
     _Inout_opt_ PVOID Context);
 
-HRESULT
-XiGetCapabilities(
-    _Inout_ PXI_DEVICE Device,
-    _Inout_opt_ PVOID Context);
-
 typedef struct _XI_BATTERY_REQUEST
 {
     BYTE DeviceType;
     XINPUT_BATTERY_INFORMATION* Battery;
 } XI_BATTERY_REQUEST;
-
-HRESULT
-XiGetBattery(
-    _Inout_ PXI_DEVICE Device,
-    _Inout_opt_ PVOID Context);
 
 typedef struct _XI_KEYSTROKE_REQUEST
 {
@@ -263,11 +272,6 @@ typedef struct _XI_KEYSTROKE_REQUEST
 
 HRESULT
 XiGetKeystroke(
-    _Inout_ PXI_DEVICE Device,
-    _Inout_opt_ PVOID Context);
-
-HRESULT
-XiGetBaseBus(
     _Inout_ PXI_DEVICE Device,
     _Inout_opt_ PVOID Context);
 
@@ -292,6 +296,44 @@ XiCancelGuideWait(
     _Inout_ PXI_DEVICE Device,
     _Inout_opt_ PVOID Context);
 
+/* query.cpp: answers in the layouts XInput 1.4 asks for */
+
+HRESULT
+XiQueryShareButton(
+    _In_ HANDLE Handle,
+    _Out_ BOOL* Supported);
+
+HRESULT
+XiQueryCapabilities(
+    _In_ PXI_DEVICE Device,
+    _Out_ XI_CAPABILITIES_EX* Capabilities);
+
+HRESULT
+XiQueryBattery(
+    _In_ PXI_DEVICE Device,
+    _In_ BYTE DeviceType,
+    _Out_ XINPUT_BATTERY_INFORMATION* Battery);
+
+HRESULT
+XiQueryBaseBus(
+    _In_ PXI_DEVICE Device,
+    _Out_ XI_BASE_BUS_INFORMATION* Information);
+
+HRESULT
+XiGetCapabilities(
+    _Inout_ PXI_DEVICE Device,
+    _Inout_opt_ PVOID Context);
+
+HRESULT
+XiGetBattery(
+    _Inout_ PXI_DEVICE Device,
+    _Inout_opt_ PVOID Context);
+
+HRESULT
+XiGetBaseBus(
+    _Inout_ PXI_DEVICE Device,
+    _Inout_opt_ PVOID Context);
+
 /* api.cpp: an app container takes its controllers from XInputUap instead */
 
 HRESULT
@@ -300,7 +342,7 @@ XiLoadOverrides(VOID);
 VOID
 XiUnloadOverrides(VOID);
 
-/* driver.cpp */
+/* driver.cpp: requests every revision sends the same way */
 
 HRESULT
 XiIoctl(
@@ -318,24 +360,8 @@ XiQueryInformation(
     _Out_ XI_INTERFACE_INFORMATION* Information);
 
 HRESULT
-XiQueryShareButton(
-    _In_ HANDLE Handle,
-    _Out_ BOOL* Supported);
-
-HRESULT
 XiReadState(
     _Inout_ PXI_DEVICE Device);
-
-HRESULT
-XiQueryCapabilities(
-    _In_ PXI_DEVICE Device,
-    _Out_ XI_CAPABILITIES_EX* Capabilities);
-
-HRESULT
-XiQueryBattery(
-    _In_ PXI_DEVICE Device,
-    _In_ BYTE DeviceType,
-    _Out_ XINPUT_BATTERY_INFORMATION* Battery);
 
 HRESULT
 XiQueryAudioInformation(
@@ -343,11 +369,6 @@ XiQueryAudioInformation(
     _Out_ PUSHORT VendorId,
     _Out_ PUSHORT ProductId,
     _Out_ PUCHAR Interface);
-
-HRESULT
-XiQueryBaseBus(
-    _In_ PXI_DEVICE Device,
-    _Out_ XI_BASE_BUS_INFORMATION* Information);
 
 HRESULT
 XiQueryLedState(

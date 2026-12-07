@@ -236,15 +236,20 @@ XcCheckPrivate(
 
         printf("poweroff[%lu] = %lu\n", User, PowerOff(User));
         printf("cancelguide[%lu] = %lu\n", User, Cancel(User));
-        memset(Buffer, 0xCC, sizeof(Buffer));
-        printf("systembuttons[%lu] = %lu\n", User, SystemButtons(User, Buffer));
-        XcBytes("  systembuttons", Buffer, 32);
-        printf("systembuttons_null[%lu] = %lu\n", User, SystemButtons(User, nullptr));
+        if (SystemButtons != nullptr)
+        {
+            memset(Buffer, 0xCC, sizeof(Buffer));
+            printf("systembuttons[%lu] = %lu\n", User, SystemButtons(User, Buffer));
+            XcBytes("  systembuttons", Buffer, 32);
+            printf("systembuttons_null[%lu] = %lu\n", User, SystemButtons(User, nullptr));
+        }
         memset(Buffer, 0xCC, sizeof(Buffer));
         printf("waitguide[%lu] = %lu\n", User, WaitGuide(User, NULL, Buffer));
         XcBytes("  waitguide", Buffer, 20);
         printf("waitguide_null[%lu] = %lu\n", User, WaitGuide(User, NULL, nullptr));
     }
+    if (BaseBus == nullptr)
+        return;
     for (DWORD Bus : { 0ul, 1ul, 15ul, 16ul })
     {
         BYTE Buffer[64];
