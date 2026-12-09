@@ -4615,7 +4615,6 @@ DiCreateHid(
     return S_OK;
 }
 
-#if DIRECTINPUT_VERSION >= 0x0800
 HRESULT
 DiHidFindJoystick(
     _In_ ULONG Id,
@@ -4844,7 +4843,6 @@ DiHidDescribeJoystick(
     delete Device;
     return Result;
 }
-#endif
 
 HRESULT
 DiFindHidBackend(

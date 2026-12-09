@@ -340,7 +340,8 @@ public:
             return E_INVALIDARG;
         if (Flags & ~((Config->dwSize == sizeof(DIJOYCONFIG)) ? 0x1FUL : 0x0FUL))
             return E_INVALIDARG;
-#if DIRECTINPUT_VERSION >= 0x0800
+
+        /* Both DirectInput builds hand out the HID joysticks by their joystick id */
         {
             GUID Instance;
             HRESULT Result;
@@ -365,13 +366,6 @@ public:
             LeaveCriticalSection(&Lock);
             return Result;
         }
-#else
-        if (Id >= DI_JOY_LIMIT)
-            return DIERR_NOMOREITEMS;
-
-        /* No joystick is configured through the old gameport settings */
-        return E_FAIL;
-#endif
     }
 
     HRESULT
@@ -570,7 +564,6 @@ private:
         return S_OK;
     }
 
-#if DIRECTINPUT_VERSION >= 0x0800
     /* Reads a string value into a buffer of Count characters, the way the type reader expects */
     static
     LONG
@@ -591,6 +584,7 @@ private:
         return Error;
     }
 
+#if DIRECTINPUT_VERSION >= 0x0800
     /* The DirectInput 8 reader of a named type, which takes what it can and says when parts were missing */
     static
     HRESULT
@@ -698,7 +692,6 @@ private:
     }
 #endif
 
-#if DIRECTINPUT_VERSION >= 0x0800
     /* Reads one numbered value of the saved joystick settings, a string when Text is set */
     static
     HRESULT
@@ -792,7 +785,6 @@ private:
             RegCloseKey(Key);
         return Result;
     }
-#endif
 
     /* A type is offered once it has a name and either a HID id or the HID flag */
     static
