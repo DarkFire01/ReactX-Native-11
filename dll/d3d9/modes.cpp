@@ -84,11 +84,11 @@ D9ReadDesktopMode(
     if (!EnumDisplaySettingsA(DeviceName, ENUM_CURRENT_SETTINGS, &DevMode))
         return D3DERR_NOTFOUND;
 
-    /* Without a frequency field the runtime reports the display flags word in its place */
+    /* The rate is passed through as GDI reports it, so 1 (the driver's default rate) stays 1; no field means 0 */
     Mode->Size = sizeof(*Mode);
     Mode->Width = DevMode.dmPelsWidth;
     Mode->Height = DevMode.dmPelsHeight;
-    Mode->RefreshRate = DevMode.dmDisplayFlags;
+    Mode->RefreshRate = 0;
     if ((DevMode.dmFields & DM_DISPLAYFREQUENCY) != 0)
         Mode->RefreshRate = DevMode.dmDisplayFrequency;
     Mode->ScanLineOrdering = D9ScanLineFromDevMode(&DevMode);
