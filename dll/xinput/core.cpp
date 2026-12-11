@@ -361,7 +361,11 @@ XiPlaceDevice(
     return S_OK;
 }
 
-/* The interface itself goes in the bus table, then every controller it carries gets a port */
+/*
+ * The interface itself goes in the bus table, then every controller it carries gets a port.
+ * An empty slot fails its state read; that only skips the slot, the bus and its other
+ * controllers stay.
+ */
 static
 HRESULT
 XiEnumerateInterface(
@@ -374,26 +378,22 @@ XiEnumerateInterface(
     PXI_DEVICE Bus;
     PXI_DEVICE Device = nullptr;
     UINT Slot = 0;
-    UINT Added = XI_NONE;
     HRESULT hr;
 
     hr = XiQueryInformation(Handle, &Information);
     if (FAILED(hr))
     {
         XI_TRACE(L"%s does not answer the information request (0x%08lX)", Path, hr);
-        goto Exit;
+        return hr;
     }
     XI_TRACE(L"interface %s: protocol %X, %u controllers, VID %04X PID %04X", Path, Information.Version,
              Information.DeviceCount, Information.VendorId, Information.ProductId);
-    if (Information.DeviceCount == 0)
-        goto Exit;
+    if (Information.Flags & 0x80)
+        return S_OK;
 
     Bus = XiCreateDevice(Handle, Path, List, DeviceData);
     if (Bus == nullptr)
-    {
-        hr = E_OUTOFMEMORY;
-        goto Exit;
-    }
+        return E_OUTOFMEMORY;
     Bus->Flags |= XI_DEVICE_CONNECTED | XI_DEVICE_BUS;
     Bus->VendorId = Information.VendorId;
     Bus->ProductId = Information.ProductId;
@@ -411,7 +411,6 @@ XiEnumerateInterface(
     if (Slot < XI_BUS_COUNT)
     {
         XiDestroyDevice(Bus);
-        hr = S_OK;
     }
     else
     {
@@ -420,12 +419,9 @@ XiEnumerateInterface(
         {
             XI_TRACE(L"all %u interface slots are taken, ignoring %s", XI_BUS_COUNT, Path);
             XiDestroyDevice(Bus);
-            hr = E_FAIL;
-            goto Exit;
+            return E_FAIL;
         }
         XiBuses[Slot] = Bus;
-        Added = Slot;
-        hr = S_OK;
     }
 
     for (UCHAR Index = 0; Index < Information.DeviceCount; Index++)
@@ -446,10 +442,7 @@ XiEnumerateInterface(
         {
             Device = XiCreateDevice(Handle, Path, List, DeviceData);
             if (Device == nullptr)
-            {
-                hr = E_OUTOFMEMORY;
-                goto Exit;
-            }
+                return E_OUTOFMEMORY;
         }
 
         Device->Index = Index;
@@ -469,10 +462,6 @@ XiEnumerateInterface(
         }
     }
     XiDestroyDevice(Device);
-
-Exit:
-    if (Added != XI_NONE && FAILED(hr))
-        XiRemoveBus(Added);
     return hr;
 }
 
