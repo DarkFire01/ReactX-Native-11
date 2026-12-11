@@ -187,13 +187,28 @@ RxReserveGpuVirtualAddressCb(
     _Inout_ D3DDDI_RESERVEGPUVIRTUALADDRESS* Args)
 {
     static LONG Reports;
+    D3DDDI_RESERVEGPUVIRTUALADDRESS Reserve;
+    HRESULT hr;
 
     RX_REQUIRE_THUNK(ReserveGpuVirtualAddress);
 
-    /* The UMD leaves the adapter for the runtime to fill in */
-    Args->hAdapter = RxKernelDeviceFromHandle(hDevice).KernelAdapter();
-    return RxKernelResult(RxKernelDeviceFromHandle(hDevice), RxGetKmtThunks()->ReserveGpuVirtualAddress(Args),
-                          "D3DKMTReserveGpuVirtualAddress", &Reports);
+    /* The kernel works on a copy, and only the outputs go back to the UMD */
+    Reserve = *Args;
+    Reserve.VirtualAddress = 0;
+    Reserve.PagingFenceValue = 0;
+
+    /* A paging queue from the UMD is kept, otherwise the adapter goes in its place */
+    if (!Reserve.hPagingQueue)
+        Reserve.hAdapter = RxKernelDeviceFromHandle(hDevice).KernelAdapter();
+
+    hr = RxKernelResult(RxKernelDeviceFromHandle(hDevice), RxGetKmtThunks()->ReserveGpuVirtualAddress(&Reserve),
+                        "D3DKMTReserveGpuVirtualAddress", &Reports);
+
+    Args->VirtualAddress = Reserve.VirtualAddress;
+    Args->PagingFenceValue = Reserve.PagingFenceValue;
+
+    /* The removal is latched, the next submit reports it */
+    return (hr == D3DDDIERR_DEVICEREMOVED) ? S_OK : hr;
 }
 
 HRESULT
