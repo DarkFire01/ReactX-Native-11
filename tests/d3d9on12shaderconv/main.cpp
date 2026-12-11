@@ -92,6 +92,12 @@ ScLoad(
     ZeroMemory(Context, sizeof(*Context));
     Context->Seed = 1;
 
+#if _ITERATOR_DEBUG_LEVEL != 0
+    /* The system converter reads release STL vectors, the debug ones are larger */
+    printf("the system converter needs a build without iterator debugging\n");
+    return FALSE;
+#endif
+
     Compiler = LoadLibraryW(L"d3dcompiler_47.dll");
     if (!Compiler)
     {
