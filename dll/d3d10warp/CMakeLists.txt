@@ -6,6 +6,12 @@ nt_add_usermode_dll(d3d10warp
         bc.cpp
         clear.cpp
         compute.cpp
+        d3d9adapter.cpp
+        d3d9device.cpp
+        d3d9draw.cpp
+        d3d9present.cpp
+        d3d9resource.cpp
+        d3d9shader.cpp
         device.cpp
         descriptor12.cpp
         device12.cpp

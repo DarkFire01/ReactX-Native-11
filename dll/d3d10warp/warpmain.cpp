@@ -1,7 +1,7 @@
 /*
  * PROJECT:     ReactX WARP
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
- * PURPOSE:     DLL entry, OpenAdapter10_2 and OpenAdapter12
+ * PURPOSE:     DLL entry, OpenAdapter, OpenAdapter10_2 and OpenAdapter12
  * COPYRIGHT:   Copyright 2026 Justin Miller <justinmiller100@gmail.com>
  */
 
@@ -9,6 +9,7 @@
 #include "adapter.hpp"
 #include "format.hpp"
 #include "dxil.hpp"
+#include "d3d9.hpp"
 #include <d3d12umddi.h>
 
 static CRITICAL_SECTION RxWarpDdiLock;
@@ -94,15 +95,18 @@ D3D11RefGetLastCreation(
     return S_OK;
 }
 
-/* Direct3D 9 DDI entry; dxgi looks it up when it opens a software adapter. Not implemented yet */
+/* Direct3D 9 DDI entry, in d3d9adapter.cpp */
 extern "C"
 HRESULT
 APIENTRY
 OpenAdapter(
-    _Inout_ VOID *Args)
+    _Inout_ D3DDDIARG_OPENADAPTER *Args)
 {
-    UNREFERENCED_PARAMETER(Args);
-    return E_NOTIMPL;
+    RxWarpLock Lock;
+
+    if (Args == nullptr)
+        return E_INVALIDARG;
+    return RxWarp9Adapter::Open(Args);
 }
 
 BOOL
