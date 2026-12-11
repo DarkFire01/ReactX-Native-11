@@ -440,7 +440,7 @@ RxTrueTypeHinter::UpdateProjectionDot(VOID)
     ProjectionDot = static_cast<INT32>((Dot + 0x2000) >> 14);
     /* A freedom vector almost perpendicular to the projection vector would explode moves */
     if (ProjectionDot > -0x400 && ProjectionDot < 0x400)
-        ProjectionDot = RxOne14;
+        ProjectionDot = ProjectionDot < 0 ? -RxOne14 : RxOne14;
 }
 
 RxF26Dot6
@@ -1289,12 +1289,12 @@ RxTrueTypeHinter::Step(
             RxF26Dot6 Dx;
             RxF26Dot6 Dy;
 
-            if (!Pop(&A) || !Pop(&B) || !ValidPoint(State.Zp2, B) || !ValidPoint(State.Zp1, A))
+            if (!Pop(&A) || !Pop(&B) || !ValidPoint(State.Zp1, B) || !ValidPoint(State.Zp2, A))
                 return RX_HINT_FAIL;
 
-            /* A is p2 in zp1, B is p1 in zp2; the vector runs from p2 to p1 */
-            Dx = Zones[State.Zp2].CurrentX[B] - Zones[State.Zp1].CurrentX[A];
-            Dy = Zones[State.Zp2].CurrentY[B] - Zones[State.Zp1].CurrentY[A];
+            /* A is p2 in zp2, B is p1 in zp1; the vector runs from p2 to p1 */
+            Dx = Zones[State.Zp1].CurrentX[B] - Zones[State.Zp2].CurrentX[A];
+            Dy = Zones[State.Zp1].CurrentY[B] - Zones[State.Zp2].CurrentY[A];
             if (Opcode & 1)
             {
                 RxF26Dot6 Swap = Dx;
@@ -1314,8 +1314,8 @@ RxTrueTypeHinter::Step(
                 State.Dual = Line;
                 if (Opcode >= 0x86)
                 {
-                    Dx = Zones[State.Zp2].OriginalX[B] - Zones[State.Zp1].OriginalX[A];
-                    Dy = Zones[State.Zp2].OriginalY[B] - Zones[State.Zp1].OriginalY[A];
+                    Dx = Zones[State.Zp1].OriginalX[B] - Zones[State.Zp2].OriginalX[A];
+                    Dy = Zones[State.Zp1].OriginalY[B] - Zones[State.Zp2].OriginalY[A];
                     if (Opcode & 1)
                     {
                         RxF26Dot6 Swap = Dx;
@@ -1834,14 +1834,35 @@ RxTrueTypeHinter::Step(
         {
             RxF26Dot6 Distance;
 
-            if (!Pop(&B) || !Pop(&A) || !ValidPoint(State.Zp0, B) || !ValidPoint(State.Zp1, A))
+            /* B is p2, popped first; the result is the distance from p2 to p1 */
+            if (!Pop(&B) || !Pop(&A))
                 return RX_HINT_FAIL;
-            if (Opcode == 0x4A)
-                Distance = Project(Zones[State.Zp0].CurrentX[B] - Zones[State.Zp1].CurrentX[A],
-                                   Zones[State.Zp0].CurrentY[B] - Zones[State.Zp1].CurrentY[A]);
+
+            /* MD[0] measures the fitted outline with p1 in zp0, MD[1] the original one with p1 in zp1 */
+            if (Opcode == 0x49)
+            {
+                if (!ValidPoint(State.Zp0, A) || !ValidPoint(State.Zp1, B))
+                    return RX_HINT_FAIL;
+                Distance = Project(Zones[State.Zp0].CurrentX[A] - Zones[State.Zp1].CurrentX[B],
+                                   Zones[State.Zp0].CurrentY[A] - Zones[State.Zp1].CurrentY[B]);
+            }
+            else if (!ValidPoint(State.Zp1, A) || !ValidPoint(State.Zp0, B))
+            {
+                return RX_HINT_FAIL;
+            }
+            else if (State.Zp0 == 0 || State.Zp1 == 0)
+            {
+                Distance = DualProject(Zones[State.Zp1].OriginalX[A] - Zones[State.Zp0].OriginalX[B],
+                                       Zones[State.Zp1].OriginalY[A] - Zones[State.Zp0].OriginalY[B]);
+            }
             else
-                Distance = DualProject(Zones[State.Zp0].OriginalX[B] - Zones[State.Zp1].OriginalX[A],
-                                       Zones[State.Zp0].OriginalY[B] - Zones[State.Zp1].OriginalY[A]);
+            {
+                /* Glyph points measure from their font unit positions */
+                const Zone& Glyph = Zones[1];
+
+                Distance = DualProject(RxScale(Glyph.UnscaledX[A] - Glyph.UnscaledX[B], Size.ScaleX),
+                                       RxScale(Glyph.UnscaledY[A] - Glyph.UnscaledY[B], Size.ScaleY));
+            }
             return Push(Distance) ? S_OK : RX_HINT_FAIL;
         }
 
