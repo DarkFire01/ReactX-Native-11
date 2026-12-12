@@ -131,7 +131,7 @@ struct NineScArgs
 
 /* Iterator debugging adds a proxy pointer to every vector, so only the release STL keeps this layout */
 #if _ITERATOR_DEBUG_LEVEL == 0
-static_assert(sizeof(VOID*) != 8 || sizeof(NineScArgs) == 208, "arguments keep the converter's layout");
+static_assert(sizeof(VOID*) != 8 || sizeof(NineScArgs) == 240, "arguments keep the converter's layout");
 #endif
 
 /* The vertex shader for pretransformed vertices: built from the vertex declaration alone */
