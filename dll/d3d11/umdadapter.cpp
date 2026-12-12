@@ -109,7 +109,9 @@ UmdAdapter::OpenLayer(
 {
     D3D10DDIARG_OPENADAPTER Args = {};
     HRESULT hr;
-
+#if (NTDDI_VERSION < NTDDI_WIN10)
+    return DXGI_ERROR_UNSUPPORTED;
+#endif
     Kmt = RxGetKmtThunks();
     if (Kmt == nullptr)
         return DXGI_ERROR_UNSUPPORTED;

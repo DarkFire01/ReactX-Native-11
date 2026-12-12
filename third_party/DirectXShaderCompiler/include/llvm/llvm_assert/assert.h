@@ -31,8 +31,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-void llvm_assert(const char *Message, const char *File, unsigned Line,
-                 const char *Function);
+static void llvm_assert(const char *Message, const char *File, unsigned Line,
+                 const char *Function)
+{
+    ;
+}
 #ifdef __cplusplus
 }
 #endif

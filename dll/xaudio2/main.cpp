@@ -32,7 +32,8 @@ XaCreateEngine(
         XA_TRACE_ONCE(L"XAudio2Create: shared contexts with the decoder turned off");
         return XAUDIO2_E_INVALID_CALL;
     }
-    if (Processor == XAUDIO2_USE_DEFAULT_PROCESSOR)
+    // 0 is XAUDIO2_USE_DEFAULT_PROCESSOR. But it is only defined for 19H2 and above.
+    if (Processor == 0)
         Processor = XAUDIO2_DEFAULT_PROCESSOR;
 
     Engine = new (std::nothrow) XaEngine;

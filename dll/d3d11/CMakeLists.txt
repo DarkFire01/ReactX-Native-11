@@ -54,7 +54,11 @@ nt_add_usermode_dll(d3d11
         views.cpp
         winrtinterop.cpp)
 
-target_link_libraries(d3d11 PRIVATE rxcommon user32 gdi32 ole32 dxguid version runtimeobject d3d11on12 delayimp)
+target_link_libraries(d3d11 PRIVATE rxcommon user32 gdi32 ole32 dxguid version runtimeobject delayimp)
+
+if(NT_TARGET MATCHES "^win1[01]")
+    target_link_libraries(d3d11 PRIVATE d3d11on12)
+endif()
 
 # The D3D11 on 12 layer loads by name the first time a device needs it, as in Windows
 target_link_options(d3d11 PRIVATE /DELAYLOAD:d3d11on12.dll)
